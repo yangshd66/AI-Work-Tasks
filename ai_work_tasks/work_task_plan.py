@@ -22,6 +22,10 @@ MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
 CHANGE_VERB = r'(?=修复|调整|优化|实现|新增|完善|对齐|更新|补充|处理|统一|移除|改进|重构|增加|修正|修改|补齐|整理|解决|支持)'
+LAYOUT_CHANGE = re.compile(
+    r'(?P<subject>(?:优化|调整|完善|统一)[^，！？：、]+?布局)'
+    r'(?:与|和|及|、)(?P<detail>交互(?:细节|体验)?|样式(?:细节)?|指标展示|数据显示|状态展示)'
+)
 
 
 def finish_date(task):
@@ -301,14 +305,36 @@ def daily_gap(day, logs, rows):
     return max(0, DAILY_TARGET * 100 - logged - pending)
 
 
+def merge_layout_changes(changes):
+    groups = defaultdict(list)
+    for index, change in enumerate(changes):
+        match = LAYOUT_CHANGE.fullmatch(change)
+        if match:
+            key = re.sub(r'\s+', '', match['subject']).casefold()
+            groups[key].append((index, match['subject'], match['detail']))
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        first, subject, _ = group[0]
+        details = list(dict.fromkeys(detail for _, _, detail in group))
+        changes[first] = '、'.join([subject, *details[:-1]]) + '和' + details[-1]
+        for index, _, _ in group[1:]:
+            changes[index] = ''
+    return filter(None, changes)
+
+
 def work_content(subjects):
     changes = []
     for subject in subjects:
-        for part in re.split(r'[；;\n]+', subject):
+        for part in re.split(r'[；;。\n]+', subject):
             part = re.sub('^' + COMMIT_PREFIX, '', part.strip(), flags=re.IGNORECASE)
             part = re.sub(r'(?<=\s)' + COMMIT_PREFIX + CHANGE_VERB, '；', part, flags=re.IGNORECASE)
-            changes.extend(item.strip() for item in part.split('；') if item.strip())
-    return '；'.join(changes)
+            for item in part.split('；'):
+                change = item.strip().rstrip('.').rstrip()
+                if change:
+                    change = change.replace('已经改成', '改为').replace('单图单调接口', '按图表分别调用接口')
+                    changes.append(change)
+    return '；'.join(merge_layout_changes(list(dict.fromkeys(changes))))
 
 
 def allocate_hours(candidates, budget, *, minimum=0):

@@ -99,7 +99,9 @@ def normalize_pending_draft(draft, day, tasks):
                          if row.get('automatic_remaining') else math.ceil(row['remaining']))
             basis = row.get('basis', '')
             work = work_content([row['work']]) if basis.startswith(('Git：', 'Git:')) else row['work']
-            updates = {'hours': hours, 'remaining': remaining, 'work': work or row['work']}
+            if not work or len(work) > 600:
+                work = row['work']
+            updates = {'hours': hours, 'remaining': remaining, 'work': work}
             if row.get('supplement_hours'):
                 estimated_code = max(0, original - hour_units(row['supplement_hours']))
                 extra_hours = max(0, hours - (estimated_code + 50) // 100)
@@ -121,8 +123,8 @@ def normalize_pending_draft(draft, day, tasks):
                 row.update(updates)
                 changed = True
     if changed:
-        # Old tabs must reload and review the rounded values before confirming a write.
-        draft['version'] = hashlib.sha256((draft['version'] + ':whole-hours').encode()).hexdigest()
+        # Bind approval to the normalized content displayed on the page.
+        draft['version'] = hashlib.sha256(json_text(draft).encode('utf-8')).hexdigest()
     return draft
 
 
