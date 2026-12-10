@@ -1,0 +1,226 @@
+"""Read ZenTao task details and record approved effort through its normal form."""
+import hashlib
+import http.cookiejar
+import json
+import os
+import re
+from html import unescape
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+
+
+from .runtime import configuration, local_path, service_hosts, service_url
+
+
+class ZenTaoError(RuntimeError):
+    pass
+
+
+class Rejected(ZenTaoError):
+    """The worklog endpoint explicitly rejected the form."""
+
+
+class SameSiteRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(req.full_url)[:2] != urlsplit(newurl)[:2]:
+            raise ZenTaoError('禅道跳转到了其他站点。')
+        if req.get_method() == 'POST' and code in (307, 308):
+            raise ZenTaoError('禅道返回了需要重新发送的请求。')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class PlainText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, text):
+        self.parts.append(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('br', 'p', 'div', 'li', 'tr'):
+            self.parts.append(' ')
+
+
+def plain_text(value):
+    parser = PlainText()
+    parser.feed(str(value or ''))
+    return ' '.join(''.join(parser.parts).split())
+
+
+def task_id(value, root=None):
+    value = value.strip()
+    if re.fullmatch(r'[1-9]\d{0,9}', value):
+        return value
+    url = urlsplit(value)
+    settings = configuration(root)
+    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+    if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
+            and not url.username and not url.password):
+        route = re.fullmatch(r'/task-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
+        if route:
+            return route[1]
+        query = parse_qs(url.query)
+        if url.path in ('/', '/index.php') and query.get('m') == ['task'] and query.get('f') == ['view']:
+            key = (query.get('taskID') or query.get('taskid') or [''])[0]
+            if re.fullmatch(r'[1-9]\d{0,9}', key):
+                return key
+    raise ValueError('请输入已配置禅道站点的任务详情链接或任务 ID。')
+
+
+def work_hours_text(value):
+    return format(value, '.2f').rstrip('0').rstrip('.')
+
+
+class ZenTao:
+    def __init__(self, root):
+        settings = configuration(root)
+        base = settings.get('zentao_url')
+        self.account = settings.get('zentao_account')
+        password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
+        credential_file = settings.get('zentao_login_file')
+        if credential_file:
+            try:
+                credentials = local_path(root, credential_file).read_text(encoding='utf-8')
+            except OSError as error:
+                raise ZenTaoError('无法读取本机指定的禅道登录文件。') from error
+            def section(name):
+                match = re.search(rf'^## {name}\s*\n+([^\n#]+)', credentials, re.M)
+                return match[1].strip() if match else ''
+            base = section('登录地址') or base
+            self.account = self.account or section('账号')
+            password = password or section('密码')
+        if not base:
+            raise ZenTaoError('请先在本机 local.json 中设置禅道地址。')
+        self.base = service_url(base)
+        hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+        if urlsplit(self.base).netloc.casefold() not in hosts:
+            raise ZenTaoError('本机禅道登录文件的地址与已配置站点不匹配。')
+        if not self.account or not password:
+            raise ZenTaoError('本机禅道登录配置缺少账号或密码。')
+        self.opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()), SameSiteRedirect())
+        login_path = '/user-login.html'
+        login_page = self.request(login_path)
+        challenge = re.search(r'name=[\'"]verifyRand[\'"][^>]*value=[\'"]([^\'"]+)', login_page)
+        if not challenge:
+            raise ZenTaoError('禅道登录页面格式已变化。')
+        rand = challenge[1]
+        hashed = hashlib.md5((hashlib.md5(password.encode()).hexdigest() + rand).encode()).hexdigest()
+        reply = self.request(login_path, {
+            'account': self.account, 'password': hashed, 'verifyRand': rand,
+            'passwordStrength': 1, 'referer': '/', 'keepLogin': 0,
+        }, ajax=True)
+        if self.json(reply).get('result') != 'success':
+            raise ZenTaoError('禅道登录失败，请核对本机登录配置。')
+
+    def request(self, path, data=None, *, referer='/user-login.html', ajax=False):
+        headers = {'User-Agent': 'Mozilla/5.0', 'Referer': self.base + referer}
+        if ajax:
+            headers['X-Requested-With'] = 'XMLHttpRequest'
+        request = Request(self.base + path, data=None if data is None else urlencode(data).encode(), headers=headers)
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                return response.read().decode('utf-8', 'replace')
+        except (OSError, ValueError) as error:
+            raise ZenTaoError('无法连接禅道，请检查网络后重试。') from error
+
+    @staticmethod
+    def json(raw):
+        try:
+            result = json.loads(raw)
+            if isinstance(result, dict):
+                return result
+        except (TypeError, ValueError):
+            pass
+        raise ZenTaoError('禅道返回了无法识别的响应。')
+
+    def view(self, path):
+        response = self.json(self.request(path))
+        data = response.get('data')
+        if response.get('status') != 'success' or not isinstance(data, str):
+            raise ZenTaoError('禅道未返回任务数据。')
+        result = self.json(data)
+        if 'locate' in result:
+            raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
+        return result
+
+    def details(self, key):
+        data = self.view(f'/task-view-{key}.json')
+        task = data.get('task') or {}
+        if str(task.get('id')) != key or str(task.get('deleted')) == '1':
+            raise ZenTaoError(f'找不到任务 #{key}。')
+        field = {
+            'name': 'name', 'assignee': 'assignedToRealName', 'creator': 'openedBy',
+            'assignee_account': 'assignedTo', 'status': 'status', 'priority': 'pri',
+            'start': 'estStarted', 'deadline': 'deadline', 'estimate': 'estimate',
+            'consumed': 'consumed', 'remaining': 'left', 'story': 'storyTitle',
+            'finished_at': 'finishedDate', 'finished_by': 'finishedBy',
+            'review_url': 'reviewLink', 'review_id': 'reviewId', 'ai': 'finishedByAI',
+        }
+        result = {name: str(task.get(source) or '') for name, source in field.items()}
+        project = data.get('project') or {}
+        users = data.get('users') or {}
+        result['creator'] = users.get(result['creator'], result['creator'])
+        result.update(
+            id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
+            project_id=str(project.get('id') or ''),
+            description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
+        )
+        return result
+
+    def worklog(self, key):
+        path = f'/task-recordEstimate-{key}.json'
+        data = self.view(path)
+        if data.get('objectType') != 'task' or str(data.get('objectID')) != key:
+            raise ZenTaoError(f'无法读取任务 #{key} 的工时日志。')
+        entries = data.get('efforts')
+        if isinstance(entries, dict):
+            entries = entries.values()
+        elif not isinstance(entries, list):
+            raise ZenTaoError('禅道工时日志格式已变化。')
+        return [
+            {**line, 'task_id': key, 'work': unescape(str(line.get('work') or ''))}
+            for line in entries
+            if line.get('account') == self.account and str(line.get('deleted')) != '1'
+        ]
+
+    def verify_form(self, key):
+        referer = f'/task-recordEstimate-{key}.html?onlybody=yes'
+        destination = f'/effort-createForObject-task-{key}.html?onlybody=yes'
+        form = self.request(referer)
+        if not re.search(r'action=[\'"]' + re.escape(destination) + r'[\'"]', form):
+            raise Rejected(f'任务 #{key} 的日志表单不可用，请打开禅道核对任务状态。')
+        return destination, referer
+
+    def record(self, form, key, day, row):
+        destination, referer = form
+        payload = {}
+        for i in range(1, 4):
+            values = dict(id=i, dates=day, objectType='task', objectID=key, consumed='', left='', work='')
+            if i == 1:
+                values.update(consumed=work_hours_text(row['hours']), left=work_hours_text(row['remaining']), work=row['work'])
+            payload.update({f'{field}[{i}]': value for field, value in values.items()})
+        result = self.request(destination, payload, referer=referer, ajax=True)
+        if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
+            raise Rejected(f'禅道拒绝了任务 #{key} 的工时记录，请检查工时、剩余和任务状态。')
+
+    def verify_finish_form(self, key):
+        path = f'/task-finish-{key}.html?onlybody=yes'
+        form = self.request(path)
+        if not all(re.search(r'''name=['"]''' + name + r'''['"]''', form) for name in
+                   ('currentConsumed', 'assignedTo', 'finishedDate', 'reviewLink', 'reviewId', 'finishedByAI', 'comment')):
+            raise Rejected(f'任务 #{key} 的完成表单不可用，请核对任务状态。')
+        return path
+
+    def finish(self, form, row):
+        payload = {
+            'currentConsumed': work_hours_text(row['hours']),
+            'consumed': work_hours_text(row['base_consumed'] + row['hours']),
+            'assignedTo': self.account, 'finishedDate': row['finished_at'] + ':00',
+            'status': 'done', 'reviewLink': row['review_url'], 'reviewId': row['review_id'],
+            'finishedByAI': f'A{row["ai"]}', 'comment': row['work'],
+        }
+        result = self.request(form, payload, referer=form, ajax=True)
+        if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
+            raise Rejected('禅道拒绝了完成请求，请核对耗时、完成时间和交付物。')

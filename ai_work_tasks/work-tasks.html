@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>每日任务 · 个人记录</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/navigation.css">
+  <link rel="stylesheet" href="/daily/tasks/style.css">
+  <script src="/daily/tasks/app.js" defer></script>
+</head>
+<body>
+  <!-- site-navigation -->
+  <main>
+    <header class="page-title">
+      <h1>每日任务</h1>
+      <p id="week-range"></p>
+    </header>
+    <div class="tabs" role="tablist" aria-label="每日任务">
+      <button id="week-tab" role="tab" type="button" aria-selected="true" aria-controls="week-panel">当前周</button>
+      <button id="stats-tab" role="tab" type="button" aria-selected="false" aria-controls="stats-panel" tabindex="-1">统计</button>
+    </div>
+    <p id="message" class="message" role="status" aria-live="polite">正在读取每日任务…</p>
+    <div id="week-panel" role="tabpanel" aria-labelledby="week-tab" hidden>
+      <section class="panel" aria-labelledby="tasks-title">
+        <header class="panel-header">
+          <div>
+            <h2 id="tasks-title">当前周任务</h2>
+            <p id="task-count"></p>
+          </div>
+          <div class="actions">
+            <button id="back-to-today" type="button" hidden>回到当前周</button>
+            <button id="refresh" type="button">刷新禅道</button>
+          </div>
+        </header>
+        <form id="import-form">
+          <label for="links">导入禅道任务</label>
+          <div class="import-controls">
+            <textarea id="links" rows="2" required maxlength="6000" placeholder="粘贴任务详情链接或任务 ID，每行一条"></textarea>
+            <button class="primary" type="submit">导入任务</button>
+          </div>
+        </form>
+        <p id="generation-blockers" class="message" data-tone="warning" hidden></p>
+        <p id="tasks-empty" class="empty" hidden>本周还没有任务。每周开始时导入要记录的禅道任务。</p>
+        <div id="tasks-table" class="table-wrap" hidden>
+          <table aria-label="本周禅道任务">
+            <thead><tr><th>ID</th><th>任务 / 所属项目</th><th>页面路由</th><th>GitLab 仓库 / 版本</th><th>创建 / 指派</th><th>开始 / 截止</th><th>暂定完结</th><th class="numeric">预计</th><th class="numeric">消耗</th><th class="numeric">剩余</th><th>状态</th><th>操作</th></tr></thead>
+            <tbody id="tasks-body"></tbody>
+          </table>
+        </div>
+        <details id="removed-tasks" hidden>
+          <summary>已移出的任务</summary>
+          <ul id="removed-task-list" class="material-list"></ul>
+        </details>
+      </section>
+
+      <section id="draft-section" class="panel" aria-labelledby="draft-title">
+        <header class="panel-header">
+          <div>
+            <h2 id="draft-title">自动填写任务</h2>
+            <p>每天 18:00 提醒进入页面生成草稿。核对后可确认写入禅道。</p>
+          </div>
+          <div class="actions">
+            <label class="date-control" for="work-date">工作日期 <input type="date" id="work-date"></label>
+            <button id="generate-draft" type="button">手动读取并生成草稿</button>
+            <span id="supplement-control" class="supplement-control" role="group" aria-label="补充工时"
+                  aria-describedby="supplement-tooltip">
+              <button id="supplement-draft" type="button" disabled>补充工时</button>
+              <span id="supplement-tooltip" role="tooltip" hidden>已满 8 小时，无需补充。</span>
+            </span>
+          </div>
+        </header>
+        <div class="metrics" aria-label="当天工时">
+          <div><span>禅道已记录</span><strong id="logged-hours">0</strong> 小时</div>
+          <div><span>本次拟填</span><strong id="draft-hours">0</strong> 小时</div>
+          <div><span>写入后合计</span><strong id="total-hours">0</strong> 小时</div>
+        </div>
+        <p id="hours-hint" class="hours-hint"></p>
+        <details id="logged-details" hidden>
+          <summary id="logged-summary">查看禅道已记录日志</summary>
+          <ul id="logged-list"></ul>
+        </details>
+        <p id="draft-note" class="draft-note" hidden></p>
+        <form id="draft-form">
+          <div id="draft-rows"></div>
+          <p id="draft-empty" class="empty" hidden>这一天还没有草稿。可添加实际做过的开发、联调、测试或排障工作。</p>
+          <button id="add-row" type="button">＋ 添加草稿</button>
+          <footer class="draft-actions">
+            <p id="draft-status"></p>
+            <div class="actions">
+              <button id="reload-day" type="button">重新读取草稿</button>
+              <button id="save-draft" type="submit" disabled>保存草稿</button>
+              <button id="recheck" type="button" hidden>核对禅道日志</button>
+              <button id="submit-draft" class="primary" type="button" disabled>确认写入禅道</button>
+            </div>
+          </footer>
+          <p id="draft-feedback" class="message" role="status" aria-live="polite" hidden></p>
+        </form>
+      </section>
+    </div>
+
+    <section id="stats-panel" class="panel" role="tabpanel" aria-labelledby="stats-tab" hidden>
+      <header class="panel-header">
+        <div>
+          <h2>每周工时统计</h2>
+          <p>按周一至周日汇总清单内任务的本人禅道日志。</p>
+        </div>
+        <label class="date-control" for="stats-week">统计周 <select id="stats-week"></select></label>
+      </header>
+      <div class="metrics">
+        <div><span>已记录工时</span><strong id="week-hours">0</strong> 小时</div>
+        <div><span>有日志的日期</span><strong id="week-days">0</strong> 天</div>
+        <div><span>待处理草稿</span><strong id="week-pending">0</strong> 条</div>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="每日工时明细">
+          <thead><tr><th>日期</th><th>已记录工时</th><th>待处理</th><th>草稿和日志</th></tr></thead>
+          <tbody id="stats-body"></tbody>
+        </table>
+      </div>
+    </section>
+    <dialog id="config-drawer" class="task-drawer" aria-labelledby="config-title">
+      <header class="drawer-header">
+        <div>
+          <h2 id="config-title">配置信息</h2>
+          <p id="config-task"></p>
+        </div>
+        <button id="config-close" class="drawer-close" type="button" aria-label="关闭配置信息" autofocus>×</button>
+      </header>
+      <div id="config-content" class="drawer-content">
+        <section class="config-section" aria-labelledby="attachments-title">
+          <h3 id="attachments-title">开发附件</h3>
+          <div id="attachment-upload" class="attachment-upload">
+            <input id="attachment-input" type="file" multiple hidden>
+            <button id="attachment-choose" type="button">上传文件</button>
+            <span class="basis">支持多选，每个文件最大 50 MB。</span>
+          </div>
+          <ul id="attachment-list" class="material-list"></ul>
+          <p id="attachments-empty" class="empty">还没有上传文件</p>
+        </section>
+        <div id="config-view"></div>
+        <form id="config-form" hidden>
+          <section class="config-section">
+            <h3>页面路由</h3>
+            <label class="sr-only" for="routes-input">页面路由（选填）</label>
+            <textarea id="routes-input" rows="3" maxlength="3000" placeholder="/config/task"></textarea>
+            <p class="basis">每行一条，也可粘贴完整页面地址。</p>
+          </section>
+          <section class="config-section">
+            <h3>GitLab</h3>
+            <label for="mapping-repo">仓库或子模块</label>
+            <div class="mapping-picker">
+              <input id="mapping-repo" role="combobox" aria-autocomplete="list" aria-controls="known-repositories" aria-expanded="false" placeholder="输入仓库或子模块名" autocomplete="off">
+              <ul id="known-repositories" class="mapping-options" role="listbox" aria-label="仓库或子模块建议" hidden></ul>
+            </div>
+            <label for="mapping-version">基础分支或版本（选填）</label>
+            <div class="mapping-picker">
+              <input id="mapping-version" role="combobox" aria-autocomplete="list" aria-controls="known-versions" aria-expanded="false" placeholder="输入或选择分支" maxlength="180" autocomplete="off">
+              <ul id="known-versions" class="mapping-options" role="listbox" aria-label="分支或版本建议" hidden></ul>
+            </div>
+            <p class="basis">分支留空时读取该仓库内本机配置作者的记录。</p>
+            <p id="mapping-help" class="basis" role="status" hidden></p>
+          </section>
+          <section class="config-section">
+            <h3>本地项目目录</h3>
+            <label class="sr-only" for="config-local-path">本地项目目录（选填）</label>
+            <div class="local-path-controls">
+              <input id="config-local-path" type="text" maxlength="2000" autocomplete="off" placeholder="选择文件夹或粘贴本机路径">
+              <button id="config-choose-directory" type="button">选择代码目录</button>
+            </div>
+            <p class="basis">选择本机 Git 工作区或其中的项目目录。留空时按 GitLab 仓库关联定位。</p>
+          </section>
+          <section class="config-section" aria-labelledby="config-resources-title">
+            <h3 id="config-resources-title">资料链接与说明</h3>
+            <div id="config-resources"></div>
+            <button id="config-add-resource" type="button">＋ 添加自定义资料</button>
+          </section>
+        </form>
+        <details id="cleanup-materials" class="config-section">
+          <summary>清理开发配置和附件</summary>
+          <p class="basis">结项后可清理路由、仓库与分支、代码目录、资料链接、附件和 Codex 绑定。任务文字、工时和 Codex 聊天历史保留。</p>
+          <label for="cleanup-scope">清理范围</label>
+          <div class="actions">
+            <select id="cleanup-scope"></select>
+            <button id="cleanup-preview" type="button">预览清理范围</button>
+          </div>
+          <div id="cleanup-plan" hidden>
+            <ul id="cleanup-task-list" class="material-list"></ul>
+            <p class="basis">清理后的配置和附件移入本机的清理备份。</p>
+            <button id="cleanup-confirm" type="button">确认清理</button>
+          </div>
+        </details>
+      </div>
+      <p id="config-feedback" class="message drawer-feedback" role="status" aria-live="polite" hidden></p>
+      <footer class="actions drawer-footer">
+        <button id="config-cancel" type="button" hidden>取消编辑</button>
+        <button id="config-edit" class="primary" type="button">编辑配置</button>
+        <button id="config-save" class="primary" type="submit" form="config-form" hidden>保存配置</button>
+      </footer>
+    </dialog>
+    <dialog id="development-drawer" class="task-drawer" aria-labelledby="development-title">
+      <header class="drawer-header">
+        <div>
+          <h2 id="development-title">Codex 开发</h2>
+          <p id="development-task"></p>
+        </div>
+        <button id="development-close" class="drawer-close" type="button" aria-label="关闭开发抽屉" autofocus>×</button>
+      </header>
+      <div class="drawer-content">
+        <section id="development-unbound" class="config-section">
+          <h3>Codex 项目</h3>
+          <label class="sr-only" for="development-workspace">Codex 项目目录</label>
+          <div class="local-path-controls">
+            <input id="development-workspace" maxlength="2000" placeholder="Codex 项目目录" autocomplete="off">
+            <button id="development-choose" type="button">选择文件夹</button>
+          </div>
+          <p class="basis">新聊天会带入任务、页面路由和开发资料，问题先填到输入框。</p>
+          <p id="development-pending" class="message development-pending" hidden>发出首条消息后，在这里刷新聊天列表即可自动关联。</p>
+          <section class="development-existing" aria-labelledby="development-existing-title">
+            <h3 id="development-existing-title">绑定已有聊天</h3>
+            <label class="sr-only" for="development-candidates">项目聊天</label>
+            <select id="development-candidates"></select>
+            <label class="sr-only" for="development-thread">Codex 聊天链接或 ID</label>
+            <input id="development-thread" placeholder="也可以粘贴 Codex 聊天链接或 ID" autocomplete="off">
+            <div class="actions">
+              <button id="development-refresh" type="button">刷新聊天列表</button>
+              <button id="development-link" type="button">绑定聊天</button>
+            </div>
+          </section>
+        </section>
+        <section id="development-bound" class="config-section" hidden>
+          <h3 id="development-thread-title"></h3>
+          <p id="development-thread-workspace" class="config-caption"></p>
+          <p class="basis">这个聊天会保留该任务的开发对话。</p>
+          <button id="development-reference" type="button" hidden>复制任务资料引用</button>
+          <code id="development-reference-path" class="config-local-path" hidden></code>
+        </section>
+      </div>
+      <p id="development-feedback" class="message drawer-feedback" role="status" aria-live="polite" hidden></p>
+      <footer class="actions drawer-footer">
+        <button id="development-unlink" type="button" hidden>解除绑定</button>
+        <button id="development-continue" class="primary" type="button" hidden>继续开发</button>
+        <button id="development-start" class="primary" type="button">新建 Codex 聊天</button>
+      </footer>
+    </dialog>
+  </main>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "zentao_url": "https://zentao.example.com",
+  "zentao_aliases": [],
+  "zentao_account": "",
+  "zentao_login_file": "",
+  "git_root": "",
+  "git_name": "",
+  "git_email": "",
+  "repository_prefixes": [],
+  "gitlab_url": "",
+  "gitlab_aliases": [],
+  "gitlab_account": "",
+  "gitlab_token_file": "",
+  "branch_suffixes": ["dev"]
+}

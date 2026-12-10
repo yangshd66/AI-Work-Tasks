@@ -1,0 +1,17 @@
+# Runtime configuration, credentials, drafts, attachments and backups are device-local.
+/.local/
+/.env
+/.env.*
+local.json
+禅道任务.json
+Codex开发聊天.json
+开发资料/
+清理备份/
+.locks/
+**/__pycache__/
+*.py[cod]
+*.key
+*.pem
+.DS_Store
+.idea/
+.venv/

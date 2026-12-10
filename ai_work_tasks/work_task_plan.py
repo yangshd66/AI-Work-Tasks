@@ -1,0 +1,516 @@
+"""Match weekly tasks to local Git versions and prepare drafts without writing ZenTao."""
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import Request, build_opener
+
+from .runtime import TZ, configuration, local_path, service_hosts, service_url
+from .work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
+from .work_task_routes import component_score, route_component_scopes
+
+from .zentao_tasks import SameSiteRedirect, ZenTaoError
+FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
+DAILY_TARGET = 8
+MAX_DRAFT_ROWS = 30
+BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
+COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
+CHANGE_VERB = r'(?=修复|调整|优化|实现|新增|完善|对齐|更新|补充|处理|统一|移除|改进|重构|增加|修正|修改|补齐|整理|解决|支持)'
+
+
+def finish_date(task):
+    try:
+        deadline = date.fromisoformat(task.get('deadline', ''))
+    except ValueError:
+        return None
+    if deadline.weekday() in (5, 6):
+        return deadline - timedelta(days=deadline.weekday() - 5)
+    return None
+
+
+def has_code_source(task):
+    return bool(task.get('mapping') or task.get('local_path'))
+
+
+def in_version(branch, version, *, source=False, suffixes=('dev',)):
+    if branch == version or branch.startswith(version + '/'):
+        return True
+    return (source and version.rsplit('/', 1)[-1] in suffixes
+            and '/' in version and branch.rpartition('/')[0] == version.rpartition('/')[0])
+
+
+def repo_catalog(repo=None, *, root=None):
+    base = git_root(root)
+    folders, warnings = repositories(base, configuration(root).get('repository_prefixes', []))
+    catalog = {folder.relative_to(base).as_posix(): folder for folder in folders}
+    if repo is None:
+        return {'repos': sorted(catalog), 'warnings': warnings}
+    folder = catalog.get(repo)
+    if not folder:
+        raise ValueError('请选择本机已检出的仓库或子模块。')
+    if not folder.resolve().is_relative_to(base.resolve()):
+        raise ValueError('所选仓库不在本机代码目录中。')
+    return folder
+
+
+def refs_for(folder):
+    refs = git(folder, 'for-each-ref', '--format=%(refname)', *BRANCH_PREFIXES)
+    return {ref: ref.removeprefix('refs/remotes/origin/').removeprefix('refs/heads/')
+            for ref in refs.splitlines() if not ref.endswith('/HEAD')}
+
+
+def versions_for(repo=None, local_path='', *, root=None):
+    selected_repo = repo_catalog(repo, root=root) if repo else None
+    if local_path:
+        directory, folder, _scope = local_project(local_path)
+    else:
+        directory = folder = selected_repo
+    try:
+        branches = set(refs_for(folder).values())
+        current = git(folder, 'branch', '--show-current').strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError('无法读取所选仓库的本地分支。') from error
+    personal = set(configuration(root).get('branch_suffixes', ['dev']))
+    versions = {value.rpartition('/')[0] for value in branches
+                if '/' in value and value.rsplit('/', 1)[-1] in personal}
+    choices = sorted(branches | versions, key=lambda name: (
+        name != current, name not in versions and name.rsplit('/', 1)[-1] not in personal, name))
+    try:
+        gitlab = service_url(configuration(root).get('gitlab_url'))
+        project_url = f'{gitlab}/{gitlab_project(selected_repo or folder, root)}'
+    except (OSError, subprocess.SubprocessError, ValueError):
+        project_url = ''
+    return {'versions': choices, 'current': current, 'project_url': project_url, 'checkout_path': str(directory)}
+
+
+def normalize_mapping(repo, version='', local_path='', *, root=None):
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError('请选择仓库或子模块。')
+    if not isinstance(version, str):
+        raise ValueError('请填写有效的 Git 版本或分支名。')
+    repo, version = repo.strip(), version.strip()
+    if not version:
+        repo_catalog(repo, root=root)
+    else:
+        if len(version) > 180 or not re.fullmatch(r'[\w./-]+', version):
+            raise ValueError('请填写有效的 Git 版本或分支名。')
+        if not any(branch == version or branch.startswith(version + '/') for branch in versions_for(repo, local_path, root=root)['versions']):
+            raise ValueError('该仓库没有这个本地版本或分支。请核对版本，或先在本机检出对应分支。')
+    return {'repo': repo, 'version': version}
+
+
+def gitlab_project(folder, root):
+    origin = git(folder, 'remote', 'get-url', 'origin').strip()
+    settings = configuration(root)
+    hosts = service_hosts(settings.get('gitlab_url'), settings.get('gitlab_aliases', []))
+    scp = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):(.+)', origin) if '://' not in origin else None
+    if scp:
+        host, project = scp.groups()
+    else:
+        parsed = urlsplit(origin)
+        host = parsed.netloc.rsplit('@', 1)[-1]
+        project = parsed.path.lstrip('/')
+    if host.casefold() not in hosts:
+        raise ValueError('所选仓库的 origin 不属于本机配置的 GitLab。')
+    project = project.removesuffix('.git')
+    if not re.fullmatch(r'[\w.-]+(?:/[\w.-]+)+', project):
+        raise ValueError('无法识别所选仓库的 GitLab 项目。')
+    return project
+
+
+def connect_gitlab(root, folder):
+    settings = configuration(root)
+    base = service_url(settings.get('gitlab_url'))
+    account = settings.get('gitlab_account')
+    if not account:
+        raise ValueError('请先配置本人 GitLab 用户名。')
+    helper = settings.get('gitlab_auth_helper')
+    if helper:
+        path = local_path(root, helper)
+        spec = importlib.util.spec_from_file_location('work_task_gitlab_auth', path)
+        if not spec or not spec.loader or not path.is_file():
+            raise ValueError('找不到本机指定的 GitLab 登录工具。')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        api, _method = module.connect(str(folder))
+    else:
+        token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
+        token_file = settings.get('gitlab_token_file')
+        if not token and token_file:
+            token = local_path(root, token_file).read_text(encoding='utf-8').strip()
+        if not token:
+            raise ValueError('请配置本机 GitLab API 凭据。')
+        opener = build_opener(SameSiteRedirect())
+
+        def api(path):
+            request = Request(base + '/api/v4/' + path, headers={'PRIVATE-TOKEN': token})
+            try:
+                with opener.open(request, timeout=20) as response:
+                    return json.load(response)
+            except (OSError, ValueError, ZenTaoError) as error:
+                raise ValueError('GitLab API 不可用，请核对连接和权限。') from error
+
+    user = api('user')
+    if not isinstance(user, dict) or user.get('username') != account:
+        raise ValueError('GitLab 登录账号与本机配置的用户名不匹配。')
+    return api
+
+
+def latest_delivery(api, project, version, day, *, gitlab, author, suffixes=('dev',)):
+    prefix = f'projects/{quote(project, safe="")}/merge_requests?'
+    until = (day + timedelta(days=1)).isoformat() + 'T00:00:00+08:00'
+    for page in range(1, 11):
+        params = {
+            'author_username': author, 'state': 'all', 'order_by': 'created_at', 'sort': 'desc',
+            'created_before': until, 'per_page': 100, 'page': page,
+        }
+        results = api(prefix + urlencode(params))
+        if not isinstance(results, list):
+            raise ValueError('GitLab 未返回可用的合并请求。')
+        for item in results:
+            if item.get('author', {}).get('username') != author:
+                continue
+            if version and not any(in_version(item.get(key, ''), version, source=True, suffixes=suffixes)
+                                   for key in ('source_branch', 'target_branch')):
+                continue
+            created = datetime.fromisoformat(item['created_at'].replace('Z', '+00:00')).astimezone(TZ).date()
+            if created > day:
+                continue
+            ident = str(item.get('iid', ''))
+            if re.fullmatch(r'[1-9]\d*', ident):
+                return {'url': f'{gitlab}/{project}/-/merge_requests/{ident}', 'id': ident}
+        if len(results) < 100:
+            break
+    return None
+
+
+def generation_blockers(tasks):
+    active = [task for task in tasks if task['active']]
+    if not active:
+        return ['本周还没有任务，请先导入禅道任务。']
+    missing = [f'#{task["id"]}' for task in active
+               if task.get('status', '') not in ('done', 'closed', 'cancel') and not has_code_source(task)]
+    return ['读取代码前，请为以下任务设置本地项目目录，或关联 GitLab 仓库：' + '、'.join(missing)] if missing else []
+
+
+def route_match_score(routes, paths):
+    lengths = []
+    for route in routes:
+        static = re.split(r'/(?:[:*]|\[)', route.casefold(), maxsplit=1)[0].rstrip('/')
+        if static and re.search(re.escape(static) + r'''(?=$|[/.?#\s"'，。；、）])''', paths):
+            lengths.append(len(static))
+    return max(lengths, default=0)
+
+
+def explicit_task_ids(text):
+    return set(re.findall(r'(?:禅道|任务|task|#)[\s#:：-]*(\d{3,})', text))
+
+
+def relevant_task(commit, tasks, scopes=None):
+    text = ' '.join((commit['subject'], *commit['files'])).casefold()
+    explicit = explicit_task_ids(text)
+    if explicit:
+        matched = [task for task in tasks if task['id'] in explicit]
+        return matched[0] if len(matched) == 1 else None
+    if len(tasks) == 1:
+        return tasks[0]
+    if any(task.get('routes') for task in tasks):
+        evidence = [(commit['subject'], tasks)]
+        unresolved = [task for task in tasks if not scopes or not scopes.get(task['id'])]
+        if unresolved:
+            evidence.extend(('/' + file.lstrip('/'), unresolved) for file in commit['files'])
+        route_tasks = set()
+        for item, candidates in evidence:
+            scores = [(route_match_score(task.get('routes', []), item.casefold()), task['id'])
+                      for task in candidates]
+            highest = max((score for score, _key in scores), default=0)
+            if highest:
+                route_tasks.update(key for score, key in scores if score == highest)
+        if route_tasks:
+            tasks = [task for task in tasks if task['id'] in route_tasks]
+            if len(tasks) == 1:
+                return tasks[0]
+    scores = []
+    for task in tasks:
+        title = re.sub(r'【.*?】', '', task['name']).casefold()
+        groups = re.findall(r'[\u4e00-\u9fff]+|[a-z][a-z0-9]+', title)
+        terms = {word[i:i+4] for word in groups for i in range(len(word) - 3)}
+        scores.append((sum(term in text for term in terms), task))
+    scores.sort(key=lambda pair: pair[0], reverse=True)
+    return scores[0][1] if scores and scores[0][0] > scores[1][0] else None
+
+
+def assign_commit(commit, tasks, scopes, available_files=None):
+    """Group files from a shared commit by their uniquely matching task."""
+    files_by_task = available_files if available_files is not None else {task['id']: set(commit['files']) for task in tasks}
+
+    def for_task(key):
+        return dict(commit, files=[file for file in commit['files'] if file in files_by_task[key]])
+
+    explicit = explicit_task_ids(commit['subject'].casefold())
+    if explicit:
+        tasks = [task for task in tasks if task['id'] in explicit]
+        if len(tasks) == 1:
+            return {tasks[0]['id']: for_task(tasks[0]['id'])}
+        if not tasks:
+            return {}
+    if len(tasks) == 1:
+        return {tasks[0]['id']: for_task(tasks[0]['id'])}
+    grouped = defaultdict(list)
+    for file in commit['files']:
+        scores = [(component_score(file, scopes.get(task['id'], ())), task['id'])
+                  for task in tasks if file in files_by_task[task['id']]]
+        highest = max((score for score, _ in scores), default=0)
+        matched = [key for score, key in scores if score == highest and score > 0]
+        if not matched and len(scores) == 1:
+            matched = [scores[0][1]]
+        if len(matched) == 1:
+            grouped[matched[0]].append(file)
+    if not grouped:
+        task = relevant_task(commit, tasks, scopes)
+        return {task['id']: for_task(task['id'])} if task else {}
+    if len(grouped) == 1:
+        key, files = next(iter(grouped.items()))
+        return {key: dict(commit, files=files)}
+    assignments = {}
+    for key, files in grouped.items():
+        names = [PurePosixPath(file).name for file in files[:5]]
+        details = '、'.join(dict.fromkeys(names))
+        if len(files) > 5:
+            details += f'等 {len(files)} 个文件'
+        work = '调整页面相关文件（' + details + '）'
+        assignments[key] = dict(commit, subject=work, files=files)
+    return assignments
+
+
+def hour_units(value):
+    return round(float(value or 0) * 100)
+
+
+def daily_gap(day, logs, rows):
+    logged = sum(hour_units(log['hours']) for log in logs)
+    pending = sum(hour_units(row['hours']) for row in rows
+                  if row.get('status', 'draft') in ('draft', 'sending')
+                  and (not row.get('finished_at') or row['finished_at'].startswith(day.isoformat())))
+    return max(0, DAILY_TARGET * 100 - logged - pending)
+
+
+def work_content(subjects):
+    changes = []
+    for subject in subjects:
+        for part in re.split(r'[；;\n]+', subject):
+            part = re.sub('^' + COMMIT_PREFIX, '', part.strip(), flags=re.IGNORECASE)
+            part = re.sub(r'(?<=\s)' + COMMIT_PREFIX + CHANGE_VERB, '；', part, flags=re.IGNORECASE)
+            changes.extend(item.strip() for item in part.split('；') if item.strip())
+    return '；'.join(changes)
+
+
+def allocate_hours(candidates, budget, *, minimum=0):
+    """Distribute whole hours by weight without exceeding task capacity."""
+    ranked = sorted(candidates, key=lambda item: (-item[2], -item[1], item[0]))
+    assigned = {key: 0 for key, _, _ in ranked}
+    for key, capacity, _ in ranked:
+        grant = min(minimum, capacity, budget)
+        assigned[key] = grant
+        budget -= grant
+    for _ in range(budget):
+        selected = min(((assigned[key] / weight, key) for key, limit, weight in ranked
+                        if assigned[key] < limit), default=None, key=lambda item: item[0])
+        if selected is None:
+            break
+        assigned[selected[1]] += 1
+    return assigned
+
+
+def project_activity(task, day):
+    consumed = hour_units(task.get('consumed'))
+    remaining = hour_units(task.get('remaining'))
+    progress = consumed / (consumed + remaining) if consumed + remaining else 0
+    try:
+        start = date.fromisoformat(task.get('start') or '')
+        end = date.fromisoformat(task.get('deadline') or '')
+        if end > start:
+            progress = max(progress, (day - start) / (end - start))
+    except ValueError:
+        pass
+    name = task.get('name', '')
+    topic = next((word for word in ('表单', '图表', '列表', '接口', '页面') if word in name), '功能')
+    if progress < 1 / 3:
+        options = (f'确认{topic}需求和验收细节', f'梳理{topic}需求场景，核对交互规则',
+                   f'讨论{topic}需求边界和异常场景')
+    elif progress < 2 / 3:
+        options = (f'核对{topic}实现细节，完善数据校验', f'讨论{topic}联调问题，梳理数据处理',
+                   f'梳理{topic}实现逻辑，核对数据异常分支')
+    else:
+        options = (f'调整{topic}布局和样式细节', f'核对{topic}布局，整理相关交互逻辑',
+                   f'梳理{topic}布局及状态展示，优化相关逻辑')
+        if topic == '接口':
+            options = ('整理接口字段和状态处理', '核对接口边界，梳理错误处理逻辑', '调整接口调用逻辑，核对返回结果')
+    index = (day.toordinal() + int(task.get('id') or 0)) % len(options)
+    return options[index]
+
+
+def supplemental_proposals(day, tasks, logs, drafts):
+    budget = math.ceil(daily_gap(day, logs, drafts) / 100)
+    if not budget:
+        return []
+    current = {row['task_id']: row for row in drafts if row['status'] == 'draft'}
+    blocked = {row['task_id'] for row in drafts if row['status'] == 'sending' or
+               (row['status'] == 'written' and row.get('mode') == 'finish')}
+    logged = {log['task_id'] for log in logs}
+    candidates = []
+    for task in tasks:
+        key = task['id']
+        if key in blocked or task.get('status') not in FINISHABLE:
+            continue
+        start = task.get('start') or ''
+        if start > day.isoformat():
+            continue
+        row = current.get(key, {})
+        if row.get('finished_at') and not row['finished_at'].startswith(day.isoformat()):
+            continue
+        capacity = (hour_units(task.get('remaining')) - hour_units(row.get('hours'))) // 100
+        if capacity <= 0:
+            continue
+        weight = math.sqrt(capacity) * (1 + math.log1p(row.get('code_size', 0) / 40))
+        if row or key in logged:
+            weight *= 2
+        candidates.append((key, capacity, weight))
+    ranked = sorted(candidates, key=lambda item: (-item[2], -item[1], item[0]))
+    new_rows = [item for item in ranked if item[0] not in current][:max(0, MAX_DRAFT_ROWS - len(current))]
+    eligible = [item for item in ranked if item[0] in current] + new_rows
+    allocated = allocate_hours(eligible, budget, minimum=1 if budget == 1 else 0)
+    return [dict(task_id=task['id'], hours=allocated[task['id']], work=project_activity(task, day))
+            for task in tasks if allocated.get(task['id'])]
+
+
+def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
+    settings = configuration(root)
+    suffixes = settings.get('branch_suffixes', ['dev'])
+    groups = defaultdict(list)
+    for task in tasks:
+        if task.get('status') in FINISHABLE and has_code_source(task):
+            mapping = task.get('mapping') or {}
+            groups[(mapping.get('repo', ''), mapping.get('version') or '', task.get('local_path') or '')].append(task)
+    rows = []
+    notes = []
+    api = None
+    assigned = defaultdict(list)
+    evidence_by_commit = {}
+    commit_tasks = defaultdict(dict)
+    commit_scopes = defaultdict(lambda: defaultdict(set))
+    available_files = defaultdict(lambda: defaultdict(set))
+    logged_tasks = {log['task_id'] for log in logs}
+    deliveries = {}
+    for (repo, version, local_path), grouped in groups.items():
+        source = local_path or repo
+        names = f'{source} · {version}' if version else source
+        try:
+            if local_path:
+                _directory, folder, project_path = local_project(local_path)
+            else:
+                folder, project_path = repo_catalog(repo, root=root), ''
+            path_options = {'project_path': project_path} if project_path else {}
+            revision = 'HEAD'
+            matching = None
+            if version:
+                refs = refs_for(folder)
+                matching = [ref for ref, name in refs.items() if in_version(name, version, source=True, suffixes=suffixes)]
+                if not matching:
+                    raise ValueError('本机没有对应的版本引用。')
+                revision = next((ref for ref in matching if refs[ref] == version), matching[0])
+            evidence = read_repo(folder, git_root(root) or folder, *identity(root, folder), day, matching, **path_options)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            notes.append(f'{names} 的本地记录暂不可读。请核对本地项目目录、仓库和分支。')
+            continue
+        try:
+            configured = {route for task in grouped for route in task.get('routes', ())}
+            by_route = route_component_scopes(folder, revision, configured, **path_options) if evidence['commits'] else {}
+        except (OSError, subprocess.SubprocessError):
+            by_route = {}
+            notes.append(f'{names} 的菜单路由暂不可读，请核对相关提交。')
+        for commit in evidence['commits']:
+            sha = commit['commit']
+            known = evidence_by_commit.setdefault(sha, dict(commit, changes={}))
+            known['files'] = list(dict.fromkeys(known['files'] + commit['files']))
+            known['changes'].update(commit.get('changes', {}))
+            commit_tasks[sha].update((task['id'], task) for task in grouped)
+            for task in grouped:
+                available_files[sha][task['id']].update(commit['files'])
+                for route in task.get('routes', ()):
+                    commit_scopes[sha][task['id']].update(by_route.get(route, ()))
+        if evidence['working_tree']:
+            notes.append(f'{source} 有未提交改动，日期和归属待核对。')
+        finishing = [task for task in grouped if finish_date(task) == day]
+        if finishing:
+            try:
+                delivery_repo = repo_catalog(repo, root=root) if repo and local_path else folder
+                if api is None:
+                    api = connect(root, delivery_repo)
+                delivery = latest_delivery(api, gitlab_project(delivery_repo, root), version, day,
+                                           gitlab=service_url(settings.get('gitlab_url')),
+                                           author=settings.get('gitlab_account'), suffixes=suffixes)
+            except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
+                delivery = None
+            if delivery:
+                deliveries.update((task['id'], delivery) for task in finishing)
+            else:
+                notes.append(f'{names} 暂无可核验的本人合并请求，请核对版本与交付物。')
+    unassigned = []
+    for sha, commit in evidence_by_commit.items():
+        assignments = assign_commit(commit, list(commit_tasks[sha].values()), commit_scopes[sha], available_files[sha])
+        for key, evidence in assignments.items():
+            assigned[key].append(evidence)
+        if not assignments:
+            unassigned.append(commit['subject'])
+    existing_tasks = {row['task_id']: row for row in existing}
+    code = {}
+    candidates = []
+    for task in tasks:
+        key = task['id']
+        if key in existing_tasks or key in logged_tasks or not assigned[key]:
+            continue
+        commits = assigned[key]
+        files = {file for item in commits for file in item['files']}
+        if not files:
+            continue
+        lines = sum(item.get('changes', {}).get(file, 0) for item in commits for file in item['files'])
+        size = lines + 12 * len(files)
+        code[key] = (commits, lines, len(files), size)
+        capacity = max(0, hour_units(task.get('remaining')) // 100)
+        limit = min(capacity, min(4, max(1, math.ceil(size / 80))))
+        if limit:
+            weight = (1 + math.sqrt(size / 40)) * (1 + math.sqrt(capacity / 8))
+            candidates.append((key, limit, weight))
+    planned = allocate_hours(candidates, math.ceil(daily_gap(day, logs, existing) / 100), minimum=1)
+    for task in tasks:
+        key = task['id']
+        existing_row = existing_tasks.get(key)
+        can_finish = key in deliveries and (not existing_row or
+                     (existing_row['status'] == 'written' and existing_row.get('mode') != 'finish'))
+        commits, lines, files, size = code.get(key, ([], 0, 0, 0))
+        guess = planned.get(key, 0)
+        git_basis = f'Git：{files} 个文件，增删 {lines} 行。' if commits else ''
+        if can_finish:
+            delivery = deliveries[key]
+            rows.append(dict(task_id=key, mode='finish', work='完成', hours=guess, code_size=size,
+                             finished_at=day.isoformat() + ' 19:00', review_url=delivery['url'],
+                             ai=80, basis=('交付物取此分支范围内最新的本人合并请求。' if (task.get('mapping') or {}).get('version')
+                                          else '交付物取此仓库内最新的本人合并请求。') +
+                             git_basis + ('本次耗时为估算，请核对。' if guess else '请核对是否有额外实际耗时。')))
+        elif guess:
+            subjects = dict.fromkeys(item['subject'] for item in commits)
+            work = (work_content(subjects) or task['name'])[:600]
+            basis = git_basis + '提交：' + '、'.join(item['commit'] for item in commits[:12]) + '。本次工时为估算，请核对。'
+            rows.append(dict(task_id=key, work=work, hours=guess, basis=basis, code_size=size))
+    if unassigned:
+        notes.append('以下提交还不能唯一对应任务，请核对：' + '；'.join(unassigned[:8]))
+    if not rows and not existing:
+        notes.insert(0, '当前没有可归属到任务的代码提交或交付物。')
+    return rows, '\n'.join(dict.fromkeys(notes))[:1800]

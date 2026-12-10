@@ -1,0 +1,120 @@
+"""Serve the standalone daily-task workspace on the local computer."""
+import argparse
+import json
+import secrets
+import shutil
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+from .runtime import configuration, default_data_dir
+from .work_task_materials import MAX_UPLOAD
+from . import work_tasks
+
+
+class TaskServer(ThreadingHTTPServer):
+    def __init__(self, port, root):
+        self.root = root
+        self.token = secrets.token_urlsafe(32)
+        super().__init__(('127.0.0.1', port), Handler)
+
+    @property
+    def address(self):
+        return f'http://127.0.0.1:{self.server_port}'
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, payload, mime='application/json; charset=utf-8'):
+        if not isinstance(payload, bytes):
+            payload = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        elif mime.startswith('text/html'):
+            payload = payload.replace(b'  <link rel="icon" href="/favicon.svg">\n', b'')
+            payload = payload.replace(b'  <link rel="stylesheet" href="/navigation.css">\n', b'')
+        self.headers_for(status, len(payload), mime)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def headers_for(self, status, size, mime):
+        self.send_response(status)
+        self.send_header('Content-Length', str(size))
+        self.send_header('Content-Type', mime)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+
+    def send_attachment(self, path):
+        with path.open('rb') as source:
+            self.headers_for(200, path.stat().st_size, 'application/octet-stream')
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(path.name))
+            self.end_headers()
+            shutil.copyfileobj(source, self.wfile)
+
+    def local_host(self):
+        return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
+
+    def do_GET(self):
+        if not self.local_host():
+            return self.send(403, {'error': '请使用本机启动地址。'})
+        url = urlsplit(self.path)
+        if url.path == '/':
+            self.send_response(302)
+            self.send_header('Location', '/daily/tasks')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            return
+        try:
+            if work_tasks.handle_get(self, url, self.server.root, self.server.token, parse_qs(url.query)):
+                return
+        except (ValueError, OSError, TypeError) as error:
+            return self.send(400, {'error': str(error)})
+        self.send(404, {'error': '页面不存在。'})
+
+    def do_POST(self):
+        origin = self.headers.get('Origin')
+        if (not self.local_host() or (origin and origin != self.server.address)
+                or self.headers.get('X-Notebook-Token') != self.server.token):
+            return self.send(403, {'error': '保存请求未获本地授权，请刷新页面。'})
+        url = urlsplit(self.path)
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if url.path == '/api/work-tasks/attachment-upload' and 0 < length <= MAX_UPLOAD:
+                return work_tasks.handle_upload(self, self.server.root, parse_qs(url.query), length)
+            if not 0 < length <= 2_000_000 or url.path == '/api/work-tasks/attachment-upload':
+                raise ValueError('内容过长或为空。')
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError('请求内容格式错误。')
+            if work_tasks.handle_post(self, url.path, body, self.server.root):
+                return
+        except FileExistsError as error:
+            return self.send(409, {'error': str(error)})
+        except (ValueError, OSError, TypeError) as error:
+            return self.send(400, {'error': str(error)})
+        self.send(404, {'error': '操作不存在。'})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-dir', type=Path, default=default_data_dir())
+    parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--open', action='store_true')
+    args = parser.parse_args()
+    root = args.data_dir.expanduser().resolve()
+    configuration(root)
+    with TaskServer(args.port, root) as server:
+        url = server.address + '/daily/tasks'
+        print(url, flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == '__main__':
+    main()
