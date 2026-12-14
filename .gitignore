@@ -4,6 +4,12 @@
 /.env.*
 local.json
 禅道任务.json
+workspace.json
+skills-directory.json
+/skills/
+/desktop/dist/
+/desktop/build/
+*.spec
 Codex开发聊天.json
 开发资料/
 清理备份/

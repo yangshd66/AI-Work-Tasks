@@ -289,7 +289,8 @@ class TaskStore:
             for ident in sorted(keys, key=int):
                 copies = self.copies(data, ident)
                 config = {
-                    start: dict(task_configuration(item), attachments=item.get('attachments', []))
+                    start: dict(task_configuration(item), attachments=item.get('attachments', []),
+                                workspace=item.get('workspace', {}))
                     for start, item in copies.items()
                 }
                 attachment_names = [item['name'] for item in self.attachments(data, ident)]
@@ -312,7 +313,7 @@ class TaskStore:
             with self.materials.recycle(moves, {'project': project, 'tasks': snapshot}):
                 for ident in snapshot:
                     for item in self.copies(data, ident).values():
-                        for field in (*task_configuration(item), 'attachments'):
+                        for field in (*task_configuration(item), 'attachments', 'workspace'):
                             item.pop(field, None)
                 remaining = {ident: binding for ident, binding in bindings.items() if ident not in keys}
                 if remaining != bindings:
@@ -382,16 +383,23 @@ class TaskStore:
         week['logs'] = {i: log for i, log in week['logs'].items() if log['task_id'] != key}
         week['logs'].update(logs)
 
-    def sync(self, client, week, day, key):
+    def sync(self, client, week, day, key, *, data=None):
         detail = client.details(key)
         entries = client.worklog(key)
         previous = week['tasks'].get(key, {})
+        if not previous and data:
+            earlier = [item for start, item in self.copies(data, key).items()
+                       if start < monday(day).isoformat() and same_project(item, detail)]
+            if earlier:
+                previous = dict(earlier[-1], active=True, attachments=[])
+        if 'workspace' in previous:
+            detail['workspace'] = previous['workspace']
         detail.update(task_configuration(previous), active=previous.get('active', True),
                       attachments=previous.get('attachments', []))
         self.store_logs(week, key, day, entries)
         week['tasks'][key] = detail
 
-    def update_tasks(self, action, week, day, body):
+    def update_tasks(self, action, week, day, body, *, data=None):
         tasks = week['tasks']
         if action in ('remove', 'map', 'routes', 'config'):
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
@@ -426,7 +434,7 @@ class TaskStore:
         warnings = []
         for key in keys:
             try:
-                self.sync(client, week, day, key)
+                self.sync(client, week, day, key, data=data)
                 tasks[key]['active'] = True
             except ZenTaoError as error:
                 warnings.append(f'#{key}：{error}')
@@ -454,6 +462,8 @@ class TaskStore:
             normalize_mapping(repo, version, path, root=self.root)
         if not repo and path != previous_path:
             self.check_finish_source(week, key)
+        if path != previous_path or task.get('mapping'):
+            task.get('workspace', {}).pop('branch', None)
         task.update(local_path=path, routes=routes, resources=resources)
 
     @staticmethod
@@ -756,7 +766,7 @@ class TaskStore:
             week = self.week(data, day)
             warnings = []
             if action in ('import', 'refresh', 'remove', 'map', 'routes', 'config'):
-                warnings = self.update_tasks(action, week, day, body)
+                warnings = self.update_tasks(action, week, day, body, data=data)
             elif action == 'save':
                 self.save_draft(week, day, body, scheduled=scheduled)
             elif action in ('submit', 'recheck'):
@@ -853,7 +863,8 @@ def handle_post(handler, path, body, root):
     try:
         store = TaskStore(root)
         if path == '/api/work-tasks/choose-directory':
-            handler.send(200, {'path': choose_directory(clean(body.get('start', ''), 2000, '请检查本地项目目录。'), root)})
+            picker = getattr(handler.server, 'choose_directory', choose_directory)
+            handler.send(200, {'path': picker(clean(body.get('start', ''), 2000, '请检查本地项目目录。'), root)})
         elif path == '/api/work-tasks/development':
             from .work_task_development import DevelopmentChats
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), root)

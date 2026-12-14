@@ -134,7 +134,7 @@ def connect_gitlab(root, folder):
     account = settings.get('gitlab_account')
     if not account:
         raise ValueError('请先配置本人 GitLab 用户名。')
-    helper = settings.get('gitlab_auth_helper')
+    helper = None if settings.get('gitlab_keyring') else settings.get('gitlab_auth_helper')
     if helper:
         path = local_path(root, helper)
         spec = importlib.util.spec_from_file_location('work_task_gitlab_auth', path)
@@ -145,6 +145,9 @@ def connect_gitlab(root, folder):
         api, _method = module.connect(str(folder))
     else:
         token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
+        if settings.get('gitlab_keyring'):
+            from .workspace_connections import stored_secret
+            token = stored_secret(settings, 'gitlab')
         token_file = settings.get('gitlab_token_file')
         if not token and token_file:
             token = local_path(root, token_file).read_text(encoding='utf-8').strip()
@@ -423,7 +426,8 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
     for task in tasks:
         if task.get('status') in FINISHABLE and has_code_source(task):
             mapping = task.get('mapping') or {}
-            groups[(mapping.get('repo', ''), mapping.get('version') or '', task.get('local_path') or '')].append(task)
+            version = mapping.get('version') if mapping else task.get('workspace', {}).get('branch')
+            groups[(mapping.get('repo', ''), version or '', task.get('local_path') or '')].append(task)
     rows = []
     notes = []
     api = None

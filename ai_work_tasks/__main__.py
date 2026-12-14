@@ -10,14 +10,21 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from .runtime import configuration, default_data_dir
 from .work_task_materials import MAX_UPLOAD
-from . import work_tasks
+from . import work_tasks, workspace
+from .workspace_ai import Runs
+from .zentao_tasks import ZenTaoError
 
 
 class TaskServer(ThreadingHTTPServer):
     def __init__(self, port, root):
         self.root = root
         self.token = secrets.token_urlsafe(32)
+        self.workspace = workspace.Workspace(root, Runs())
         super().__init__(('127.0.0.1', port), Handler)
+
+    def server_close(self):
+        self.workspace.runs.cancel()
+        super().server_close()
 
     @property
     def address(self):
@@ -45,6 +52,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:")
 
     def send_attachment(self, path):
         with path.open('rb') as source:
@@ -62,11 +71,16 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if url.path == '/':
             self.send_response(302)
-            self.send_header('Location', '/daily/tasks')
+            self.send_header('Location', '/workspace')
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             return
         try:
+            if url.path in workspace.ASSETS:
+                asset, mime = workspace.ASSETS[url.path]
+                return self.send(200, Path(__file__).with_name(asset).read_bytes(), mime + '; charset=utf-8')
+            if url.path == '/api/workspace':
+                return self.send(200, dict(self.server.workspace.state(), token=self.server.token))
             if work_tasks.handle_get(self, url, self.server.root, self.server.token, parse_qs(url.query)):
                 return
         except (ValueError, OSError, TypeError) as error:
@@ -88,8 +102,13 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError('请求内容格式错误。')
+            if url.path.startswith('/api/workspace/'):
+                result = self.server.workspace.action(url.path.split('/')[-1], body)
+                return self.send(200, result)
             if work_tasks.handle_post(self, url.path, body, self.server.root):
                 return
+        except ZenTaoError as error:
+            return self.send(502, {'error': str(error)})
         except FileExistsError as error:
             return self.send(409, {'error': str(error)})
         except (ValueError, OSError, TypeError) as error:
@@ -102,11 +121,12 @@ def main():
     parser.add_argument('--data-dir', type=Path, default=default_data_dir())
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--open', action='store_true')
+    parser.add_argument('--workspace', action='store_true', help='打开角色工作台')
     args = parser.parse_args()
     root = args.data_dir.expanduser().resolve()
     configuration(root)
     with TaskServer(args.port, root) as server:
-        url = server.address + '/daily/tasks'
+        url = server.address + ('/workspace' if args.workspace else '/daily/tasks')
         print(url, flush=True)
         if args.open:
             webbrowser.open(url)

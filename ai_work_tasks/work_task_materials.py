@@ -26,7 +26,7 @@ class Materials:
         self.directory = Path(root)
 
     def task_directory(self, key):
-        if not re.fullmatch(r'[1-9]\d{0,9}', key):
+        if not re.fullmatch(r'[1-9]\d{0,9}|local-[a-f0-9]{32}', key):
             raise ValueError('任务 ID 不正确。')
         directory = self.directory / '开发资料' / key
         if not directory.resolve().is_relative_to(self.directory.resolve()):

@@ -5,6 +5,7 @@ const hourFormat = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const labels = {wait: '未开始', doing: '进行中', done: '已完成', pause: '已暂停', cancel: '已取消', closed: '已关闭'};
 const params = new URLSearchParams(location.search);
+if (params.get('from') === 'workspace' && byId('workspace-back')) byId('workspace-back').hidden = false;
 let state;
 let token;
 let statsWeek;
