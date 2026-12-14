@@ -1,6 +1,5 @@
 """Personal pipeline. ZenTao fields stay upstream-owned; decisions stay on this device."""
 import json
-from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
@@ -64,6 +63,11 @@ def history(work, role, text):
     del records[150:]
 
 
+def requirements_ready(item):
+    return ((item.get('acceptance') or item.get('story_verify'))
+            and (item.get('requirement') or item.get('description') or item.get('story_spec')))
+
+
 class Workspace:
     def __init__(self, root, runs):
         self.root = root
@@ -103,21 +107,52 @@ class Workspace:
         item['revision'] = ai.digest(item)
         return item
 
-    def state(self):
+    @staticmethod
+    def summary(key, week, task):
+        work = task.get('workspace', {})
+        return dict(key=key, id=task['id'], week=week, name=task.get('name', ''),
+                    project=task.get('project', ''), deadline=task.get('deadline', ''),
+                    status=task.get('status', ''), stage=work.get('stage', 'dev'),
+                    release=work.get('release', ''), archived=work.get('archived', False),
+                    updated=work.get('updated', ''))
+
+    def state(self, summary=False):
         local = self.read()
-        data = self.store.read()
-        tasks = [self.view(data, key, *record) for key, record in self.records(local, data).items()]
-        tasks.sort(key=lambda t: (t.get('updated', '')[:10] or t['week'], t.get('updated', ''), t['id']), reverse=True)
         role = local['role']
+        data = self.store.read() if role or not summary else {}
+        records = self.records(local, data) if role or not summary else {}
+        tasks = [self.summary(key, *record) if summary else self.view(data, key, *record)
+                 for key, record in records.items()]
+        tasks.sort(key=lambda t: (t.get('updated', '')[:10] or t['week'], t.get('updated', ''),
+                                  t['id'].zfill(10)), reverse=True)
         library = None
-        if role:
+        if role and not summary:
             try:
                 library = skills.skills_state(self.root, role)
             except (ValueError, OSError) as error:
                 library = dict(role=role, directory='', shared=True, skills=[], deleted=[], error=str(error))
         return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
                     tasks=tasks, role=role, profiles=list(local['profiles'].values()), library=library,
-                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state())
+                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary))
+
+    def record(self, local, data, key):
+        record = self.records(local, data).get(key)
+        if not record:
+            raise ValueError('任务已移出工作台，请刷新。')
+        return record
+
+    def attachment(self, key, ident):
+        data = self.store.read()
+        week, task = self.record(self.read(), data, key)
+        files = self.store.attachments(data, task['id']) if week else task.get('attachments', [])
+        item = next((row for row in files if row['id'] == ident), None)
+        if not item:
+            raise ValueError('该附件已移除。')
+        return self.store.materials.file(task['id'], item)
+
+    def upload(self, body, stream, length, filename):
+        with self.store.materials.stage(stream, length, filename) as staged:
+            return self.action('attachment-add', body, staged=staged)
 
     def save_task(self, data, task, item, body, role):
         fields = profile(body)
@@ -126,7 +161,7 @@ class Workspace:
         fields['cases'] = steps(body)
         ids = body.get('selected', [])
         fields['skills'] = dict(item['skills'], **{role: [s['id'] for s in skills.selected_skills(self.root, role, ids)]})
-        fields['updated'] = now().isoformat(timespec='microseconds')
+        branch = fields['branch']
         path = fields.pop('local_path')
         resources = parse_resources(body.get('resources', []))
         routes = field(body, 'routes', 3000)
@@ -150,7 +185,8 @@ class Workspace:
             task.update(name=name, project=field(body, 'project', FIELDS['project']),
                         local_path=path, resources=resources, routes=parse_routes(routes))
         work = task.setdefault('workspace', {})
-        if any(item.get(k) != fields.get(k, task.get(k, '')) for k in ('local_path', 'branch', 'release')):
+        if (item['local_path'] != task.get('local_path', '') or item['branch'] != branch
+                or item['release'] != fields['release'] or item.get('mapping') != task.get('mapping')):
             work.pop('baseline', None)
             work.pop('inspection', None)
         if not item['week'] and not work:
@@ -170,9 +206,13 @@ class Workspace:
         if back and not note:
             raise ValueError('请写明退回原因或待补充内容。')
         if not back:
-            if current in ('product', 'dev') and not (item['acceptance'] and (item['requirement'] or item.get('description'))):
+            if role != ('qa' if current == 'release' else current):
+                raise ValueError('请切换到当前阶段的角色后再审核。')
+            if current in ('product', 'dev') and not requirements_ready(item):
                 raise ValueError('请补齐需求说明和验收条件。')
-            if current == 'ui' and not (item['design'] or any(r['label'] == 'Figma' for r in item['resources'])):
+            figma = any((urlsplit(link).hostname or '').lower() in ('figma.com', 'www.figma.com')
+                        for link in item.get('upstream_links', []))
+            if current == 'ui' and not (item['design'] or figma or any(r['label'] == 'Figma' for r in item['resources'])):
                 raise ValueError('请补充 Figma 链接或设计说明。')
             if current == 'dev':
                 if not item['evidence']:
@@ -216,8 +256,10 @@ class Workspace:
         if role == 'dev':
             if item['stage'] != 'dev':
                 raise ValueError('任务当前不在研发阶段，请先完成交接或退回研发。')
-            if not (item['requirement'] or item.get('description')) or not item['acceptance']:
+            if not requirements_ready(item):
                 raise ValueError('启动开发前请补齐需求说明和验收条件。')
+            if not item['local_path']:
+                raise ValueError('请在「研发配置」中选择本地代码目录，或复制任务说明。')
             check = self.inspect(item)
             work.setdefault('baseline', check['head'])
         if item['tool'] == 'cli':
@@ -250,7 +292,7 @@ class Workspace:
         else:
             raise ValueError('项目版本不存在。')
 
-    def action(self, name, body):
+    def action(self, name, body, *, staged=None):
         if name in ('connections-save', 'connections-test', 'sync'):
             return connections.action(self.root, name, body)
         if name == 'stop':
@@ -258,6 +300,12 @@ class Workspace:
             return {}
         if name == 'runs':
             return {'runs': self.runs.state()}
+        if name == 'detail':
+            local, data = self.read(), self.store.read()
+            key = field(body, 'key', 60)
+            if not local['role'] or body.get('role') != local['role']:
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            return {'task': self.view(data, key, *self.record(local, data, key))}
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
         if name.startswith(('skill-', 'skills-')):
@@ -282,10 +330,7 @@ class Workspace:
                 task = local['tasks'][key] = {'id': key}
                 week = ''
             else:
-                record = self.records(local, data).get(key)
-                if not record:
-                    raise ValueError('任务已移出工作台，请刷新。')
-                week, task = record
+                week, task = self.record(local, data, key)
             item = self.view(data, key, week, task)
             if body.get('key') and item['revision'] != body.get('revision'):
                 raise FileExistsError('任务或禅道数据已更新，请刷新后再操作。')
@@ -293,6 +338,17 @@ class Workspace:
             work = task.setdefault('workspace', {})
             if name == 'preview':
                 return self.run(name, work, item, role, body)
+            if name in ('transition', 'archive', 'launch') and any(
+                    job['task'] == key and job['state'] == 'running' for job in self.runs.state(summary=True)):
+                raise ValueError('当前任务的 AI 仍在运行，请等待结束或先停止运行。')
+
+            def persist():
+                work['updated'] = now().isoformat(timespec='microseconds')
+                if week:
+                    self.store.write(data)
+                else:
+                    atomic(self.path, json_text(local))
+
             if name in ('archive', 'restore'):
                 work['archived'] = name == 'archive'
                 history(work, role, '归档到本机' if work['archived'] else '恢复任务')
@@ -306,13 +362,28 @@ class Workspace:
                 work['inspection'] = self.inspect(item)
             elif name == 'launch':
                 result.update(self.run(name, work, item, role, body))
+            elif name == 'attachment-add' and staged:
+                file, pending = staged
+                with self.store.materials.install(task['id'], file, pending):
+                    task.setdefault('attachments', []).append(file)
+                    persist()
+            elif name == 'attachment-remove':
+                ident = field(body, 'id', 32)
+                file = next((row for row in item['attachments'] if row['id'] == ident), None)
+                if not file:
+                    raise ValueError('该附件已移除。')
+                directory = self.store.materials.file(task['id'], file).parent
+                moves = [(directory, f"开发资料/{task['id']}/附件/{ident}")]
+                with self.store.materials.recycle(moves, {'task_id': task['id'], 'attachment': file}):
+                    copies = self.store.copies(data, task['id']).values() if week else [task]
+                    for copy in copies:
+                        copy['attachments'] = [f for f in copy.get('attachments', []) if f['id'] != ident]
+                    persist()
             else:
                 raise ValueError('工作台操作不存在。')
-            work['updated'] = now().isoformat(timespec='microseconds')
-            if week:
-                self.store.write(data)
-                if name == 'save':
-                    result['warning'] = self.store.update_reference(data, task)
-            else:
-                atomic(self.path, json_text(local))
+            if name not in ('attachment-add', 'attachment-remove'):
+                persist()
+            if week and name in ('save', 'attachment-add', 'attachment-remove'):
+                result['warning'] = self.store.update_reference(data, task)
+            result['task'] = self.view(data, key, week, task)
             return result

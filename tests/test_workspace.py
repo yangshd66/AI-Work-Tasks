@@ -1,0 +1,323 @@
+"""Exercise the local workspace with temporary files and a loopback-only ZenTao."""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from ai_work_tasks.__main__ import TaskServer
+from ai_work_tasks.runtime import now
+from ai_work_tasks.workspace import Workspace
+from ai_work_tasks.workspace_ai import Runs
+
+
+@contextmanager
+def serving(server):
+    with server:
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+class ZenTaoFixture(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        body = (value if isinstance(value, str) else json.dumps(value)).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.server.posts.append(self.path)
+        self.rfile.read(int(self.headers['Content-Length']))
+        self.reply({'result': 'success' if self.path == '/user-login.html' else 'fail'})
+
+    def do_GET(self):
+        task = dict(id=18, name=self.server.title, assignedTo='alice', status='doing',
+                    projectID=1, desc='<p>任务说明</p><a href="https://www.figma.com/design/demo">设计</a>'
+                                      '<a href="javascript:alert(1)">跳过</a>')
+        if self.path == '/user-login.html':
+            return self.reply('<input name="verifyRand" value="abc">')
+        if self.path.startswith('/my-task-assignedTo-'):
+            data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
+                               dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
+        elif self.path == '/task-view-18.json':
+            data = dict(task=task, project=dict(id=1, name='项目'),
+                        story=dict(title='需求标题', spec='<p>需求正文</p>', verify='<p>通过条件</p>'))
+        elif self.path == '/task-recordEstimate-18.json':
+            data = dict(objectType='task', objectID=18, efforts=[
+                dict(id=81, account='alice', date=now().date().isoformat(), consumed='2', left='3', work='核对设计')
+            ])
+        else:
+            return self.reply({'status':'fail'})
+        self.reply({'status':'success', 'data':json.dumps(data)})
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.ws = Workspace(self.root, Runs())
+        self.addCleanup(self.ws.runs.cancel)
+        self.role = 'dev'
+        self.ws.action('role', {'role': self.role})
+
+    def call(self, action, task=None, **params):
+        if task:
+            params.update(key=task['key'], revision=task['revision'])
+        return self.ws.action(action, dict(role=self.role, **params))
+
+    def create(self, **params):
+        return self.call('save', name='本机任务', requirement='展示用户', acceptance='输入可以清空', **params)['task']
+
+    def switch(self, role):
+        self.role = role
+        self.call('role')
+
+    def test_first_load_and_http_authorization(self):
+        with serving(TaskServer(0, self.root / 'client')) as server:
+            def get(path):
+                with urlopen(server.address + path, timeout=3) as reply:
+                    return reply.read().decode()
+
+            for path in ('/workspace','/workspace.js','/workspace.css','/daily/tasks'):
+                self.assertTrue(get(path))
+            first = json.loads(get('/api/workspace?summary=1'))
+            self.assertEqual(first['role'], '')
+            self.assertIsNone(first['library'])
+            request = Request(server.address+'/api/workspace/role', data=b'{"role":"dev"}')
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request)
+            self.assertEqual(error.exception.code, 403)
+            request.add_header('X-Notebook-Token', first['token'])
+            with urlopen(request,timeout=3) as reply:
+                self.assertEqual(reply.status, 200)
+            self.assertEqual(json.loads(get('/api/workspace?summary=1'))['role'], 'dev')
+
+    def test_pipeline_and_rework(self):
+        self.switch('product')
+        task = self.create()
+        with self.assertRaises(ValueError):
+            self.call('transition', task, target='dev')
+        task = self.call('transition', task, target='ui')['task']
+        self.switch('ui')
+        with self.assertRaises(ValueError):
+            self.call('transition', task, target='dev')
+        task = self.call('save', task, name=task['name'], requirement='需求', acceptance='核对结果',
+                         resources=[dict(label='Figma',value='https://www.figma.com/design/demo')])['task']
+        task = self.call('transition', task, target='dev')['task']
+        self.switch('dev')
+        with self.assertRaises(ValueError):
+            self.call('transition', task, target='qa')
+        task = self.call('save', task, name=task['name'], requirement='需求', acceptance='核对结果',
+                         evidence='检查页面', cases=[dict(title='核对结果',status='pending')])['task']
+        task = self.call('transition', task, target='qa')['task']
+        self.switch('qa')
+        with self.assertRaises(ValueError):
+            self.call('transition', task, target='release')
+        with self.assertRaises(ValueError):
+            self.call('transition', task, target='dev')
+        task = self.call('transition', task, target='dev', note='补充边界条件')['task']
+        self.assertEqual(task['cases'][0]['status'], 'pending')
+        self.assertIn('补充边界条件', task['history'][0]['text'])
+
+    def test_attachments_revision_and_archive(self):
+        task = self.create()
+        body = dict(role='dev', key=task['key'], revision=task['revision'])
+        with self.assertRaises(ValueError):
+            self.ws.upload(body, BytesIO(b'abc'), 3, '../bad')
+        current = self.ws.upload(body, BytesIO(b'abc'), 3, '资料.md')['task']
+        with self.assertRaises(FileExistsError):
+            self.call('archive',task)
+        file = current['attachments'][0]
+        self.assertEqual(self.ws.attachment(task['key'], file['id']).read_bytes(), b'abc')
+        updated = self.call('attachment-remove', current, id=file['id'])['task']
+        self.assertEqual(updated['attachments'], [])
+        self.assertEqual(next((self.root/'清理备份').rglob('资料.md')).read_bytes(), b'abc')
+        archived = self.call('archive', updated)['task']
+        with self.assertRaises(ValueError):
+            self.call('save', archived, name='不能修改')
+        self.assertFalse(self.call('restore',archived)['task']['archived'])
+        summary = self.ws.state(summary=True)
+        self.assertIsNone(summary['library'])
+        self.assertNotIn('requirement',summary['tasks'][0])
+
+    def test_shared_rules_and_preview_seal(self):
+        shared = self.root / 'team'
+        shared.mkdir()
+        state = self.call('skills-directory', directory=str(shared))
+        self.assertFalse(list(shared.iterdir()))
+        skill = state['skills'][0]
+        task = self.create(selected=[skill['id']])
+        preview = self.call('preview', task)
+        self.assertIn(skill['content'], preview['prompt'])
+        changes = dict(id=skill['id'],version=skill['version'],name='规范',description='用途',content='新版内容')
+        state = self.call('skill-save', **changes)
+        with self.assertRaises(FileExistsError):
+            self.call('skill-save', **changes)
+        with self.assertRaises(FileExistsError):
+            self.call('launch', task, seal=preview['seal'])
+        self.assertIn('新版内容', self.call('preview', task)['prompt'])
+        state = self.call('skill-delete', id=skill['id'],version=state['skills'][0]['version'])
+        self.assertEqual(len(state['deleted']), 1)
+        state = self.call('skill-restore', id=skill['id'],version=state['deleted'][0]['version'])
+        self.assertEqual(state['skills'][0]['content'],'新版内容')
+        self.switch('qa')
+        self.assertNotIn('新版内容',self.call('preview',task)['prompt'])
+
+    def test_profile_revision_and_delete(self):
+        self.call('profile-save', project='项目',release='2.0',stack='Python',tool='cli',model='local')
+        current = self.ws.state(summary=True)['profiles'][0]
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='项目',release='2.0')
+        self.call('profile-save', **dict(current, stack='Java'))
+        with self.assertRaises(FileExistsError):
+            self.call('profile-delete', **current)
+        self.call('profile-delete', **self.ws.state(summary=True)['profiles'][0])
+        self.assertFalse(self.ws.state(summary=True)['profiles'])
+
+    def test_dashboard_address_saved_as_root_and_preserves_credentials(self):
+        with patch('ai_work_tasks.workspace_connections.vault') as vault:
+            result = self.call('connections-save', zentao_url='http://work.example.test/my',
+                               zentao_account='alice', zentao_password='mock-password',
+                               gitlab_url='http://gitlab.example.test:6883/', gitlab_account='alice')
+            self.assertEqual(result['settings']['zentao_url'], 'http://work.example.test')
+            self.assertEqual(result['settings']['gitlab_url'], 'http://gitlab.example.test:6883')
+            self.assertTrue(result['settings']['has_password'])
+            self.assertNotIn('mock-password', (self.root / 'local.json').read_text())
+            self.assertNotIn('mock-password', json.dumps(result))
+            for path in ('/my/', '/my.html', '/my-index.html', '/my?from=login#home'):
+                result = self.call('connections-save', zentao_url='http://work.example.test' + path)
+                self.assertEqual(result['settings']['zentao_url'], 'http://work.example.test')
+                self.assertTrue(result['settings']['has_password'])
+            vault.return_value.set_password.assert_called_once()
+            vault.return_value.delete_password.assert_not_called()
+
+    def test_invalid_address_identifies_service_without_saving(self):
+        for field, value, name in (
+                ('zentao_url', 'http://work.example.test/unrelated/my', '禅道'),
+                ('zentao_url', 'http://alice:secret@work.example.test/my', '禅道'),
+                ('zentao_url', 'http://work.example.test:invalid/my', '禅道'),
+                ('gitlab_url', 'http://gitlab.example.test/my', 'GitLab'),
+                ('gitlab_url', 'http://gitlab.example.test:6883/project', 'GitLab')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
+                self.call('connections-save', **{field: value})
+        self.assertFalse((self.root / 'local.json').exists())
+
+    def test_loopback_sync_preserves_configuration_and_does_not_write_upstream(self):
+        with serving(ThreadingHTTPServer(('127.0.0.1',0),ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock',no_proxy='127.0.0.1'):
+            fixture.posts=[]
+            fixture.title='上游标题'
+            address='http://127.0.0.1:'+str(fixture.server_port)
+            self.call('connections-save',zentao_url=address+'/my',zentao_account='alice')
+            result=self.call('sync')
+            self.assertEqual(result['keys'], ['zt-18'])
+            task=self.call('detail',key='zt-18')['task']
+            self.assertEqual(task['story_verify'], '通过条件')
+            self.assertEqual(task['upstream_links'],['https://www.figma.com/design/demo'])
+            task=self.call('save',task, design='本机补充', selected=['java'], branch='1.0/dev',
+                           routes='/user',resources=[dict(label='接口',value='文档')])['task']
+            fixture.title='新标题'
+            self.call('sync',links='18, '+address+'/task-view-18.html')
+            latest=self.call('detail',key='zt-18')['task']
+            self.assertEqual(latest['name'],'新标题')
+            self.assertEqual(latest['design'],'本机补充')
+            self.assertEqual(latest['branch'],'1.0/dev')
+            self.assertIn('需求正文', self.call('preview', latest)['prompt'])
+            self.assertEqual(self.ws.store.state()['logs'][0]['hours'],2)
+            self.assertEqual(self.ws.store.state()['tasks'][0]['routes'],['/user'])
+            self.call('connections-save',zentao_url=address+'/my/')
+            with self.assertRaisesRegex(ValueError, '更换站点'):
+                self.call('connections-save',zentao_url='http://other.example.test/my')
+            self.assertEqual(fixture.posts,['/user-login.html']*2)
+            self.assertNotIn('mock',(self.root/'local.json').read_text())
+
+    def test_slow_sync_allows_concurrent_edits(self):
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            remote=client.return_value
+            remote.assigned.return_value=[dict(id='42')]
+            remote.details.return_value=dict(id='42',name='before',project='项目')
+            remote.worklog.return_value=[]
+            self.call('sync')
+            task=self.call('detail',key='zt-42')['task']
+            done=threading.Event()
+
+            def fetch(_key):
+                def edit():
+                    self.call('save',task,requirement='同步时的编辑')
+                    done.set()
+                threading.Thread(target=edit,daemon=True).start()
+                self.assertTrue(done.wait(2),'network request must not hold the write lock')
+                return dict(id='42',name='after',project='项目')
+
+            remote.details.side_effect=fetch
+            self.call('sync')
+            latest=self.call('detail',key='zt-42')['task']
+            self.assertEqual(latest['name'],'after')
+            self.assertEqual(latest['requirement'],'同步时的编辑')
+
+    def test_dev_launch_needs_project_review_and_clean_handoff(self):
+        task = self.create(tool='cli', selected=['vue'])
+        with self.assertRaisesRegex(ValueError, '本地代码目录'):
+            self.call('launch', task, seal=self.call('preview', task)['seal'])
+        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+            task = self.call('save', task, name='开发任务', tool='cli', local_path=str(self.root),
+                             branch='main', requirement='开发页面', acceptance='验收', evidence='已检查',
+                             selected=['vue'])['task']
+        preview = self.call('preview', task)
+        with patch.object(self.ws.runs, 'start') as start, patch.object(self.ws, 'inspect') as inspect:
+            with self.assertRaises(FileExistsError):
+                self.call('launch', task, seal='stale')
+            start.assert_not_called()
+            inspect.return_value = {'head': 'a' * 40, 'issue': ''}
+            task = self.call('launch', task, seal=preview['seal'])['task']
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[1:], ('dev', preview['prompt']))
+            self.assertEqual(task['baseline'], 'a' * 40)
+            inspect.return_value = {'head': 'a' * 40, 'issue': 'trailing whitespace'}
+            with self.assertRaisesRegex(ValueError, 'Git 检查'):
+                self.call('transition', task, target='qa')
+
+    def test_cli_uses_reviewed_input_and_preserves_result_only_in_memory(self):
+        self.switch('qa')
+        task=self.create(tool='cli',model='test-model')
+        seal=self.call('preview',task)['seal']
+        script=self.root/'fake-cli.py'
+        script.write_text("""import pathlib, sys
+assert sys.argv[1] == 'exec'
+assert 'read-only' in sys.argv and 'test-model' in sys.argv
+assert '展示用户' in sys.stdin.buffer.read().decode()
+pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('用例一',encoding='utf-8')
+""",encoding='utf-8')
+        with patch('ai_work_tasks.workspace_ai.codex_command',return_value=[sys.executable,str(script),'app-server']):
+            self.call('launch',task,seal=seal)
+            for _ in range(100):
+                job=self.call('runs')['runs'][0]
+                if job['state']!='running':
+                    break
+                time.sleep(.03)
+        self.assertEqual(job['state'],'finished')
+        self.assertEqual(job['result'],'用例一')
+        self.assertNotIn('用例一',self.ws.path.read_text(encoding='utf-8'))
+
+
+if __name__ == '__main__':
+    unittest.main()

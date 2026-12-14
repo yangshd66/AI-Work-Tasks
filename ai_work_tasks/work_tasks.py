@@ -386,6 +386,9 @@ class TaskStore:
     def sync(self, client, week, day, key, *, data=None):
         detail = client.details(key)
         entries = client.worklog(key)
+        self.merge_remote(week, day, key, detail, entries, data=data)
+
+    def merge_remote(self, week, day, key, detail, entries, *, data=None):
         previous = week['tasks'].get(key, {})
         if not previous and data:
             earlier = [item for start, item in self.copies(data, key).items()

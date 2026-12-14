@@ -76,11 +76,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         try:
+            if url.path == '/favicon.ico':
+                return self.send(204, b'')
             if url.path in workspace.ASSETS:
                 asset, mime = workspace.ASSETS[url.path]
                 return self.send(200, Path(__file__).with_name(asset).read_bytes(), mime + '; charset=utf-8')
             if url.path == '/api/workspace':
-                return self.send(200, dict(self.server.workspace.state(), token=self.server.token))
+                summary = parse_qs(url.query).get('summary') == ['1']
+                return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))
+            if url.path == '/api/workspace/attachment':
+                query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
+                path = self.server.workspace.attachment(query.get('key', ''), query.get('id', ''))
+                return self.send_attachment(path)
             if work_tasks.handle_get(self, url, self.server.root, self.server.token, parse_qs(url.query)):
                 return
         except (ValueError, OSError, TypeError) as error:
@@ -95,6 +102,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         try:
             length = int(self.headers.get('Content-Length', '0'))
+            if url.path == '/api/workspace/attachment-upload':
+                query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
+                result = self.server.workspace.upload(query, self.rfile, length, query.get('name', ''))
+                return self.send(200, result)
             if url.path == '/api/work-tasks/attachment-upload' and 0 < length <= MAX_UPLOAD:
                 return work_tasks.handle_upload(self, self.server.root, parse_qs(url.query), length)
             if not 0 < length <= 2_000_000 or url.path == '/api/work-tasks/attachment-upload':
@@ -121,12 +132,14 @@ def main():
     parser.add_argument('--data-dir', type=Path, default=default_data_dir())
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--open', action='store_true')
-    parser.add_argument('--workspace', action='store_true', help='打开角色工作台')
+    start = parser.add_mutually_exclusive_group()
+    start.add_argument('--workspace', action='store_true', help='打开角色工作台（默认）')
+    start.add_argument('--daily', action='store_true', help='直接打开每日任务')
     args = parser.parse_args()
     root = args.data_dir.expanduser().resolve()
     configuration(root)
     with TaskServer(args.port, root) as server:
-        url = server.address + ('/workspace' if args.workspace else '/daily/tasks')
+        url = server.address + ('/daily/tasks' if args.daily else '/workspace')
         print(url, flush=True)
         if args.open:
             webbrowser.open(url)

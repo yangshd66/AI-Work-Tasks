@@ -80,18 +80,33 @@ def run(root, test=False):
 
             def smoke():
                 import time
-                try:
+
+                def wait_until(expression):
+                    # Execute directly. evaluate_js adds an eval wrapper blocked by our CSP.
                     for _ in range(60):
-                        if window.evaluate_js("document.querySelectorAll('[data-role]').length === 4"):
-                            window.evaluate_js("document.querySelector('[data-role=dev]').click()")
-                            window.evaluate_js("document.querySelector('[data-action=choose-role]').click()")
-                            break
+                        if window.run_js(expression) in (True, 'true'):
+                            return True
                         time.sleep(.15)
-                    for _ in range(50):
-                        if window.evaluate_js("document.body.innerText.includes('我的任务')"):
-                            passed.set()
-                            break
-                        time.sleep(.15)
+                    return False
+
+                try:
+                    if not wait_until("document.querySelectorAll('[data-role]').length === 4"):
+                        return
+                    window.run_js("document.querySelector('[data-role=dev]').click()")
+                    window.run_js("document.querySelector('[data-action=choose-role]').click()")
+                    if not wait_until("document.body.innerText.includes('我的任务')"):
+                        return
+                    window.run_js("document.querySelector('[data-action=new]').click()")
+                    if not wait_until("!!document.querySelector('input[value=vue]')"):
+                        return
+                    window.run_js("""document.querySelector('[name=name]').value = '工作台自测';
+                                    document.querySelector('input[value=vue]').checked = true;
+                                    document.querySelector('[data-action=save]').click()""")
+                    if not wait_until("!!document.querySelector('.row.selected')"):
+                        return
+                    window.run_js("document.querySelector('[data-action=preview]').click()")
+                    if wait_until("document.querySelector('#prompt')?.value.includes('Vue 页面开发')"):
+                        passed.set()
                 finally:
                     window.destroy()
 

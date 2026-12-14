@@ -34,20 +34,32 @@ def local_path(root, value):
     return path if path.is_absolute() else Path(root) / path
 
 
-def service_url(value):
+def service_url(value, *, service=''):
+    message = {
+        'zentao': '禅道地址请填写 HTTP 或 HTTPS 站点根地址，也可粘贴以 /my 结尾的地址。',
+        'gitlab': 'GitLab 地址请填写 HTTP 或 HTTPS 站点根地址，可带端口，请去掉项目路径。',
+    }.get(service, '服务地址须填写 HTTP 或 HTTPS 站点根地址。')
     if not isinstance(value, str):
-        raise ValueError('服务地址须填写 HTTP 或 HTTPS 地址。')
-    url = urlsplit(value.strip())
-    if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
-            or url.path not in ('', '/') or url.query or url.fragment):
-        raise ValueError('服务地址须填写 HTTP 或 HTTPS 站点根地址。')
-    return url.geturl().rstrip('/')
+        raise ValueError(message)
+    try:
+        url = urlsplit(value.strip())
+        port = url.port
+    except ValueError:
+        raise ValueError(message) from None
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+            or port == 0 or '\\' in url.netloc or any(c.isspace() for c in url.netloc)):
+        raise ValueError(message)
+    # ZenTao's personal dashboard is a page. API routes start at the site root.
+    dashboard = service == 'zentao' and url.path in ('/my', '/my/', '/my.html', '/my-index.html')
+    if not dashboard and (url.path not in ('', '/') or url.query or url.fragment):
+        raise ValueError(message)
+    return f'{url.scheme}://{url.netloc}'
 
 
-def service_hosts(value, aliases):
+def service_hosts(value, aliases, *, service=''):
     hosts = {alias.casefold() for alias in aliases}
     if value:
-        hosts.add(urlsplit(service_url(value)).netloc.casefold())
+        hosts.add(urlsplit(service_url(value, service=service)).netloc.casefold())
     return hosts
 
 

@@ -6,7 +6,7 @@ import os
 import re
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
@@ -34,6 +34,7 @@ class PlainText(HTMLParser):
     def __init__(self):
         super().__init__()
         self.parts = []
+        self.links = []
 
     def handle_data(self, text):
         self.parts.append(text)
@@ -41,6 +42,8 @@ class PlainText(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in ('br', 'p', 'div', 'li', 'tr'):
             self.parts.append(' ')
+        if tag == 'a':
+            self.links.append(dict(attrs).get('href'))
 
 
 def plain_text(value):
@@ -49,13 +52,39 @@ def plain_text(value):
     return ' '.join(''.join(parser.parts).split())
 
 
+def requirement_fields(base, task, story):
+    """Keep upstream documents separate from the user's notes and local links."""
+    fields, links = {}, []
+    for key, source, limit in (
+        ('description', task.get('desc'), 12000),
+        ('story_spec', task.get('storySpec') or story.get('spec'), 24000),
+        ('story_verify', task.get('storyVerify') or story.get('verify'), 8000),
+    ):
+        parser = PlainText()
+        parser.feed(str(source or ''))
+        fields[key] = ' '.join(''.join(parser.parts).split())[:limit]
+        for value in parser.links:
+            if not value or len(value) > 3000 or len(links) >= 24 or value.startswith('#'):
+                continue
+            try:
+                link = urljoin(base, value.strip())
+                parsed = urlsplit(link)
+                if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                        or parsed.username or parsed.password or link in links):
+                    continue
+            except ValueError:
+                continue
+            links.append(link)
+    return dict(fields, upstream_links=links)
+
+
 def task_id(value, root=None):
     value = value.strip()
     if re.fullmatch(r'[1-9]\d{0,9}', value):
         return value
     url = urlsplit(value)
     settings = configuration(root)
-    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
     if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
             and not url.username and not url.password):
         route = re.fullmatch(r'/task-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
@@ -106,8 +135,8 @@ class ZenTao:
             password = password or secret
         if not base:
             raise ZenTaoError('请先在本机 local.json 中设置禅道地址。')
-        self.base = service_url(base)
-        hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+        self.base = service_url(base, service='zentao')
+        hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
         if urlsplit(self.base).netloc.casefold() not in hosts:
             raise ZenTaoError('本机禅道登录文件的地址与已配置站点不匹配。')
         if not self.account or not password:
@@ -186,7 +215,12 @@ class ZenTao:
         task = data.get('task') or {}
         if str(task.get('id')) != key or str(task.get('deleted')) == '1':
             raise ZenTaoError(f'找不到任务 #{key}。')
-        return self.task_fields(task, data.get('users') or {}, data.get('project') or {})
+        result = self.task_fields(task, data.get('users') or {}, data.get('project') or {})
+        story = data.get('story')
+        if isinstance(story, dict) and not result['story']:
+            result['story'] = plain_text(story.get('title'))
+        result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
+        return result
 
     def assigned(self):
         """Read all pages of My tasks. Check ownership even if the server ignores the filter."""

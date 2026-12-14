@@ -1,5 +1,6 @@
 """Device-local connection settings and explicit, read-only upstream sync."""
 import os
+import re
 import sys
 import uuid
 from datetime import timedelta, date
@@ -8,7 +9,7 @@ from pathlib import Path
 from .runtime import atomic, configuration, json_text, service_url
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
-from .zentao_tasks import ZenTao, ZenTaoError, login_file
+from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
           'git_root', 'git_name', 'git_email')
@@ -60,6 +61,7 @@ def settings(root):
             pass
     for service, field in SERVICES.items():
         known = bool(cfg.get(service + '_keyring') or external(cfg, service))
+        result[service + '_stored'] = bool(cfg.get(service + '_keyring'))
         result['has_' + field.split('_')[-1]] = known
         result[service + '_ready'] = bool(known and result[service + '_url'] and result[service + '_account'])
     return result
@@ -74,7 +76,7 @@ def save_settings(root, body):
         for key in FIELDS:
             value = clean(body.get(key, public[key]), 2048, '请检查连接配置。')
             if value and key.endswith('_url'):
-                value = service_url(value)
+                value = service_url(value, service=key.removesuffix('_url'))
             cfg[key] = value
         if cfg['git_root'] and cfg['git_root'] != public['git_root']:
             path = Path(cfg['git_root']).expanduser()
@@ -158,14 +160,26 @@ def action(root, name, body):
         return {'message': '连接正常，已核对登录信息。'}
     if name != 'sync':
         raise ValueError('未知连接操作。')
+    return sync(root, workday(body.get('date')), body.get('links'))
+
+
+def sync(root, day, links=None):
     store = TaskStore(root)
-    day = workday(body.get('date'))
-    with store.lock():
-        client = ZenTao(root)
-        data = store.read()
-        week = store.week(data, day)
-        keys = [key for key, task in week['tasks'].items() if task.get('active')]
-        warnings = []
+    # HTTP requests may take minutes on a VPN. Only lock while merging into
+    # the latest local copy, and skip any upstream rows changed meanwhile.
+    config = configuration(root)
+    original = store.week(store.read(), day)
+    tasks = original['tasks']
+    warnings = []
+    if links is not None:
+        raw = clean(links, 6000, '请填写任务 ID 或详情链接。')
+        keys = list(dict.fromkeys(task_id(part, root) for part in re.split(r'[\s,，]+', raw) if part))
+        if not 1 <= len(keys) <= 20:
+            raise ValueError('每次可导入 1 至 20 个禅道任务。')
+    else:
+        keys = [key for key, task in tasks.items() if task.get('active')]
+    client = ZenTao(root)
+    if links is None:
         try:
             assigned = client.assigned()
         except ZenTaoError as error:
@@ -175,15 +189,34 @@ def action(root, name, body):
             warnings.append(f'读取指派列表失败，仅刷新已导入任务。{error}')
         for row in assigned:
             key = row['id']
-            if key not in week['tasks'] and relevant(row, day):
+            if key not in tasks and relevant(row, day):
                 keys.append(key)
-        synced = 0
-        for key in keys:
-            try:
-                store.sync(client, week, day, key, data=data)
-                synced += 1
-            except ZenTaoError as error:
-                warnings.append(f'#{key} {error}')
+    updates = {}
+    for key in keys:
+        try:
+            updates[key] = client.details(key), client.worklog(key)
+        except ZenTaoError as error:
+            warnings.append(f'#{key} {error}')
+
+    def upstream(bucket, key):
+        task = bucket['tasks'].get(key, {})
+        local = {'workspace', 'mapping', 'local_path', 'attachments', 'resources', 'routes'}
+        return ({k: v for k, v in task.items() if k not in local},
+                {k: v for k, v in bucket['logs'].items() if v['task_id'] == key})
+
+    synced = []
+    with store.lock():
+        if config != configuration(root):
+            raise FileExistsError('连接设置已变化，请重新同步。')
+        data = store.read()
+        week = store.week(data, day)
+        for key, (detail, entries) in updates.items():
+            if upstream(original, key) != upstream(week, key):
+                warnings.append(f'#{key} 已在其他窗口更新，请重新同步。')
+                continue
+            store.merge_remote(week, day, key, detail, entries, data=data)
+            week['tasks'][key]['active'] = True
+            synced.append('zt-' + key)
         if synced:
             store.write(data)
-        return {'message': f'已更新本周 {synced} 项任务。', 'warnings': warnings}
+    return {'message': f'已更新本周 {len(synced)} 项任务。', 'warnings': warnings, 'keys': synced}
