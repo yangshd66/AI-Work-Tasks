@@ -21,6 +21,7 @@ DAILY_TARGET = 8
 MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
+BUG_REFERENCE = re.compile(r'(?:bug|缺陷|问题)\s*[:：-]?\s*#\s*(\d+)', re.I)
 CHANGE_VERB = r'(?=修复|调整|优化|实现|新增|完善|对齐|更新|补充|处理|统一|移除|改进|重构|增加|修正|修改|补齐|整理|解决|支持)'
 LAYOUT_CHANGE = re.compile(
     r'(?P<subject>(?:优化|调整|完善|统一)[^，！？：、]+?布局)'
@@ -216,6 +217,8 @@ def route_match_score(routes, paths):
 
 
 def explicit_task_ids(text):
+    # A bug number describes the change, not the weekly task that owns it.
+    text = BUG_REFERENCE.sub('', text)
     return set(re.findall(r'(?:禅道|任务|task|#)[\s#:：-]*(\d{3,})', text))
 
 
@@ -267,6 +270,11 @@ def assign_commit(commit, tasks, scopes, available_files=None):
             return {tasks[0]['id']: for_task(tasks[0]['id'])}
         if not tasks:
             return {}
+    else:
+        # A repository-wide checkout can see the same SHA as a bound branch.
+        bound = [task for task in tasks if (task.get('mapping') or {}).get('version')
+                 or task.get('workspace', {}).get('branch')]
+        tasks = bound or tasks
     if len(tasks) == 1:
         return {tasks[0]['id']: for_task(tasks[0]['id'])}
     grouped = defaultdict(list)
@@ -389,7 +397,10 @@ def supplemental_proposals(day, tasks, logs, drafts):
     budget = math.ceil(daily_gap(day, logs, drafts) / 100)
     if not budget:
         return []
-    current = {row['task_id']: row for row in drafts if row['status'] == 'draft'}
+    current = defaultdict(list)
+    for row in drafts:
+        if row['status'] == 'draft':
+            current[row['task_id']].append(row)
     blocked = {row['task_id'] for row in drafts if row['status'] == 'sending' or
                (row['status'] == 'written' and row.get('mode') == 'finish')}
     logged = {log['task_id'] for log in logs}
@@ -401,22 +412,57 @@ def supplemental_proposals(day, tasks, logs, drafts):
         start = task.get('start') or ''
         if start > day.isoformat():
             continue
-        row = current.get(key, {})
-        if row.get('finished_at') and not row['finished_at'].startswith(day.isoformat()):
+        pending = current.get(key, [])
+        if any(row.get('finished_at') and not row['finished_at'].startswith(day.isoformat()) for row in pending):
             continue
-        capacity = (hour_units(task.get('remaining')) - hour_units(row.get('hours'))) // 100
+        capacity = (hour_units(task.get('remaining')) - sum(hour_units(row['hours']) for row in pending)) // 100
         if capacity <= 0:
             continue
-        weight = math.sqrt(capacity) * (1 + math.log1p(row.get('code_size', 0) / 40))
-        if row or key in logged:
+        size = sum(row.get('code_size', 0) for row in pending)
+        weight = math.sqrt(capacity) * (1 + math.log1p(size / 40))
+        if pending or key in logged:
             weight *= 2
         candidates.append((key, capacity, weight))
     ranked = sorted(candidates, key=lambda item: (-item[2], -item[1], item[0]))
-    new_rows = [item for item in ranked if item[0] not in current][:max(0, MAX_DRAFT_ROWS - len(current))]
+    slots = max(0, MAX_DRAFT_ROWS - sum(map(len, current.values())))
+    new_rows = [item for item in ranked if item[0] not in current][:slots]
     eligible = [item for item in ranked if item[0] in current] + new_rows
     allocated = allocate_hours(eligible, budget, minimum=1 if budget == 1 else 0)
     return [dict(task_id=task['id'], hours=allocated[task['id']], work=project_activity(task, day))
             for task in tasks if allocated.get(task['id'])]
+
+
+def change_groups(commits):
+    """Keep follow-up commits for the same bug or description together."""
+    groups = defaultdict(list)
+    for commit in sorted(commits, key=lambda item: item.get('time', '')):
+        subject = work_content([commit['subject']])
+        bug = BUG_REFERENCE.search(subject)
+        groups[('bug', bug[1]) if bug else ('work', subject)].append(commit)
+    return list(groups.values())
+
+
+def code_stats(commits):
+    files = {file for item in commits for file in item['files']}
+    lines = sum(item.get('changes', {}).get(file, 0) for item in commits for file in item['files'])
+    return len(files), lines, lines + 12 * len(files)
+
+
+def code_rows(task, groups, hours, slots):
+    # Split only substantial batches. Put any extra hours in the later rows.
+    count = min(slots, max(1, len(groups) // 2), max(1, hours // 2), 3)
+    for i in range(count):
+        batch = groups[i * len(groups) // count:(i + 1) * len(groups) // count]
+        commits = [item for group in batch for item in group]
+        files, lines, size = code_stats(commits)
+        work = work_content(item['subject'] for item in commits) or task['name']
+        basis = f'Git：{files} 个文件，增删 {lines} 行。提交：' + '、'.join(item['commit'] for item in commits[:12])
+        if len(commits) > 12:
+            basis += f' 等 {len(commits)} 条'
+        if len(work) > 600:
+            basis += '。内容超过 600 字，已截断，请核对提交'
+        yield dict(task_id=task['id'], work=work[:600], hours=hours // count + int(i >= count - hours % count),
+                   basis=basis + '。本次工时为估算，请核对。', code_size=size)
 
 
 def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
@@ -451,7 +497,7 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
             matching = None
             if version:
                 refs = refs_for(folder)
-                matching = [ref for ref, name in refs.items() if in_version(name, version, source=True, suffixes=suffixes)]
+                matching = [ref for ref, name in refs.items() if in_version(name, version)]
                 if not matching:
                     raise ValueError('本机没有对应的版本引用。')
                 revision = next((ref for ref in matching if refs[ref] == version), matching[0])
@@ -507,26 +553,35 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
         if key in existing_tasks or key in logged_tasks or not assigned[key]:
             continue
         commits = assigned[key]
-        files = {file for item in commits for file in item['files']}
+        files, lines, size = code_stats(commits)
         if not files:
             continue
-        lines = sum(item.get('changes', {}).get(file, 0) for item in commits for file in item['files'])
-        size = lines + 12 * len(files)
-        code[key] = (commits, lines, len(files), size)
+        changes = change_groups(commits)
+        code[key] = (changes, lines, files, size)
         capacity = max(0, hour_units(task.get('remaining')) // 100)
-        limit = min(capacity, min(4, max(1, math.ceil(size / 80))))
+        estimate = min(4, max(1, math.ceil(size / 80)))
+        if len(changes) >= 4 and key not in deliveries:
+            estimate = min(DAILY_TARGET, max(len(changes), math.ceil(size / 80)))
+        limit = min(capacity, estimate)
         if limit:
             weight = (1 + math.sqrt(size / 40)) * (1 + math.sqrt(capacity / 8))
             candidates.append((key, limit, weight))
     planned = allocate_hours(candidates, math.ceil(daily_gap(day, logs, existing) / 100), minimum=1)
+    slots = MAX_DRAFT_ROWS - sum(row['status'] == 'draft' for row in existing)
+    reserved = set(deliveries) | {key for key, hours in planned.items() if hours}
     for task in tasks:
         key = task['id']
         existing_row = existing_tasks.get(key)
         can_finish = key in deliveries and (not existing_row or
                      (existing_row['status'] == 'written' and existing_row.get('mode') != 'finish'))
-        commits, lines, files, size = code.get(key, ([], 0, 0, 0))
+        if len(rows) >= slots:
+            if can_finish or planned.get(key):
+                notes.append(f'草稿已达 {MAX_DRAFT_ROWS} 条上限，请核对未生成的任务。')
+            continue
+        reserved.discard(key)
+        changes, lines, files, size = code.get(key, ([], 0, 0, 0))
         guess = planned.get(key, 0)
-        git_basis = f'Git：{files} 个文件，增删 {lines} 行。' if commits else ''
+        git_basis = f'Git：{files} 个文件，增删 {lines} 行。' if changes else ''
         if can_finish:
             delivery = deliveries[key]
             rows.append(dict(task_id=key, mode='finish', work='完成', hours=guess, code_size=size,
@@ -535,10 +590,8 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
                                           else '交付物取此仓库内最新的本人合并请求。') +
                              git_basis + ('本次耗时为估算，请核对。' if guess else '请核对是否有额外实际耗时。')))
         elif guess:
-            subjects = dict.fromkeys(item['subject'] for item in commits)
-            work = (work_content(subjects) or task['name'])[:600]
-            basis = git_basis + '提交：' + '、'.join(item['commit'] for item in commits[:12]) + '。本次工时为估算，请核对。'
-            rows.append(dict(task_id=key, work=work, hours=guess, basis=basis, code_size=size))
+            available = max(1, slots - len(rows) - len(reserved))
+            rows.extend(code_rows(task, changes, guess, available))
     if unassigned:
         notes.append('以下提交还不能唯一对应任务，请核对：' + '；'.join(unassigned[:8]))
     if not rows and not existing:

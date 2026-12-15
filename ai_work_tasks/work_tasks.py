@@ -510,6 +510,8 @@ class TaskStore:
         old_rows = {row['id']: row for row in old['rows']}
         rows = [row for row in old['rows'] if append or row['status'] in ('written', 'sending')]
         row_ids = {row['id'] for row in rows}
+        if sum(row['status'] == 'draft' for row in rows) + len(incoming) > MAX_DRAFT_ROWS:
+            raise ValueError(f'单日最多保存 {MAX_DRAFT_ROWS} 条工时草稿。')
         for item in incoming:
             if not isinstance(item, dict):
                 raise ValueError('草稿格式错误。')
@@ -525,14 +527,20 @@ class TaskStore:
             mode = item.get('mode') or 'log'
             if mode not in ('log', 'finish'):
                 raise ValueError('草稿类型无效。')
-            if any(current['task_id'] == key and (current['status'] != 'written'
-                   or current.get('mode') == 'finish') for current in rows):
-                raise ValueError('同一天每项任务最多有一条待处理草稿。')
+            same_task = [current for current in rows if current['task_id'] == key]
+            pending = [current for current in same_task if current['status'] == 'draft']
+            if any(current.get('mode') == 'finish' for current in same_task) or (mode == 'finish' and pending):
+                raise ValueError('请先处理该任务的其他工时，再单独确认完成任务。')
+            if any(current['status'] == 'sending' for current in same_task) and ident not in old_rows:
+                raise ValueError('该任务有待核对的写入结果，请核对后再添加工时。')
             work = clean(item.get('work'), 600, '工作内容最多 600 字。')
             if not work and mode == 'log':
                 raise ValueError('请填写每条草稿的实际工作内容。')
             hours = whole_hours(item.get('hours'), '本次耗时', int(mode == 'log'), 24)
-            before = number(task['remaining'] or 0)
+            if any(current['hours'] == hours and ' '.join(current['work'].split()) == ' '.join(work.split())
+                   for current in pending):
+                raise ValueError(f'#{key} 有工作内容和耗时相同的草稿，请核对。')
+            before = pending[-1]['remaining'] if pending else number(task['remaining'] or 0)
             remaining = item.get('remaining')
             row = {
                 'id': ident, 'task_id': key, 'status': 'draft', 'mode': mode,
@@ -623,8 +631,12 @@ class TaskStore:
             raise ValueError('请先核对并确认要写入禅道的草稿。')
         client = self.connect(self.root)
         warnings = []
+        blocked = {row['task_id'] for row in draft['rows'] if row['status'] == 'sending'} if not recheck else set()
         for row in rows:
             key = row['task_id']
+            if key in blocked:
+                warnings.append(f'#{key}：请先核对前一条工时，后续工时已保留。')
+                continue
             try:
                 self.sync(client, week, day, key)
                 if not recheck:
@@ -640,6 +652,8 @@ class TaskStore:
             except ZenTaoError as error:
                 suffix = ' 已保留待核对状态。' if row['status'] == 'sending' else ''
                 warnings.append(f'#{key}：{error}{suffix}')
+            if row['status'] != 'written':
+                blocked.add(key)
             draft['version'] = serial()
             self.write(data)
         return warnings
@@ -684,26 +698,43 @@ class TaskStore:
         suggestions = supplemental_proposals(day, tasks, logs, draft['rows'])
         if not suggestions:
             return 0
-        existing = {row['task_id']: row for row in draft['rows'] if row['status'] == 'draft'}
+        existing = defaultdict(list)
+        for row in draft['rows']:
+            if row['status'] == 'draft':
+                existing[row['task_id']].append(row)
         incoming = []
         for item in suggestions:
             activity = item['work']
-            row = existing.get(item['task_id'])
-            supplemental = (row or {}).get('supplement_hours', 0) + item['hours']
-            basis = f'建议补充 {supplemental:g} 小时 · {activity}。请核对实际工作内容和时长。'
-            if row is None:
-                incoming.append(dict(item, basis=basis, supplement_hours=supplemental))
+            pending = existing[item['task_id']]
+            if not pending:
+                basis = f"建议补充 {item['hours']} 小时 · {activity}。请核对实际工作内容和时长。"
+                incoming.append(dict(item, basis=basis, supplement_hours=item['hours']))
                 continue
-            row['hours'] += item['hours']
-            if row.get('mode') != 'finish':
-                work = row['work'].rstrip('； \n') + '；' + activity
-                if activity not in row['work'] and len(work) <= 600:
-                    row['work'] = work
-                if row.get('automatic_remaining'):
-                    row['remaining'] = math.ceil(max(0, row['base_remaining'] - row['hours']))
-            source = re.split(r'建议补充 |补充内容建议', row.get('basis', ''), maxsplit=1)[0].strip()
-            row['supplement_hours'] = supplemental
-            row['basis'] = ' '.join(filter(None, (source[:899 - len(basis)], basis)))
+            # Balance additions across the same task without moving already entered hours.
+            additions = [0] * len(pending)
+            for _ in range(item['hours']):
+                index = min(reversed(range(len(pending))), key=lambda i: pending[i]['hours'] + additions[i])
+                additions[index] += 1
+            for index, row in enumerate(pending):
+                extra = additions[index]
+                row['hours'] += extra
+                if row.get('mode') != 'finish':
+                    if index:
+                        row['base_remaining'] = pending[index - 1]['remaining']
+                    if row.get('automatic_remaining'):
+                        row['remaining'] = math.ceil(max(0, row['base_remaining'] - row['hours']))
+                if not extra:
+                    continue
+                if len(pending) == 1 and row.get('mode') != 'finish':
+                    work = row['work'].rstrip('； \n') + '；' + activity
+                    if activity not in row['work'] and len(work) <= 600:
+                        row['work'] = work
+                supplemental = row.get('supplement_hours', 0) + extra
+                detail = f' · {activity}' if len(pending) == 1 else ''
+                basis = f'建议补充 {supplemental:g} 小时{detail}。请核对实际工作内容和时长。'
+                source = re.split(r'建议补充 |补充内容建议', row.get('basis', ''), maxsplit=1)[0].strip()
+                row['supplement_hours'] = supplemental
+                row['basis'] = ' '.join(filter(None, (source[:899 - len(basis)], basis)))
         self.save_draft(week, day, {'version': draft['version'], 'rows': incoming, 'note': draft['note']}, append=True)
         return sum(item['hours'] for item in suggestions)
 
