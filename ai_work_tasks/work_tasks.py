@@ -18,6 +18,7 @@ from .runtime import atomic, configuration, default_data_dir, disk_lock, json_te
 from .zentao_tasks import Rejected, ZenTao, ZenTaoError, task_id
 from .work_task_evidence import git_root, local_project
 from .work_task_materials import Materials
+from .project_settings import code_task, read_workspace
 from .work_task_plan import (
     FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
     hour_units, normalize_mapping, project_activity, proposals, repo_catalog, supplemental_proposals, versions_for,
@@ -350,7 +351,9 @@ class TaskStore:
         start = monday(day)
         week = self.week(data, day)
         tasks = []
-        for task in week['tasks'].values():
+        local = read_workspace(self.root)
+        for raw in week['tasks'].values():
+            task = code_task(local, raw)
             planned = finish_date(task)
             tasks.append(dict(task, **task_configuration(task),
                               attachments=self.attachments(data, task['id']),
@@ -359,7 +362,7 @@ class TaskStore:
             'today': now().date().isoformat(), 'date': day.isoformat(),
             'start': start.isoformat(), 'end': (start + timedelta(days=6)).isoformat(),
             'tasks': tasks,
-            'generation_blockers': generation_blockers(week['tasks'].values()),
+            'generation_blockers': generation_blockers(tasks),
             'draft': self.draft(week, day),
             'logs': sorted((log for log in week['logs'].values() if log['date'] == day.isoformat()),
                            key=lambda log: (log['task_id'], log['id'])),
@@ -412,6 +415,13 @@ class TaskStore:
                 self.map_task(week, key, body)
                 return []
             if action == 'config':
+                # The daily form shows the effective path. Saving other fields must
+                # not convert an inherited project directory into a task override.
+                current = code_task(read_workspace(self.root), tasks[key])
+                if body.get('expected') == task_configuration(current):
+                    body = dict(body, expected=task_configuration(tasks[key]))
+                    if body.get('local_path') == current['local_path'] and not body.get('repo'):
+                        body['local_path'] = tasks[key].get('local_path', '')
                 self.save_configuration(week, key, body)
                 return []
             if action == 'routes':
@@ -551,6 +561,7 @@ class TaskStore:
             week['days'][day.isoformat()]['base_note'] = old['base_note']
 
     def add_finish_fields(self, day, task, row, item, previous, generated):
+        task = code_task(read_workspace(self.root), task)
         if not has_code_source(task) or finish_date(task) != day or task.get('status') not in FINISHABLE:
             raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
         link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
@@ -639,6 +650,7 @@ class TaskStore:
         finishing = row.get('mode') == 'finish'
         same_day = [log for log in week['logs'].values() if log['task_id'] == key and log['date'] == day.isoformat()]
         if finishing:
+            task = code_task(read_workspace(self.root), task)
             if task.get('status') not in FINISHABLE or not has_code_source(task) or finish_date(task) != day:
                 raise ZenTaoError('任务的状态、仓库关联或完结日期已变化，请刷新任务核对。')
             if number(task['consumed'] or 0) != row['base_consumed']:
@@ -738,11 +750,12 @@ class TaskStore:
             week = self.week(data, day)
             previous = self.draft(week, day)
             self.check_version(previous, {'version': initial['draft']['version']})
-            if (generation_blockers(week['tasks'].values())
-                    or any(not week['tasks'].get(task['id'], {}).get('active')
-                           or week['tasks'].get(task['id'], {}).get('mapping') != task.get('mapping')
-                           or week['tasks'].get(task['id'], {}).get('routes', []) != task['routes']
-                           or week['tasks'].get(task['id'], {}).get('local_path', '') != task['local_path']
+            local = read_workspace(self.root)
+            current = {key: code_task(local, task) for key, task in week['tasks'].items()}
+            if (generation_blockers(current.values())
+                    or any(not current.get(task['id'], {}).get('active')
+                           or task_configuration(current[task['id']]) != task_configuration(task)
+                           or current[task['id']]['workspace']['branch'] != task['workspace']['branch']
                            for task in tasks)):
                 raise FileExistsError('任务配置已更新，请重新生成草稿。')
             base_note = previous.get('base_note', previous['note'])
@@ -876,7 +889,7 @@ def handle_post(handler, path, body, root):
                 task = store.task_for(data, workday(body.get('date')), key)
                 if not task['active']:
                     raise ValueError('该任务不在本周清单中。')
-                task = dict(task, attachments=store.attachments(data, key))
+                task = dict(code_task(read_workspace(root), task), attachments=store.attachments(data, key))
                 reference = (store.materials.reference(task)
                              if task['attachments'] or any(task_configuration(task).values()) else '')
                 result = DevelopmentChats(root).handle(task, body, reference)

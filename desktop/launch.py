@@ -100,7 +100,8 @@ def run(root, test=False):
                     if not wait_until("!!document.querySelector('input[value=vue]')"):
                         return
                     window.run_js("""document.querySelector('[name=name]').value = '工作台自测';
-                                    document.querySelector('input[value=vue]').checked = true;
+                                    document.querySelector('[name=tool]').value = 'copy';
+                                    document.querySelector('input[value=vue]').click();
                                     document.querySelector('[data-action=save]').click()""")
                     if not wait_until("!!document.querySelector('.row.selected')"):
                         return

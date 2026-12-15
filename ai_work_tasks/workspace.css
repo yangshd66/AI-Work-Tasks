@@ -284,3 +284,21 @@ dialog footer .actions { margin-left:auto }
   .resource .res-name { flex-basis:30% }
 }
 @media (prefers-reduced-motion:reduce) { * { transition:none !important } }
+
+.project-page { max-width:1080px }
+.project-page h2 { font-size:17px }
+.project-tile .between:last-child { border-top:1px solid var(--line); margin-top:auto; padding-top:12px }
+.project-tile .path { color:var(--muted); font-size:13px; margin-bottom:8px }
+.project-page .project-line { padding:12px 0; border-top:1px solid var(--line) }
+.project-row { display:grid; width:100%; text-align:left; grid-template-columns:90px minmax(0,1fr) auto 20px; border:0; border-top:1px solid var(--line); border-radius:0; gap:15px; padding:13px 4px; font-size:14px; white-space:normal; overflow-wrap:anywhere }
+.project-row small { display:block; font-weight:400 }
+#week-filter { width:185px }
+#inherited-story:empty { display:none }
+#inherited-story summary { margin:0 }
+#inherited-story p { max-height:180px; overflow:auto }
+#effective { font-family:inherit }
+#task-form summary { font-weight:500 }
+.grid label { overflow-wrap:anywhere }
+#task-form .source:has(#effective) { border-color:#cce5d6; background:#f3faf6 }
+.title h2 button.text { margin-left:6px; vertical-align:middle }
+#defaults .checks { margin-top:0 }

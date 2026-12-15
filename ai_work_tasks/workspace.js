@@ -15,7 +15,7 @@ const roles = {
 const stages = {product:'需求', ui:'设计', dev:'研发', qa:'测试', release:'待发布', done:'已发布'};
 const statusNames = {wait:'未开始', doing:'进行中', pause:'已暂停', done:'已完成', closed:'已关闭', cancel:'已取消'};
 const tools = {codex:'Codex 桌面端', cli:'Codex CLI', cursor:'Cursor', copy:'仅复制提示词'};
-const pages = {tasks:'我的任务', archive:'已归档', profiles:'项目配置', skills:'Skills 仓库', settings:'连接设置'};
+const pages = {tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置'};
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
   arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6',
@@ -151,7 +151,8 @@ function shell() {
   const headerActions = {
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
     archive:button('nav','我的任务','back','',data('tasks')),
-    profiles:button('profile','新建配置','plus','primary'),
+    profiles:button('profile','新建项目','plus','primary'),
+    defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
     settings:button('connections-save','保存设置','check','primary'),
   };
@@ -159,10 +160,11 @@ function shell() {
     <nav>
       <small>工作台</small>
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
+      ${nav('profiles','folder')}
       <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}每日工时</a>
       ${nav('archive','archive')}
       <small>工作空间</small>
-      ${nav('profiles','folder') + nav('skills','books')}
+      ${nav('defaults','code') + nav('skills','books')}
     </nav>
     <div class="bottom">${nav('settings','settings')}
       <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="切换角色">
@@ -177,7 +179,7 @@ function resetFilters() {
   query = filter = scope = project = '';
   rowLimit=80;
 }
-async function navigate(next, key='') {
+async function navigate(next, key='', creating=false) {
   clearTimeout(searchTimer);
   generation++;
   if (page !== next) resetFilters();
@@ -186,7 +188,9 @@ async function navigate(next, key='') {
   markDirty(false);
   shell();
   if (!currentRole() || page === 'roles') return;
+  if (creating) return;
   if (isList()) return showList(key);
+  if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return showProfiles();
   if (page === 'settings') return showSettings();
   if (page === 'skills') {
@@ -271,7 +275,7 @@ async function showList(key) {
   if (first) await openTask(first.key);
   else $('#detail').innerHTML = blank('没有匹配的任务','请调整左侧的搜索条件。',button('reset','清空筛选'));
 }
-async function openTask(key) {
+async function openTask(key,profile_id='',story_id='') {
   const version = ++generation;
   markDirty(false);
   task = null;
@@ -279,7 +283,7 @@ async function openTask(key) {
   if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
   $('#detail').innerHTML = '<div class="blank">正在读取任务…</div>';
   const result = key ? await post('detail',{key}) : {task:{
-    key:'', name:'', stage:currentRole(), tool:'codex', skills:{}, resources:[], routes:[], attachments:[], cases:[], history:[],
+    key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
   }};
   if (version !== generation) return;
   task = result.task;
@@ -324,44 +328,22 @@ function requirement(t) {
     ${t.story_spec && t.description && t.story_spec !== t.description ? `<p>${h(t.story_spec)}</p>` : ''}
     ${t.story_verify ? `<h3>禅道验收条件</h3><p>${h(t.story_verify)}</p>` : ''}</div>
     ${links.length?`<div class="checks">${links.join('')}</div>`:''}</div>` : ''}
-    ${area('requirement', '需求说明', t.requirement,'目标、使用场景和本次要解决的问题', 4, 24000)}
-    ${area('acceptance','验收条件',t.acceptance,t.story_verify?'可补充本机验收条件，禅道原文将一并发给 AI':'每行一条，写明操作和预期结果',3)}
-    ${area('design','设计说明',t.design,'页面布局、交互状态和设计标注，Figma 链接填在下方',2)}
-    ${resources(t)}`;
+    ${area('requirement', '需求说明', t.overrides?.requirement ?? (t.story_id?'':t.requirement),'目标和使用场景',3,24000)}
+    ${area('acceptance','验收条件',t.overrides?.acceptance ?? (t.story_id?'':t.acceptance),t.story_verify?'已包含禅道验收条件，可在此补充':'操作和预期结果',2)}
+    <details class="materials" ${t.design || t.resources.length || t.attachments.length || currentRole()==='ui' ? 'open':''}>
+    <summary>设计、文档与附件</summary><div class="stack">
+    ${area('design','设计说明',t.overrides?.design ?? (t.story_id?'':t.design),'页面布局、交互和设计标注',2)}
+    ${resources(t)}</div></details>`;
 }
 function folderField(name, label, value, placeholder) {
   return `<div class="folder-field">${input(name, label, value, placeholder, 'maxlength="2000"')}
     ${mini('folder','选择目录','folder',data(name))}</div>`;
-}
-function toolFields(t) {
-  return `<div class="grid">
-    ${select('tool','AI 工具', tools, t.tool)}
-    ${input('model','模型', t.model,'留空使用工具默认模型','maxlength="100"')}</div>
-    <p class="hint" id="tool-info">${toolHint(t.tool)}</p>`;
 }
 function toolHint(tool) {
   return {cli:'使用本机 Codex CLI 登录。确认后按指定模型运行，研发任务允许修改项目文件。',
     codex:'在 Codex 新对话里核对任务并发送，模型需在工具中选择。',
     cursor:'打开 Cursor 项目后粘贴任务说明，模型需在工具中选择。',
     copy:'生成可复制的任务说明，由你选择使用的工具。'}[tool];
-}
-function codeFields(t, profile=false) {
-  return `${profile ? '' : `<div class="inline">
-    ${select('template','套用项目配置',{'':'选择已保存的项目版本', ...Object.fromEntries(state.profiles.map(p=>[p.id, p.project+' · '+p.release]))}, '')}
-    ${button('apply','套用')}</div>`}
-    <div class="grid">${profile ? input('project','项目名称',t.project,'填写项目名','maxlength="200"') :
-      input('stack','技术栈',t.stack,'Vue 2、Java、Python…','maxlength="200"')}
-    ${input('release','项目版本',t.release,'例如 1.0','maxlength="100"')}</div>
-    ${profile ? input('stack','技术栈',t.stack,'Vue 2、Java、Python…','maxlength="200"') : ''}
-    ${folderField('local_path','本地代码目录',t.local_path,'选择 Git 仓库或其中的项目目录')}
-    ${t.week ? `<div class="inline">${input('repo','工时关联仓库（可选）',t.mapping?.repo,'相对代码根目录的仓库名','list="repos"')}<datalist id="repos"></datalist>${button('repos','读取仓库')}</div>` : ''}
-    <div class="inline">${input('branch','目标分支',t.branch,'留空使用当前分支','list="branches" maxlength="180"')}
-      <datalist id="branches"></datalist>${button('branches','读取分支','branch')}</div>
-    <div class="grid">${input('gitlab','GitLab 项目链接',t.gitlab,'https://…','maxlength="1500"')}
-      ${input('ide','开发软件',t.ide,'WebStorm、IDEA…','maxlength="100"')}</div>
-    ${profile ? '' : area('routes','页面路由',t.routes.join('\n'),'每行一个路由或完整页面地址',2,3000)}
-    ${area('rules','开发约定',t.rules,'项目特有的目录结构、代码规范、检查命令等',3,6000)}
-    ${profile ? toolFields(t) : ''}`;
 }
 function skillChecks(t) {
   const ids = t.skills[currentRole()] || [];
@@ -383,12 +365,6 @@ async function readLibrary() {
   } catch (error) {
     if (role === currentRole()) library = {role, skills:[], deleted:[], error:error.message};
   }
-}
-function setup(t) {
-  return `${toolFields(t)}
-    <div><div class="between"><h3>${roles[currentRole()][0]} Skills</h3>${button('nav','管理规范','books','text',data('skills'))}</div>
-      <div id="checks" class="checks">${skillChecks(t)}</div></div>
-    ${currentRole() === 'dev' ? codeFields(t) : `<details><summary>研发项目配置</summary><div class="stack">${codeFields(t)}</div></details>`}`;
 }
 function caseRow(c={}) {
   return `<div class="case"><div class="inline"><textarea rows="2" maxlength="1500" class="case-title" aria-label="用例" placeholder="操作步骤和预期结果">${h(c.title)}</textarea>
@@ -431,7 +407,7 @@ function footerActions(t) {
 }
 function renderTask(keepPosition=false) {
   const t = task;
-  const tabs = {requirement:'需求与设计', setup:currentRole()==='dev'?'研发配置':'AI 与规范',
+  const tabs = {requirement:'需求与设计', setup:currentRole()==='dev'?'任务设置':'AI 与规范',
     verify:currentRole()==='qa'?'测试验收':'自测与验收', history:'流转记录'};
   if (!tab) tab = currentRole() === 'qa' && t.key ? 'verify' : 'requirement';
   const detail = $('#detail');
@@ -442,14 +418,14 @@ function renderTask(keepPosition=false) {
     ${pipeline(t.stage)}
     <div class="between title">
       <div><div class="byline">${t.week ? (external(t.url,'禅道 #' + t.id) || '禅道 #'+h(t.id)) : '本机任务'}<span>·</span>${h(t.project || '未分配项目')} ${h(t.release)}</div>
-      <h2>${h(t.name || '新建任务')}${t.key && !t.week && !t.archived ? mini('edit-title','编辑标题和项目','pen'):''}</h2></div>
+      <h2>${h(t.name || '新建任务')}${t.profile_id ? button('goto-project','查看项目','folder','text',data(t.profile_id)):''}</h2></div>
       <div class="actions">${buttons}${t.key && !t.archived ? mini('archive','归档任务','archive'):''}</div></div>
     <div class="tabs">${Object.entries(tabs).map(([key,name])=>button('tab',name,'',tab===key?'current':'',data(key))).join('')}</div>
     </div>
     <form id="task-form" class="form-scroll">
       <fieldset ${t.archived?'disabled':''}>
         <div data-panel="requirement" class="stack" ${tab!=='requirement'?'hidden':''}>
-        ${t.week ? '' : `<div id="identity" class="grid" ${t.key?'hidden':''}>${input('name','任务名称',t.name,'填写任务名称','maxlength="500"')+input('project','所属项目',t.project,'输入项目名称','maxlength="200"')}</div>`}
+        ${taskIdentity(t)}
         ${requirement(t)}</div>
         <div data-panel="setup" class="stack" ${tab!=='setup'?'hidden':''}>${setup(t)}</div>
         <div data-panel="verify" class="stack" ${tab!=='verify'?'hidden':''}>${verification(t)}</div>
@@ -458,6 +434,7 @@ function renderTask(keepPosition=false) {
     </form>
     <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
+  updateContext();
   $('.form-scroll').scrollTop = top || 0;
   if (!library || library.role !== role) {
     readLibrary().then(()=>{
@@ -477,11 +454,12 @@ function taskData() {
   const selected = !library || library.error ? task.skills[currentRole()] || [] : new FormData(form).getAll('selected');
   const resources = $$('.resource', form).map(row=>({label:$('.res-name',row).value,value:$('.res-value',row).value}));
   const cases = $$('.case',form).map(row=>({title:$('.case-title',row).value,status:$('.case-status',row).value,actual:$('.actual',row).value}));
-  return {...values,...ref(),selected,resources,cases};
+  const inheritedSkills=task.inherit_skills && !$('#checks').dataset.changed;
+  return {...values,...ref(),project:task.profile_id?'':task.project || '', inherit_skills:!!inheritedSkills, selected,resources,cases};
 }
 function acceptTask(result, keepPosition=true) {
   const first = !task.key;
-  task = result.task;
+  task = {...result.task, weeks:state.tasks.find(t=>t.key===result.task.key)?.weeks};
   markDirty(false);
   state.tasks = [task, ...state.tasks.filter(t => t.key !== task.key)];
   if (first) resetFilters();
@@ -522,12 +500,6 @@ function transition(back) {
     button('close','取消')+button('transition',back?'确认退回':'确认通过','check','primary',data(back?'':target)),'transition');
 }
 
-function showProfiles() {
-  $('#content').innerHTML = `<div class="page"><p>按项目和版本保存研发配置。套用到任务后，可以单独调整。</p>
-    ${state.profiles.length ? search('搜索项目、版本或技术栈') : ''}
-    <div id="cards" class="cards"></div></div>`;
-  cards();
-}
 function showSkills() {
   const role = currentRole();
   $('#content').innerHTML = `<div class="page">
@@ -540,26 +512,17 @@ function showSkills() {
   cards();
 }
 function cards() {
-  const skill = page === 'skills';
-  const items = skill ? (scope ? library.deleted : library.skills) : state.profiles;
-  const rows = items.filter(item => (skill ? [item.name,item.description,item.content] : [item.project,item.release,item.stack])
-    .join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const items = scope ? library.deleted : library.skills;
+  const rows = items.filter(item=>[item.name,item.description,item.content].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
   $('#cards').innerHTML = rows.map(item => {
-    const title = skill ? item.name : item.project;
-    const sub = skill ? item.description : item.stack || '暂未配置技术栈';
-    const actions = skill && scope ? button('skill-restore','恢复','back','',data(item.id)) :
-      button(skill?'skill':'profile','编辑','pen','',data(item.id)) +
-      mini(skill?'skill-delete':'profile-delete','移除','trash',data(item.id));
-    return `<article class="tile ${currentRole()}"><div class="between"><i>${icon(skill?'notes':'folder')}</i>
-      <small>${skill ? (item.builtin?'内置模板':'团队规范') : h(item.release)}</small></div>
-      <h3>${h(title)}</h3><p>${h(sub)}</p>
-      ${skill ? `<pre>${h(item.content.slice(0,220))}</pre>` :
-        `<div class="path">${icon('branch')}${h(item.branch || '当前分支')} · ${h(tools[item.tool])}</div>
-        <p class="path">${h(item.local_path || '未绑定代码目录')}</p>`}
+    const actions = scope ? button('skill-restore','恢复','back','',data(item.id)) :
+      button('skill','编辑','pen','',data(item.id))+mini('skill-delete','移除','trash',data(item.id));
+    return `<article class="tile ${currentRole()}"><div class="between"><i>${icon('notes')}</i>
+      <small>${item.builtin?'内置模板':'团队规范'}</small></div>
+      <h3>${h(item.name)}</h3><p>${h(item.description)}</p><pre>${h(item.content.slice(0,220))}</pre>
       <div class="actions">${actions}</div></article>`;
   }).join('') || (query || scope ? '<p>没有匹配的记录。</p>' :
-    skill ? blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')) :
-      blank('新建项目配置','保存代码目录、分支和模型，后续任务可直接复用。',button('profile','新建配置','plus','primary'),'dev'));
+    blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
 function showSettings() {
   const c = state.connections;
@@ -579,11 +542,6 @@ function showSettings() {
     ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
     <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
     <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
-}
-function editProfile(id) {
-  const p = state.profiles.find(p=>p.id===id) || {tool:'codex'};
-  pop(id?'编辑项目配置':'新建项目配置',codeFields(p,true),button('close','取消') +
-    button('profile-save','保存配置','check','primary',data(id || '')),'profile',true);
 }
 function editSkill(id) {
   const s = library.skills.find(s=>s.id===id) || {};
@@ -605,7 +563,9 @@ async function changeSkill(action,id) {
   notice(action==='skills-directory'?'已切换目录，原有文件保持不变。':'Skills 仓库已更新。');
 }
 async function branches(form) {
-  const params = new URLSearchParams({repo:form.elements.repo?.value || '',local_path:form.elements.local_path.value});
+  const base=inherited(form.elements.profile_id && projectById(form.elements.profile_id.value));
+  const repo=form.elements.repo?.value || '';
+  const params=new URLSearchParams({repo,local_path:form.elements.local_path.value || (repo?'':base.local_path || '')});
   if (!params.get('repo') && !params.get('local_path')) throw new Error('请先选择本地代码目录或工时关联仓库。');
   const result = await request('/api/work-tasks/repos?' + params);
   $('#branches',form).innerHTML = result.versions.map(v=>`<option value="${h(v)}"></option>`).join('');
@@ -614,17 +574,6 @@ async function branches(form) {
   form.elements.branch.focus();
   if (modal.open) modalDirty = true;
   else markDirty();
-}
-function handleProfile() {
-  const form = $('#task-form');
-  const p = state.profiles.find(item=>item.id===form.elements.template.value);
-  if (!p) throw new Error('请先选择项目配置。');
-  if (!confirm('用该版本替换任务的代码目录、分支、工具、模型和开发约定？保存任务后生效。')) return;
-  for (const name of ['tool','model','stack','ide','gitlab','release','local_path','rules','branch']) form.elements[name].value=p[name];
-  if (!task.week) form.elements.project.value=p.project;
-  if (form.elements.repo && p.local_path && p.local_path !== task.local_path) form.elements.repo.value='';
-  $('#tool-info').textContent = toolHint(p.tool);
-  markDirty();
 }
 function syncDialog() {
   const ready = state.connections.zentao_ready;
@@ -698,7 +647,7 @@ async function receiveHandoff() {
     await openTask('');
     Object.assign(task,{name:packet.name,project:packet.project});
   }
-  Object.assign(task,merged,{resources});
+  Object.assign(task,merged,{resources,overrides:{...task.overrides,...merged}});
   renderTask();
   markDirty();
   notice('交接资料已带入，请核对需求、设计和链接后保存。');
@@ -737,14 +686,15 @@ async function synchronize(links) {
     progress();
   }
 }
-async function showPreview() {
+async function showPreview(only=false) {
   await saveIfNeeded();
+  if (!only && currentRole()==='dev' && task.stage==='dev' && task.tool!=='copy' && askForDevelopment()) return;
   preview = await post('preview',ref());
   const dev = currentRole() === 'dev';
-  const canLaunch = task.tool!=='copy' && (!dev || task.stage==='dev');
+  const canLaunch = !only && task.tool!=='copy' && (!dev || task.stage==='dev');
   const message = dev && task.stage!=='dev' ? '当前阶段仅可预览和复制，进入研发阶段后可启动开发。' : toolHint(task.tool);
   const action = {cli:'确认运行',cursor:'复制并打开 Cursor',codex:'打开 Codex'};
-  pop('核对 AI 任务说明',
+  pop(dev?'本地 AI 开发 · 核对任务说明':'核对 AI 任务说明',
     `<div class="between"><strong>${h(tools[task.tool])} · ${h(task.model || '默认模型')}</strong>${stageTag(task.stage)}</div>
       <p>${h(message)} 请检查资料和所用工具的数据范围。</p>
       <textarea id="prompt" rows="16" aria-label="AI 任务说明" readonly>${h(preview.prompt)}</textarea>`,
@@ -820,13 +770,26 @@ async function taskAction(action,id,b) {
     case 'cancel-new': if (leave()) await navigate('tasks'); break;
     case 'detail': if ((!task || id!==task.key || dirty) && leave()) await openTask(id); break;
     case 'tab': switchTab(id); break;
-    case 'edit-title':
-      switchTab('requirement');
-      $('#identity').hidden=false;
-      $('[name=name]').focus();
+    case 'goto-project':
+      if (leave()) { await navigate('profiles'); showProject(id); }
+      break;
+    case 'reset-skills':
+      task.inherit_skills=true;
+      delete $('#checks').dataset.changed;
+      $('#checks').innerHTML=skillChecks({skills:state.defaults.skills || {}});
+      markDirty();
       break;
     case 'save': await saveIfNeeded(true); break;
-    case 'apply': handleProfile(); break;
+    case 'preview-only': closeModal(true); await showPreview(true); break;
+    case 'complete-context': {
+      const changes=formData($('#dialog-body'));
+      if (Object.values(changes).some(v=>!v.trim())) throw new Error('请补齐信息，或选择仅查看说明。');
+      const result=await post('save',{...taskData(),...changes});
+      closeModal(true);
+      acceptTask(result);
+      await showPreview();
+      break;
+    }
     case 'resource':
       if ($$('.resource').length >= 24) throw new Error('每项任务最多 24 条资料。');
       $('#resources').insertAdjacentHTML('beforeend',resourceRow());
@@ -972,20 +935,11 @@ async function dispatch(b) {
       break;
     }
     case 'branches': await branches(b.closest('form')); break;
-    case 'profile': editProfile(id); break;
-    case 'profile-delete':
-    case 'profile-save': {
-      const p = state.profiles.find(item=>item.id===id);
-      if (p && action==='profile-delete' && !confirm(`移除「${p.project} · ${p.release}」配置？已套用的任务和代码目录不受影响。`)) return;
-      const values = modal.open ? formData($('#dialog-body')) : {};
-      await post(action,{...values,id,revision:p?.revision});
-      if (modal.open) closeModal(true);
-      state=await load();
-      query='';
-      showProfiles();
-      notice('项目配置已更新。');
-      break;
-    }
+    case 'defaults-save':
+    case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
+    case 'profile': case 'profile-save': case 'profile-delete':
+    case 'story': case 'story-save': case 'story-delete': case 'remote-story':
+      await projectAction(action,id); break;
     case 'skill-scope': scope=id || ''; showSkills(); break;
     case 'skill': editSkill(id); break;
     case 'refresh-skills': await readLibrary(); showSkills(); break;
@@ -1028,7 +982,7 @@ async function guarded(fn, b) {
   busy=true;
   const disabled=b?.disabled;
   if (b && !b.dataset.role) b.disabled=true;
-  const form = modal.open ? $('#dialog-body') : $('#task-form') || $('#settings');
+  const form = modal.open ? $('#dialog-body') : $('#task-form') || $('#settings') || $('#defaults');
   try {
     if (modal.open) $('.warning',modal).textContent='';
     const result=fn();
@@ -1080,6 +1034,7 @@ document.addEventListener('input',event=>{
   if (el.id==='search') {
     query=el.value;
     if (isList()) applyFilters();
+    else if (page==='profiles') projectList();
     else cards();
     return;
   }
@@ -1091,8 +1046,11 @@ document.addEventListener('input',event=>{
   }
   if (el.id==='files') return;
   if (el.closest('#dialog-body')) modalDirty=true;
-  if (el.closest('#task-form, #settings')) markDirty();
-  if (el.name==='tool') $('#tool-info',el.form).textContent=toolHint(el.value);
+  if (el.closest('#task-form, #settings, #defaults')) markDirty();
+  if (el.closest('#checks')) $('#checks').dataset.changed='1';
+  if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo'].includes(el.name)) updateContext(el.name==='profile_id');
+  if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || state.defaults.tool || 'codex');
+  if (el.id==='week-filter') projectRows(el.value);
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
 document.addEventListener('change',e=>{
@@ -1115,7 +1073,8 @@ window.addEventListener('beforeunload',e=>{
 async function initialize() {
   try {
     state=await load();
-    await navigate('tasks');
+    const destination=location.hash.slice(1);
+    await navigate(Object.hasOwn(pages,destination) || destination==='roles' ? destination:'tasks');
     if (state.runs.length) await updateRuns();
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');

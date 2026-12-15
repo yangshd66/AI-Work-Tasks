@@ -5,7 +5,6 @@ const hourFormat = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const labels = {wait: '未开始', doing: '进行中', done: '已完成', pause: '已暂停', cancel: '已取消', closed: '已关闭'};
 const params = new URLSearchParams(location.search);
-if (params.get('from') === 'workspace' && byId('workspace-back')) byId('workspace-back').hidden = false;
 let state;
 let token;
 let statsWeek;
@@ -23,6 +22,29 @@ const resourcePresets = ['Figma', '需求文档', '接口文档', '项目地址'
 let versionRequest = 0;
 let mappingRepos = [];
 let selectedRepo = '';
+
+// The daily page is also a standalone entry. Keep it usable if navigation data is unavailable.
+async function loadSidebar() {
+  const roles = {
+    product: ['产品', 'M5 3h10l4 4v14H5ZM8 11h8m-8 4h5M14 3v5h5'],
+    ui: ['UI', 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4'],
+    dev: ['研发', 'm7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18'],
+    qa: ['测试', 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6'],
+  };
+  try {
+    const response = await fetch('/api/workspace?summary=1');
+    if (!response.ok) return;
+    const {role, tasks} = await response.json();
+    byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
+    if (!Object.hasOwn(roles, role)) return;
+    const [title, symbol] = roles[role];
+    byId('role-link').classList.add(role);
+    byId('role-name').textContent = title;
+    byId('role-link').querySelector('i path').setAttribute('d', symbol);
+  } catch {
+    // A missing sidebar summary must not prevent users from saving their drafts.
+  }
+}
 
 function el(tag, content = '', className = '') {
   const element = document.createElement(tag);
@@ -1159,6 +1181,7 @@ window.addEventListener('beforeunload', event => {
   }
 });
 
+loadSidebar();
 load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(loaded => {
   if (!loaded || params.get('generate') !== '1') return;
   const url = new URL(location.href);

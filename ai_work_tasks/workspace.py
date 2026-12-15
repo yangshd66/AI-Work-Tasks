@@ -1,5 +1,5 @@
 """Personal pipeline. ZenTao fields stay upstream-owned; decisions stay on this device."""
-import json
+from datetime import date
 import re
 from urllib.parse import urlsplit
 
@@ -8,16 +8,16 @@ from .runtime import atomic, json_text, now
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
+from .project_settings import PROFILE, STORY, read_workspace, resolve, code_task
 
 ROLES = tuple(ai.INSTRUCTIONS)
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
 LABELS = dict(zip(STAGES, ('需求', '设计', '研发', '测试', '待发布', '已发布')))
-PROFILE = {'release': 100, 'local_path': 2000, 'branch': 180, 'gitlab': 1500, 'stack': 200,
-           'ide': 100, 'rules': 6000, 'model': 100, 'tool': 20}
-FIELDS = {**PROFILE, 'requirement': 24000, 'design': 8000, 'acceptance': 8000,
+FIELDS = {**PROFILE, **STORY,
           'environment': 1000, 'evidence': 10000, 'feedback': 6000, 'name': 500, 'project': 200}
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
+          '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
           '/workspace.css': ('workspace.css', 'text/css')}
 
 
@@ -33,8 +33,7 @@ def verify_url(value):
 
 def profile(body):
     values = {k: field(body, k, size) for k, size in PROFILE.items()}
-    values['tool'] = values['tool'] or 'codex'
-    if values['tool'] not in ai.TOOLS:
+    if values['tool'] and values['tool'] not in ai.TOOLS:
         raise ValueError('请选择有效的 AI 工具。')
     verify_url(values['gitlab'])
     if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
@@ -76,10 +75,7 @@ class Workspace:
         self.runs = runs
 
     def read(self):
-        try:
-            return json.loads(self.path.read_text(encoding='utf-8'))
-        except FileNotFoundError:
-            return {'role': '', 'tasks': {}, 'profiles': {}}
+        return read_workspace(self.root)
 
     def records(self, local, data):
         records = {key: ('', task) for key, task in local['tasks'].items()}
@@ -92,28 +88,39 @@ class Workspace:
                     records.pop(ident, None)
         return records
 
-    def view(self, data, key, week, task):
+    def view(self, local, data, key, week, task):
         work = task.get('workspace', {})
-        source = task.get('mapping') or {}
         item = {k: '' for k in FIELDS}
         item.update(stage='dev', tool='codex', resources=[], routes=[], skills={}, cases=[],
                     archived=False, history=[], attachments=[])
         item.update({k: v for k, v in task.items() if k != 'workspace'})
         item.update(work)
-        item.update(key=key, week=week, local_path=task.get('local_path', ''))
-        item['branch'] = source.get('version', '') if source else work.get('branch', '')
+        item.update(self.summary(local, key, week, task))
+        item.update(resolve(local, task))
+        item['skills'] = {**local.get('defaults', {}).get('skills', {}), **item['skills']}
+        if work.get('git_source') and work['git_source'] != self.git_source(item):
+            item.pop('baseline', None)
+            item.pop('inspection', None)
         files = self.store.attachments(data, task['id']) if week else item['attachments']
         item['attachments'] = [dict(file, path=str(self.store.materials.file(task['id'], file))) for file in files]
         item['revision'] = ai.digest(item)
+        item['inherit_skills'] = local['role'] not in work.get('skills', {})
         return item
 
     @staticmethod
-    def summary(key, week, task):
+    def git_source(item):
+        return [item['local_path'], item['branch'], item['release'], item.get('mapping')]
+
+    @staticmethod
+    def summary(local, key, week, task):
         work = task.get('workspace', {})
-        return dict(key=key, id=task['id'], week=week, name=task.get('name', ''),
-                    project=task.get('project', ''), deadline=task.get('deadline', ''),
+        config = resolve(local, task)
+        return dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
+                    name=task.get('name', ''), project_id=task.get('project_id', ''),
+                    profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
+                    project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
                     status=task.get('status', ''), stage=work.get('stage', 'dev'),
-                    release=work.get('release', ''), archived=work.get('archived', False),
+                    release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
 
     def state(self, summary=False):
@@ -121,8 +128,16 @@ class Workspace:
         role = local['role']
         data = self.store.read() if role or not summary else {}
         records = self.records(local, data) if role or not summary else {}
-        tasks = [self.summary(key, *record) if summary else self.view(data, key, *record)
+        tasks = [self.summary(local, key, *record) if summary else self.view(local, data, key, *record)
                  for key, record in records.items()]
+        # Keep a single editable task while making earlier weeks discoverable in its project.
+        if summary:
+            by_key = {item['key']: item for item in tasks}
+            for week, bucket in sorted(data.items()):
+                for key, stored in bucket['tasks'].items():
+                    item = by_key.get('zt-' + key)
+                    if item and stored.get('active', True) and item['profile_id'] == resolve(local, stored)['profile_id']:
+                        item.setdefault('weeks', []).append(week)
         tasks.sort(key=lambda t: (t.get('updated', '')[:10] or t['week'], t.get('updated', ''),
                                   t['id'].zfill(10)), reverse=True)
         library = None
@@ -132,7 +147,8 @@ class Workspace:
             except (ValueError, OSError) as error:
                 library = dict(role=role, directory='', shared=True, skills=[], deleted=[], error=str(error))
         return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
-                    tasks=tasks, role=role, profiles=list(local['profiles'].values()), library=library,
+                    tasks=tasks, role=role, defaults=local.get('defaults', {}),
+                    profiles=list(local['profiles'].values()), library=library,
                     connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary))
 
     def record(self, local, data, key):
@@ -154,22 +170,30 @@ class Workspace:
         with self.store.materials.stage(stream, length, filename) as staged:
             return self.action('attachment-add', body, staged=staged)
 
-    def save_task(self, data, task, item, body, role):
+    def save_task(self, local, data, task, item, body, role):
         fields = profile(body)
         for key in ('requirement', 'acceptance', 'design', 'evidence', 'feedback', 'environment'):
             fields[key] = field(body, key, FIELDS[key])
         fields['cases'] = steps(body)
         ids = body.get('selected', [])
-        fields['skills'] = dict(item['skills'], **{role: [s['id'] for s in skills.selected_skills(self.root, role, ids)]})
-        branch = fields['branch']
+        fields['skills'] = dict(task.get('workspace', {}).get('skills', {}))
+        if body.get('inherit_skills') or 'selected' not in body:
+            fields['skills'].pop(role, None)
+        else:
+            fields['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, ids)]
+        fields['profile_id'] = field(body, 'profile_id', 64) if 'profile_id' in body else item['profile_id']
+        fields['story_id'] = field(body, 'story_id', 64)
+        project = local['profiles'].get(fields['profile_id'], {})
+        if fields['profile_id'] and not project:
+            raise ValueError('项目已被移除，请重新选择。')
+        if fields['story_id'] and not any(s['id'] == fields['story_id'] for s in project.get('stories', [])):
+            raise ValueError('该需求不属于当前项目，请重新选择。')
         path = fields.pop('local_path')
         resources = parse_resources(body.get('resources', []))
         routes = field(body, 'routes', 3000)
         if item['week']:
             week = data[item['week']]
             repo = field(body, 'repo', 450)
-            if fields['branch'] != item['branch']:
-                self.store.check_finish_source(week, task['id'])
             self.store.save_configuration(week, task['id'], {
                 'expected': task_configuration(task), 'repo': repo, 'local_path': path,
                 'code_version': fields['branch'] if repo else '', 'resources': resources, 'routes': routes,
@@ -177,22 +201,27 @@ class Workspace:
             if repo:
                 fields.pop('branch')
         else:
-            if path and path != item['local_path']:
+            if path and path != task.get('local_path'):
                 path = str(local_project(path)[0])
             name = field(body, 'name', FIELDS['name'])
             if not name:
                 raise ValueError('请填写任务名称。')
-            task.update(name=name, project=field(body, 'project', FIELDS['project']),
+            day = date.fromisoformat(body['task_week']) if body.get('task_week') else now().date()
+            fields['task_week'] = monday(day).isoformat()
+            task.update(name=name, project=project.get('project') or field(body, 'project', FIELDS['project']),
                         local_path=path, resources=resources, routes=parse_routes(routes))
         work = task.setdefault('workspace', {})
-        if (item['local_path'] != task.get('local_path', '') or item['branch'] != branch
-                or item['release'] != fields['release'] or item.get('mapping') != task.get('mapping')):
-            work.pop('baseline', None)
-            work.pop('inspection', None)
         if not item['week'] and not work:
             work['stage'] = role
             history(work, role, '创建本机任务')
         work.update(fields)
+        current = resolve(local, task)
+        current['mapping'] = task.get('mapping')
+        if self.git_source(current) != self.git_source(item):
+            if item['week']:
+                self.store.check_finish_source(week, task['id'])
+            work.pop('baseline', None)
+            work.pop('inspection', None)
 
     def transition(self, work, item, role, body):
         note = field(body, 'note', 1500)
@@ -259,7 +288,7 @@ class Workspace:
             if not requirements_ready(item):
                 raise ValueError('启动开发前请补齐需求说明和验收条件。')
             if not item['local_path']:
-                raise ValueError('请在「研发配置」中选择本地代码目录，或复制任务说明。')
+                raise ValueError('请先在个人配置、项目或任务中选择本地代码目录，或复制任务说明。')
             check = self.inspect(item)
             work.setdefault('baseline', check['head'])
         if item['tool'] == 'cli':
@@ -270,27 +299,90 @@ class Workspace:
         history(work, role, message)
         return {'message': message}
 
+    def check_pending_sources(self, before, after):
+        for week in self.store.read().values():
+            for draft in week['days'].values():
+                for row in draft['rows']:
+                    if row.get('mode') != 'finish' or row['status'] not in ('draft', 'sending'):
+                        continue
+                    task = week['tasks'][row['task_id']]
+                    old, new = resolve(before, task), resolve(after, task)
+                    if (old['local_path'], old['branch']) != (new['local_path'], new['branch']):
+                        self.store.check_finish_source(week, task['id'])
+
     def profile_action(self, local, name, body):
-        ident = body.get('id')
         profiles = local['profiles']
-        if ident:
-            if ident not in profiles or body.get('revision') != profiles[ident]['revision']:
-                raise FileExistsError('项目配置已在其他窗口修改。')
+        ident = field(body, 'id', 64)
+        old = profiles.get(ident, {})
+        if name == 'defaults-save':
+            previous = local.get('defaults', {})
+            if body.get('revision') != previous.get('revision'):
+                raise FileExistsError('个人配置已更新，请刷新后重试。')
+            values = profile(body)
+            values['tool'] = values['tool'] or 'codex'
+            values['skills'] = dict(previous.get('skills', {}))
+            if 'selected' in body:
+                role = local['role']
+                values['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, body['selected'])]
+            if values['local_path']:
+                values['local_path'] = str(local_project(values['local_path'])[0])
+            local['defaults'] = dict(values, revision=serial())
+            return {}
+        if ident and (not old or old['revision'] != body.get('revision')):
+            raise FileExistsError('项目已在其他窗口修改，请刷新。')
         if name == 'profile-save':
             values = profile(body)
             project = field(body, 'project', 200)
-            if not project or not values['release']:
-                raise ValueError('请填写项目和版本。')
-            if any(v['project'] == project and v['release'] == values['release'] and k != ident for k, v in profiles.items()):
-                raise ValueError('这个项目版本已有配置。')
+            if not project:
+                raise ValueError('请填写项目名称。')
+            zt = field(body, 'zentao_id', 32)
+            if zt and not zt.isdigit():
+                raise ValueError('请填写禅道项目编号。')
+            for key, p in profiles.items():
+                if key == ident:
+                    continue
+                if zt and p.get('zentao_id') == zt:
+                    raise ValueError('该禅道项目已绑定其他项目。')
+                if p['project'] == project and p['release'] == values['release'] and p.get('zentao_id', '') == zt:
+                    raise ValueError('已有同名同版本的项目。')
+            start, end = (field(body, k, 10) for k in ('start', 'end'))
+            if any(v and date.fromisoformat(v).isoformat() != v for v in [start, end]) or (start and end and start > end):
+                raise ValueError('请检查项目起止日期。')
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
             ident = ident or serial()
-            profiles[ident] = dict(values, id=ident, project=project, revision=serial())
-        elif name == 'profile-delete' and ident:
+            profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, start=start, end=end,
+                                   stories=old.get('stories', []), revision=serial())
+        elif not old:
+            raise ValueError('项目不存在。')
+        elif name == 'profile-delete':
+            if any(resolve(local, t)['profile_id'] == ident for _, t in self.records(local, self.store.read()).values()):
+                raise ValueError('项目仍有关联任务，请先调整所属项目。')
             local.setdefault('removed_profiles', []).append(profiles.pop(ident))
         else:
-            raise ValueError('项目版本不存在。')
+            stories = list(old.get('stories', []))
+            sid = field(body, 'story_id', 64)
+            current = next((s for s in stories if s['id'] == sid), None)
+            if sid and not current:
+                raise ValueError('需求不存在。')
+            if name == 'story-save':
+                title = field(body, 'title', 300)
+                if not title or any(s['title'] == title and s['id'] != sid for s in stories):
+                    raise ValueError('请填写项目内唯一的需求名称。')
+                record = dict(id=sid or serial(), title=title, **{k: field(body, k, n) for k, n in STORY.items()})
+                if current:
+                    stories[stories.index(current)] = record
+                else:
+                    stories.append(record)
+            elif name == 'story-delete' and current:
+                if any(t.get('workspace', {}).get('story_id') == sid for _, t in self.records(local, self.store.read()).values()):
+                    raise ValueError('需求仍有关联任务，请先调整任务关联。')
+                local.setdefault('removed_stories', []).append(dict(current, profile_id=ident))
+                stories.remove(current)
+            else:
+                raise ValueError('请选择需求。')
+            profiles[ident] = dict(old, stories=stories, revision=serial())
+        return {'id': ident}
 
     def action(self, name, body, *, staged=None):
         if name in ('connections-save', 'connections-test', 'sync'):
@@ -305,7 +397,7 @@ class Workspace:
             key = field(body, 'key', 60)
             if not local['role'] or body.get('role') != local['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
-            return {'task': self.view(data, key, *self.record(local, data, key))}
+            return {'task': self.view(local, data, key, *self.record(local, data, key))}
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
         if name.startswith(('skill-', 'skills-')):
@@ -319,10 +411,12 @@ class Workspace:
             role = local['role']
             if role not in ROLES or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
-            if name in ('profile-save', 'profile-delete'):
-                self.profile_action(local, name, body)
+            if name in ('defaults-save', 'profile-save', 'profile-delete', 'story-save', 'story-delete'):
+                before = {**local, 'profiles': dict(local['profiles'])}
+                result = self.profile_action(local, name, body)
+                self.check_pending_sources(before, local)
                 atomic(self.path, json_text(local))
-                return {}
+                return result
             data = self.store.read()
             key = field(body, 'key', 60)
             if not key and name == 'save':
@@ -331,11 +425,15 @@ class Workspace:
                 week = ''
             else:
                 week, task = self.record(local, data, key)
-            item = self.view(data, key, week, task)
+            item = self.view(local, data, key, week, task)
             if body.get('key') and item['revision'] != body.get('revision'):
                 raise FileExistsError('任务或禅道数据已更新，请刷新后再操作。')
             result = {'key': key}
             work = task.setdefault('workspace', {})
+            source = self.git_source(item)
+            if work.get('git_source') and work['git_source'] != source:
+                work.pop('baseline', None)
+                work.pop('inspection', None)
             if name == 'preview':
                 return self.run(name, work, item, role, body)
             if name in ('transition', 'archive', 'launch') and any(
@@ -355,7 +453,7 @@ class Workspace:
             elif item['archived']:
                 raise ValueError('请先恢复已归档的任务。')
             elif name == 'save':
-                self.save_task(data, task, item, body, role)
+                self.save_task(local, data, task, item, body, role)
             elif name == 'transition':
                 self.transition(work, item, role, body)
             elif name == 'inspect':
@@ -382,8 +480,10 @@ class Workspace:
             else:
                 raise ValueError('工作台操作不存在。')
             if name not in ('attachment-add', 'attachment-remove'):
+                if name in ('inspect', 'launch', 'transition') and ('inspection' in work or 'baseline' in work):
+                    work['git_source'] = source
                 persist()
             if week and name in ('save', 'attachment-add', 'attachment-remove'):
                 result['warning'] = self.store.update_reference(data, task)
-            result['task'] = self.view(data, key, week, task)
+            result['task'] = self.view(local, data, key, week, task)
             return result

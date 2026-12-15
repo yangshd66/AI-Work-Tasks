@@ -193,6 +193,34 @@ class WorkspaceTests(unittest.TestCase):
         self.call('profile-delete', **self.ws.state(summary=True)['profiles'][0])
         self.assertFalse(self.ws.state(summary=True)['profiles'])
 
+    def test_project_inheritance_and_weekly_hours(self):
+        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+            self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor')
+        pid = self.call('profile-save', project='平台', zentao_id='42', branch='dev')['id']
+        project = self.ws.read()['profiles'][pid]
+        self.call('story-save', id=pid, revision=project['revision'], title='查询', requirement='按名称筛选',
+                  acceptance='可清空')
+        story = self.ws.read()['profiles'][pid]['stories'][0]
+        task = self.call('save', name='实现页面', profile_id=pid, story_id=story['id'], tool='cli')['task']
+        self.assertEqual((task['requirement'], task['stack'], task['tool']), ('按名称筛选', 'Vue', 'cli'))
+        self.assertIn('可清空', self.call('preview', task)['prompt'])
+        defaults = self.ws.read()['defaults']
+        self.call('defaults-save', revision=defaults['revision'], stack='Java', tool='codex')
+        refreshed = self.call('detail', key=task['key'])['task']
+        self.assertEqual((refreshed['stack'], refreshed['tool']), ('Java', 'cli'))
+        data = {}
+        week = self.ws.store.week(data, now().date())
+        week['tasks']['80'] = dict(id='80', name='本周任务', project='平台一期', project_id='42', active=True)
+        self.ws.store.write(data)
+        project = self.ws.read()['profiles'][pid]
+        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+            self.call('profile-save', **dict(project, local_path=str(self.root)))
+        daily = self.ws.store.state()
+        self.assertFalse(daily['generation_blockers'])
+        self.assertEqual(daily['tasks'][0]['local_path'], str(self.root))
+        self.assertEqual(self.call('detail', key='zt-80')['task']['branch'], 'dev')
+        self.assertNotIn('local_path', self.ws.store.task_for(self.ws.store.read(), now().date(), '80'))
+
     def test_dashboard_address_saved_as_root_and_preserves_credentials(self):
         with patch('ai_work_tasks.workspace_connections.vault') as vault:
             result = self.call('connections-save', zentao_url='http://work.example.test/my',
