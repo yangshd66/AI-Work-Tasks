@@ -6,7 +6,7 @@ import os
 import re
 from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
@@ -34,6 +34,7 @@ class PlainText(HTMLParser):
     def __init__(self):
         super().__init__()
         self.parts = []
+        self.links = []
 
     def handle_data(self, text):
         self.parts.append(text)
@@ -41,6 +42,8 @@ class PlainText(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in ('br', 'p', 'div', 'li', 'tr'):
             self.parts.append(' ')
+        if tag == 'a':
+            self.links.append(dict(attrs).get('href'))
 
 
 def plain_text(value):
@@ -49,13 +52,39 @@ def plain_text(value):
     return ' '.join(''.join(parser.parts).split())
 
 
+def requirement_fields(base, task, story):
+    """Keep upstream documents separate from the user's notes and local links."""
+    fields, links = {}, []
+    for key, source, limit in (
+        ('description', task.get('desc'), 12000),
+        ('story_spec', task.get('storySpec') or story.get('spec'), 24000),
+        ('story_verify', task.get('storyVerify') or story.get('verify'), 8000),
+    ):
+        parser = PlainText()
+        parser.feed(str(source or ''))
+        fields[key] = ' '.join(''.join(parser.parts).split())[:limit]
+        for value in parser.links:
+            if not value or len(value) > 3000 or len(links) >= 24 or value.startswith('#'):
+                continue
+            try:
+                link = urljoin(base, value.strip())
+                parsed = urlsplit(link)
+                if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                        or parsed.username or parsed.password or link in links):
+                    continue
+            except ValueError:
+                continue
+            links.append(link)
+    return dict(fields, upstream_links=links)
+
+
 def task_id(value, root=None):
     value = value.strip()
     if re.fullmatch(r'[1-9]\d{0,9}', value):
         return value
     url = urlsplit(value)
     settings = configuration(root)
-    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
     if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
             and not url.username and not url.password):
         route = re.fullmatch(r'/task-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
@@ -73,6 +102,19 @@ def work_hours_text(value):
     return format(value, '.2f').rstrip('0').rstrip('.')
 
 
+def login_file(root, filename):
+    try:
+        credentials = local_path(root, filename).read_text(encoding='utf-8')
+    except (OSError, UnicodeError) as error:
+        raise ZenTaoError('无法读取本机指定的禅道登录文件。') from error
+
+    def section(name):
+        match = re.search(rf'^## {name}\s*\n+([^\n#]+)', credentials, re.M)
+        return match[1].strip() if match else ''
+
+    return section('登录地址'), section('账号'), section('密码')
+
+
 class ZenTao:
     def __init__(self, root):
         settings = configuration(root)
@@ -80,21 +122,21 @@ class ZenTao:
         self.account = settings.get('zentao_account')
         password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
         credential_file = settings.get('zentao_login_file')
-        if credential_file:
+        if settings.get('zentao_keyring'):
+            from .workspace_connections import stored_secret
             try:
-                credentials = local_path(root, credential_file).read_text(encoding='utf-8')
-            except OSError as error:
-                raise ZenTaoError('无法读取本机指定的禅道登录文件。') from error
-            def section(name):
-                match = re.search(rf'^## {name}\s*\n+([^\n#]+)', credentials, re.M)
-                return match[1].strip() if match else ''
-            base = section('登录地址') or base
-            self.account = self.account or section('账号')
-            password = password or section('密码')
+                password = stored_secret(settings, 'zentao')
+            except ValueError as error:
+                raise ZenTaoError(str(error)) from error
+        elif credential_file:
+            address, account, secret = login_file(root, credential_file)
+            base = address or base
+            self.account = self.account or account
+            password = password or secret
         if not base:
             raise ZenTaoError('请先在本机 local.json 中设置禅道地址。')
-        self.base = service_url(base)
-        hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []))
+        self.base = service_url(base, service='zentao')
+        hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
         if urlsplit(self.base).netloc.casefold() not in hosts:
             raise ZenTaoError('本机禅道登录文件的地址与已配置站点不匹配。')
         if not self.account or not password:
@@ -138,18 +180,15 @@ class ZenTao:
     def view(self, path):
         response = self.json(self.request(path))
         data = response.get('data')
-        if response.get('status') != 'success' or not isinstance(data, str):
+        if response.get('status') != 'success' or not isinstance(data, (str, dict)):
             raise ZenTaoError('禅道未返回任务数据。')
-        result = self.json(data)
+        result = self.json(data) if isinstance(data, str) else data
         if 'locate' in result:
             raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
         return result
 
-    def details(self, key):
-        data = self.view(f'/task-view-{key}.json')
-        task = data.get('task') or {}
-        if str(task.get('id')) != key or str(task.get('deleted')) == '1':
-            raise ZenTaoError(f'找不到任务 #{key}。')
+    def task_fields(self, task, users, project):
+        key = str(task['id'])
         field = {
             'name': 'name', 'assignee': 'assignedToRealName', 'creator': 'openedBy',
             'assignee_account': 'assignedTo', 'status': 'status', 'priority': 'pri',
@@ -158,16 +197,62 @@ class ZenTao:
             'finished_at': 'finishedDate', 'finished_by': 'finishedBy',
             'review_url': 'reviewLink', 'review_id': 'reviewId', 'ai': 'finishedByAI',
         }
-        result = {name: str(task.get(source) or '') for name, source in field.items()}
-        project = data.get('project') or {}
-        users = data.get('users') or {}
+        result = {name: str(task[source]) if task.get(source) is not None else ''
+                  for name, source in field.items()}
         result['creator'] = users.get(result['creator'], result['creator'])
+        if not result['assignee']:
+            account = result['assignee_account']
+            result['assignee'] = users.get(account, account)
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
             project_id=str(project.get('id') or ''),
             description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
         )
         return result
+
+    def details(self, key):
+        data = self.view(f'/task-view-{key}.json')
+        task = data.get('task') or {}
+        if str(task.get('id')) != key or str(task.get('deleted')) == '1':
+            raise ZenTaoError(f'找不到任务 #{key}。')
+        result = self.task_fields(task, data.get('users') or {}, data.get('project') or {})
+        story = data.get('story')
+        if isinstance(story, dict) and not result['story']:
+            result['story'] = plain_text(story.get('title'))
+        result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
+        return result
+
+    def assigned(self):
+        """Read all pages of My tasks. Check ownership even if the server ignores the filter."""
+        found = {}
+        for page in range(1, 101):
+            data = self.view(f'/my-task-assignedTo-id_desc-0-100-{page}.json')
+            rows = data.get('tasks')
+            pager = data.get('pager') or data
+            if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
+                raise ZenTaoError('禅道中「指派给我」的任务格式已变化。')
+            if str(pager.get('pageID', page)) != str(page):
+                raise ZenTaoError('禅道任务分页异常，请重试。')
+            for task in rows.values() if isinstance(rows, dict) else rows:
+                if not isinstance(task, dict) or not re.fullmatch(r'[1-9]\d{0,9}', str(task.get('id'))):
+                    raise ZenTaoError('禅道返回了无效的任务。')
+                if task.get('assignedTo') != self.account or str(task.get('deleted')) == '1':
+                    continue
+                project = {'id': task.get('projectID') or task.get('project'), 'name': task.get('projectName')}
+                row = self.task_fields(task, data.get('users') or {}, project)
+                row['assigned_date'] = str(task.get('assignedDate') or task.get('openedDate') or '')[:10]
+                found[row['id']] = row
+            try:
+                if 'pageTotal' in pager:
+                    pages = int(pager['pageTotal'])
+                else:
+                    size = int(pager.get('recPerPage', 100))
+                    pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
+            except (TypeError, ValueError, ZeroDivisionError) as error:
+                raise ZenTaoError('无法读取禅道任务分页信息。') from error
+            if page >= pages:
+                return list(found.values())
+        raise ZenTaoError('禅道返回的任务页数过多，请先用链接导入。')
 
     def worklog(self, key):
         path = f'/task-recordEstimate-{key}.json'

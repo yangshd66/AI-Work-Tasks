@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%2311694f'/%3E%3Cpath d='m8 18 6.5 6.5L28 10.5' stroke='white' stroke-width='4' fill='none'/%3E%3C/svg%3E">
+  <title>AI Work · 协作工作台</title>
+  <link rel="stylesheet" href="/workspace.css">
+  <script src="/workspace-projects.js" defer></script>
+  <script src="/workspace.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <linearGradient id="logo-fill" x1="0" y1="0" x2=".4" y2="1">
+        <stop stop-color="#17805d"/><stop offset="1" stop-color="#074a3b"/>
+      </linearGradient>
+      <symbol id="mark" viewBox="0 0 36 36">
+        <rect width="36" height="36" rx="10" fill="url(#logo-fill)"/>
+        <path d="m8 18 6.5 6.5L28 10.5" stroke="white" stroke-width="3.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M8 11h6M23 25h5" stroke="#b9f1aa" stroke-width="3.2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="product" viewBox="0 0 148 114">
+        <g stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <g transform="rotate(-14 68 60)"><rect x="36" y="21" width="61" height="78" rx="6" fill="var(--soft)"/>
+            <path d="M44 35h42M44 42h40M44 49h32" opacity=".5"/></g>
+          <g transform="rotate(7 76 54)">
+            <path d="M53 13h46l14 14v58q0 6-6 6H53q-6 0-6-6V19q0-6 6-6Z" fill="white"/>
+            <path d="M99 13v10q0 5 5 5h9" fill="var(--soft)"/>
+            <rect x="57" y="26" width="24" height="5" rx="2.5" fill="currentColor" stroke="none"/>
+            <path d="M58 42h43M58 49h33M58 72v-9h8v9M71 72V57h8v15M84 72v-6h8v6" fill="var(--soft)"/>
+            <path d="M56 73h40"/>
+          </g>
+          <g transform="rotate(36 103 75)">
+            <path d="M99 45h8v45l-4 10-4-10Z" fill="var(--soft)"/>
+            <path d="M99 50h8m-8 39h8m-5 8h2" fill="none"/>
+          </g>
+        </g>
+      </symbol>
+      <symbol id="ui" viewBox="0 0 148 114">
+        <g stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+          <rect x="29" y="28" width="84" height="65" rx="6" fill="var(--soft)" transform="rotate(-10 71 61)"/>
+          <rect x="37" y="20" width="84" height="65" rx="6" fill="white"/>
+          <path d="M37 32h84M48 42h59v30H48z" stroke-dasharray="3 3" fill="none"/>
+          <path d="M37 32h84" />
+          <circle cx="46" cy="26" r="1"/><circle cx="52" cy="26" r="1"/><circle cx="58" cy="26" r="1"/>
+          <rect x="56" y="48" width="24" height="18" rx="3" fill="var(--soft)"/>
+          <circle cx="87" cy="57" r="10" fill="currentColor"/>
+          <path d="M46 40h4v4h-4zM105 40h4v4h-4zM46 70h4v4h-4z" fill="white"/>
+          <path d="m99 65 28 14-12 3 6 12-6 3-6-12-7 9Z" fill="var(--soft)"/>
+        </g>
+      </symbol>
+      <symbol id="dev" viewBox="0 0 148 114">
+        <g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <g transform="rotate(-8 71 56)"><rect x="22" y="24" width="91" height="65" rx="7" fill="var(--soft)"/></g>
+          <rect x="31" y="19" width="91" height="65" rx="7" fill="white"/>
+          <path d="M31 33h91"/>
+          <circle cx="40" cy="26" r="1"/><circle cx="46" cy="26" r="1"/><circle cx="52" cy="26" r="1"/>
+          <path d="m57 46-12 10 12 10m21-20 12 10-12 10m-6-24L63 70" stroke-width="3" fill="none"/>
+          <rect x="87" y="61" width="45" height="32" rx="5" fill="currentColor"/>
+          <path d="m97 71 7 6-7 6m12 0h11" fill="none" stroke="white" stroke-width="2.3"/>
+        </g>
+      </symbol>
+      <symbol id="qa" viewBox="0 0 148 114">
+        <g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <g transform="rotate(-7 68 60)">
+            <rect x="35" y="17" width="66" height="79" rx="7" fill="var(--soft)"/>
+            <rect x="41" y="23" width="54" height="67" rx="3" fill="white"/>
+            <path d="M56 27V16h7a5 5 0 0 1 10 0h7v11Z" fill="currentColor"/>
+            <path d="m49 41 3 3 6-7m-9 18 3 3 6-7m-9 18 3 3 6-7m6-24h20M64 55h15M64 69h12" fill="none"/>
+          </g>
+          <path d="m105 75 18 17" stroke-width="8"/><path d="m105 75 18 17" stroke="var(--soft)" stroke-width="4"/>
+          <circle cx="94" cy="65" r="19" fill="var(--soft)"/><circle cx="94" cy="65" r="15" fill="white"/>
+          <path d="m86 65 5 5 10-11" stroke-width="3" fill="none"/>
+        </g>
+      </symbol>
+    </defs>
+  </svg>
+  <div id="app"><div class="blank">正在打开工作台…</div></div>
+  <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

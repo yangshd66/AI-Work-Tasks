@@ -18,6 +18,7 @@ from .runtime import atomic, configuration, default_data_dir, disk_lock, json_te
 from .zentao_tasks import Rejected, ZenTao, ZenTaoError, task_id
 from .work_task_evidence import git_root, local_project
 from .work_task_materials import Materials
+from .project_settings import code_task, read_workspace
 from .work_task_plan import (
     FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
     hour_units, normalize_mapping, project_activity, proposals, repo_catalog, supplemental_proposals, versions_for,
@@ -289,7 +290,8 @@ class TaskStore:
             for ident in sorted(keys, key=int):
                 copies = self.copies(data, ident)
                 config = {
-                    start: dict(task_configuration(item), attachments=item.get('attachments', []))
+                    start: dict(task_configuration(item), attachments=item.get('attachments', []),
+                                workspace=item.get('workspace', {}))
                     for start, item in copies.items()
                 }
                 attachment_names = [item['name'] for item in self.attachments(data, ident)]
@@ -312,7 +314,7 @@ class TaskStore:
             with self.materials.recycle(moves, {'project': project, 'tasks': snapshot}):
                 for ident in snapshot:
                     for item in self.copies(data, ident).values():
-                        for field in (*task_configuration(item), 'attachments'):
+                        for field in (*task_configuration(item), 'attachments', 'workspace'):
                             item.pop(field, None)
                 remaining = {ident: binding for ident, binding in bindings.items() if ident not in keys}
                 if remaining != bindings:
@@ -349,7 +351,9 @@ class TaskStore:
         start = monday(day)
         week = self.week(data, day)
         tasks = []
-        for task in week['tasks'].values():
+        local = read_workspace(self.root)
+        for raw in week['tasks'].values():
+            task = code_task(local, raw)
             planned = finish_date(task)
             tasks.append(dict(task, **task_configuration(task),
                               attachments=self.attachments(data, task['id']),
@@ -358,7 +362,7 @@ class TaskStore:
             'today': now().date().isoformat(), 'date': day.isoformat(),
             'start': start.isoformat(), 'end': (start + timedelta(days=6)).isoformat(),
             'tasks': tasks,
-            'generation_blockers': generation_blockers(week['tasks'].values()),
+            'generation_blockers': generation_blockers(tasks),
             'draft': self.draft(week, day),
             'logs': sorted((log for log in week['logs'].values() if log['date'] == day.isoformat()),
                            key=lambda log: (log['task_id'], log['id'])),
@@ -382,16 +386,26 @@ class TaskStore:
         week['logs'] = {i: log for i, log in week['logs'].items() if log['task_id'] != key}
         week['logs'].update(logs)
 
-    def sync(self, client, week, day, key):
+    def sync(self, client, week, day, key, *, data=None):
         detail = client.details(key)
         entries = client.worklog(key)
+        self.merge_remote(week, day, key, detail, entries, data=data)
+
+    def merge_remote(self, week, day, key, detail, entries, *, data=None):
         previous = week['tasks'].get(key, {})
+        if not previous and data:
+            earlier = [item for start, item in self.copies(data, key).items()
+                       if start < monday(day).isoformat() and same_project(item, detail)]
+            if earlier:
+                previous = dict(earlier[-1], active=True, attachments=[])
+        if 'workspace' in previous:
+            detail['workspace'] = previous['workspace']
         detail.update(task_configuration(previous), active=previous.get('active', True),
                       attachments=previous.get('attachments', []))
         self.store_logs(week, key, day, entries)
         week['tasks'][key] = detail
 
-    def update_tasks(self, action, week, day, body):
+    def update_tasks(self, action, week, day, body, *, data=None):
         tasks = week['tasks']
         if action in ('remove', 'map', 'routes', 'config'):
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
@@ -401,6 +415,13 @@ class TaskStore:
                 self.map_task(week, key, body)
                 return []
             if action == 'config':
+                # The daily form shows the effective path. Saving other fields must
+                # not convert an inherited project directory into a task override.
+                current = code_task(read_workspace(self.root), tasks[key])
+                if body.get('expected') == task_configuration(current):
+                    body = dict(body, expected=task_configuration(tasks[key]))
+                    if body.get('local_path') == current['local_path'] and not body.get('repo'):
+                        body['local_path'] = tasks[key].get('local_path', '')
                 self.save_configuration(week, key, body)
                 return []
             if action == 'routes':
@@ -426,7 +447,7 @@ class TaskStore:
         warnings = []
         for key in keys:
             try:
-                self.sync(client, week, day, key)
+                self.sync(client, week, day, key, data=data)
                 tasks[key]['active'] = True
             except ZenTaoError as error:
                 warnings.append(f'#{key}：{error}')
@@ -454,6 +475,8 @@ class TaskStore:
             normalize_mapping(repo, version, path, root=self.root)
         if not repo and path != previous_path:
             self.check_finish_source(week, key)
+        if path != previous_path or task.get('mapping'):
+            task.get('workspace', {}).pop('branch', None)
         task.update(local_path=path, routes=routes, resources=resources)
 
     @staticmethod
@@ -487,6 +510,8 @@ class TaskStore:
         old_rows = {row['id']: row for row in old['rows']}
         rows = [row for row in old['rows'] if append or row['status'] in ('written', 'sending')]
         row_ids = {row['id'] for row in rows}
+        if sum(row['status'] == 'draft' for row in rows) + len(incoming) > MAX_DRAFT_ROWS:
+            raise ValueError(f'单日最多保存 {MAX_DRAFT_ROWS} 条工时草稿。')
         for item in incoming:
             if not isinstance(item, dict):
                 raise ValueError('草稿格式错误。')
@@ -502,14 +527,20 @@ class TaskStore:
             mode = item.get('mode') or 'log'
             if mode not in ('log', 'finish'):
                 raise ValueError('草稿类型无效。')
-            if any(current['task_id'] == key and (current['status'] != 'written'
-                   or current.get('mode') == 'finish') for current in rows):
-                raise ValueError('同一天每项任务最多有一条待处理草稿。')
+            same_task = [current for current in rows if current['task_id'] == key]
+            pending = [current for current in same_task if current['status'] == 'draft']
+            if any(current.get('mode') == 'finish' for current in same_task) or (mode == 'finish' and pending):
+                raise ValueError('请先处理该任务的其他工时，再单独确认完成任务。')
+            if any(current['status'] == 'sending' for current in same_task) and ident not in old_rows:
+                raise ValueError('该任务有待核对的写入结果，请核对后再添加工时。')
             work = clean(item.get('work'), 600, '工作内容最多 600 字。')
             if not work and mode == 'log':
                 raise ValueError('请填写每条草稿的实际工作内容。')
             hours = whole_hours(item.get('hours'), '本次耗时', int(mode == 'log'), 24)
-            before = number(task['remaining'] or 0)
+            if any(current['hours'] == hours and ' '.join(current['work'].split()) == ' '.join(work.split())
+                   for current in pending):
+                raise ValueError(f'#{key} 有工作内容和耗时相同的草稿，请核对。')
+            before = pending[-1]['remaining'] if pending else number(task['remaining'] or 0)
             remaining = item.get('remaining')
             row = {
                 'id': ident, 'task_id': key, 'status': 'draft', 'mode': mode,
@@ -538,6 +569,7 @@ class TaskStore:
             week['days'][day.isoformat()]['base_note'] = old['base_note']
 
     def add_finish_fields(self, day, task, row, item, previous, generated):
+        task = code_task(read_workspace(self.root), task)
         if not has_code_source(task) or finish_date(task) != day or task.get('status') not in FINISHABLE:
             raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
         link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
@@ -599,8 +631,12 @@ class TaskStore:
             raise ValueError('请先核对并确认要写入禅道的草稿。')
         client = self.connect(self.root)
         warnings = []
+        blocked = {row['task_id'] for row in draft['rows'] if row['status'] == 'sending'} if not recheck else set()
         for row in rows:
             key = row['task_id']
+            if key in blocked:
+                warnings.append(f'#{key}：请先核对前一条工时，后续工时已保留。')
+                continue
             try:
                 self.sync(client, week, day, key)
                 if not recheck:
@@ -616,6 +652,8 @@ class TaskStore:
             except ZenTaoError as error:
                 suffix = ' 已保留待核对状态。' if row['status'] == 'sending' else ''
                 warnings.append(f'#{key}：{error}{suffix}')
+            if row['status'] != 'written':
+                blocked.add(key)
             draft['version'] = serial()
             self.write(data)
         return warnings
@@ -626,6 +664,7 @@ class TaskStore:
         finishing = row.get('mode') == 'finish'
         same_day = [log for log in week['logs'].values() if log['task_id'] == key and log['date'] == day.isoformat()]
         if finishing:
+            task = code_task(read_workspace(self.root), task)
             if task.get('status') not in FINISHABLE or not has_code_source(task) or finish_date(task) != day:
                 raise ZenTaoError('任务的状态、仓库关联或完结日期已变化，请刷新任务核对。')
             if number(task['consumed'] or 0) != row['base_consumed']:
@@ -659,26 +698,43 @@ class TaskStore:
         suggestions = supplemental_proposals(day, tasks, logs, draft['rows'])
         if not suggestions:
             return 0
-        existing = {row['task_id']: row for row in draft['rows'] if row['status'] == 'draft'}
+        existing = defaultdict(list)
+        for row in draft['rows']:
+            if row['status'] == 'draft':
+                existing[row['task_id']].append(row)
         incoming = []
         for item in suggestions:
             activity = item['work']
-            row = existing.get(item['task_id'])
-            supplemental = (row or {}).get('supplement_hours', 0) + item['hours']
-            basis = f'建议补充 {supplemental:g} 小时 · {activity}。请核对实际工作内容和时长。'
-            if row is None:
-                incoming.append(dict(item, basis=basis, supplement_hours=supplemental))
+            pending = existing[item['task_id']]
+            if not pending:
+                basis = f"建议补充 {item['hours']} 小时 · {activity}。请核对实际工作内容和时长。"
+                incoming.append(dict(item, basis=basis, supplement_hours=item['hours']))
                 continue
-            row['hours'] += item['hours']
-            if row.get('mode') != 'finish':
-                work = row['work'].rstrip('； \n') + '；' + activity
-                if activity not in row['work'] and len(work) <= 600:
-                    row['work'] = work
-                if row.get('automatic_remaining'):
-                    row['remaining'] = math.ceil(max(0, row['base_remaining'] - row['hours']))
-            source = re.split(r'建议补充 |补充内容建议', row.get('basis', ''), maxsplit=1)[0].strip()
-            row['supplement_hours'] = supplemental
-            row['basis'] = ' '.join(filter(None, (source[:899 - len(basis)], basis)))
+            # Balance additions across the same task without moving already entered hours.
+            additions = [0] * len(pending)
+            for _ in range(item['hours']):
+                index = min(reversed(range(len(pending))), key=lambda i: pending[i]['hours'] + additions[i])
+                additions[index] += 1
+            for index, row in enumerate(pending):
+                extra = additions[index]
+                row['hours'] += extra
+                if row.get('mode') != 'finish':
+                    if index:
+                        row['base_remaining'] = pending[index - 1]['remaining']
+                    if row.get('automatic_remaining'):
+                        row['remaining'] = math.ceil(max(0, row['base_remaining'] - row['hours']))
+                if not extra:
+                    continue
+                if len(pending) == 1 and row.get('mode') != 'finish':
+                    work = row['work'].rstrip('； \n') + '；' + activity
+                    if activity not in row['work'] and len(work) <= 600:
+                        row['work'] = work
+                supplemental = row.get('supplement_hours', 0) + extra
+                detail = f' · {activity}' if len(pending) == 1 else ''
+                basis = f'建议补充 {supplemental:g} 小时{detail}。请核对实际工作内容和时长。'
+                source = re.split(r'建议补充 |补充内容建议', row.get('basis', ''), maxsplit=1)[0].strip()
+                row['supplement_hours'] = supplemental
+                row['basis'] = ' '.join(filter(None, (source[:899 - len(basis)], basis)))
         self.save_draft(week, day, {'version': draft['version'], 'rows': incoming, 'note': draft['note']}, append=True)
         return sum(item['hours'] for item in suggestions)
 
@@ -725,11 +781,12 @@ class TaskStore:
             week = self.week(data, day)
             previous = self.draft(week, day)
             self.check_version(previous, {'version': initial['draft']['version']})
-            if (generation_blockers(week['tasks'].values())
-                    or any(not week['tasks'].get(task['id'], {}).get('active')
-                           or week['tasks'].get(task['id'], {}).get('mapping') != task.get('mapping')
-                           or week['tasks'].get(task['id'], {}).get('routes', []) != task['routes']
-                           or week['tasks'].get(task['id'], {}).get('local_path', '') != task['local_path']
+            local = read_workspace(self.root)
+            current = {key: code_task(local, task) for key, task in week['tasks'].items()}
+            if (generation_blockers(current.values())
+                    or any(not current.get(task['id'], {}).get('active')
+                           or task_configuration(current[task['id']]) != task_configuration(task)
+                           or current[task['id']]['workspace']['branch'] != task['workspace']['branch']
                            for task in tasks)):
                 raise FileExistsError('任务配置已更新，请重新生成草稿。')
             base_note = previous.get('base_note', previous['note'])
@@ -756,7 +813,7 @@ class TaskStore:
             week = self.week(data, day)
             warnings = []
             if action in ('import', 'refresh', 'remove', 'map', 'routes', 'config'):
-                warnings = self.update_tasks(action, week, day, body)
+                warnings = self.update_tasks(action, week, day, body, data=data)
             elif action == 'save':
                 self.save_draft(week, day, body, scheduled=scheduled)
             elif action in ('submit', 'recheck'):
@@ -853,7 +910,8 @@ def handle_post(handler, path, body, root):
     try:
         store = TaskStore(root)
         if path == '/api/work-tasks/choose-directory':
-            handler.send(200, {'path': choose_directory(clean(body.get('start', ''), 2000, '请检查本地项目目录。'), root)})
+            picker = getattr(handler.server, 'choose_directory', choose_directory)
+            handler.send(200, {'path': picker(clean(body.get('start', ''), 2000, '请检查本地项目目录。'), root)})
         elif path == '/api/work-tasks/development':
             from .work_task_development import DevelopmentChats
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), root)
@@ -862,7 +920,7 @@ def handle_post(handler, path, body, root):
                 task = store.task_for(data, workday(body.get('date')), key)
                 if not task['active']:
                     raise ValueError('该任务不在本周清单中。')
-                task = dict(task, attachments=store.attachments(data, key))
+                task = dict(code_task(read_workspace(root), task), attachments=store.attachments(data, key))
                 reference = (store.materials.reference(task)
                              if task['attachments'] or any(task_configuration(task).values()) else '')
                 result = DevelopmentChats(root).handle(task, body, reference)

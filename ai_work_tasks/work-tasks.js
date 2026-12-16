@@ -23,6 +23,29 @@ let versionRequest = 0;
 let mappingRepos = [];
 let selectedRepo = '';
 
+// The daily page is also a standalone entry. Keep it usable if navigation data is unavailable.
+async function loadSidebar() {
+  const roles = {
+    product: ['产品', 'M5 3h10l4 4v14H5ZM8 11h8m-8 4h5M14 3v5h5'],
+    ui: ['UI', 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4'],
+    dev: ['研发', 'm7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18'],
+    qa: ['测试', 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6'],
+  };
+  try {
+    const response = await fetch('/api/workspace?summary=1');
+    if (!response.ok) return;
+    const {role, tasks} = await response.json();
+    byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
+    if (!Object.hasOwn(roles, role)) return;
+    const [title, symbol] = roles[role];
+    byId('role-link').classList.add(role);
+    byId('role-name').textContent = title;
+    byId('role-link').querySelector('i path').setAttribute('d', symbol);
+  } catch {
+    // A missing sidebar summary must not prevent users from saving their drafts.
+  }
+}
+
 function el(tag, content = '', className = '') {
   const element = document.createElement(tag);
   element.textContent = content;
@@ -664,19 +687,7 @@ function editableRow(row = {}) {
   Object.assign(hours, {name: 'hours', type: 'number', min: finishing ? '0' : '1', max: '24', step: '1', required: true, value: row.hours ?? ''});
   const remaining = el('input');
   Object.assign(remaining, {name: 'remaining', type: 'number', min: '0', max: '99999', step: '1', value: row.remaining ?? ''});
-  function estimate(updateValue) {
-    const task = state.tasks.find(item => item.id === taskSelect.value);
-    const total = Number(task?.remaining || 0) - Number(hours.value || 0);
-    const next = Math.ceil(Math.max(0, total));
-    remaining.placeholder = task ? '自动 ' + hourFormat.format(next) : '自动计算';
-    if (updateValue && article.dataset.automatic === 'true') {
-      remaining.value = task && hours.value ? String(next) : '';
-    }
-  }
-  taskSelect.addEventListener('change', () => estimate(true));
-  hours.addEventListener('input', () => estimate(true));
   remaining.addEventListener('input', () => { article.dataset.automatic = String(remaining.value === ''); });
-  estimate(false);
   const remove = button('移除此项', () => {
     article.remove();
     edit();
@@ -722,6 +733,21 @@ function editableRows() {
   }));
 }
 
+function updateRemaining() {
+  const estimates = new Map(state.tasks.map(task => [task.id, Number(task.remaining || 0)]));
+  for (const article of document.querySelectorAll('#draft-rows .editable:not(.finish-row)')) {
+    const key = article.querySelector('[name="task_id"]').value;
+    const hours = article.querySelector('[name="hours"]').value;
+    const remaining = article.querySelector('[name="remaining"]');
+    const next = Math.ceil(Math.max(0, (estimates.get(key) || 0) - Number(hours)));
+    remaining.placeholder = key ? '自动 ' + hourFormat.format(next) : '自动计算';
+    if (article.dataset.automatic === 'true' && remaining !== document.activeElement) {
+      remaining.value = key && hours ? String(next) : '';
+    }
+    if (key) estimates.set(key, remaining.value === '' ? next : Number(remaining.value));
+  }
+}
+
 function updateDraftControls() {
   const rows = editableRows();
   const logged = state.logs.reduce((sum, log) => sum + log.hours, 0);
@@ -742,8 +768,10 @@ function updateDraftControls() {
     (total > 10 ? '合计超过 10 小时，请核对是否有重复工时。' : '合计在每日 8–10 小时参考范围内。');
   hint.dataset.tone = total > 10 || (total > 0 && total < 8) ? 'warning' : '';
   byId('draft-empty').hidden = Boolean(rows.length || locked.length);
-  const selected = new Set([...locked, ...rows].map(row => row.task_id));
-  byId('add-row').disabled = busy || rows.some(row => !row.task_id) || tasksInWeek().every(task => selected.has(task.id));
+  const blocked = new Set([...locked, ...rows].filter(row => row.mode === 'finish' || row.status === 'sending')
+    .map(row => row.task_id));
+  byId('add-row').disabled = busy || rows.length >= 30 || rows.some(row => !row.task_id) ||
+    tasksInWeek().every(task => blocked.has(task.id));
   byId('save-draft').disabled = busy || !dirty;
   byId('submit-draft').disabled = busy || dirty || !rows.length;
   byId('submit-draft').textContent = rows.some(row => row.mode === 'finish') ? '确认写入禅道并完成任务' : '确认写入禅道';
@@ -813,6 +841,7 @@ function render() {
 
 function edit() {
   dirty = true;
+  updateRemaining();
   notify('', false, 'draft-feedback');
   updateDraftControls();
 }
@@ -1137,7 +1166,8 @@ byId('work-date').addEventListener('change', event => {
 byId('reload-day').addEventListener('click', () => load(state.date, 'week'));
 byId('draft-rows').addEventListener('input', edit);
 byId('add-row').addEventListener('click', () => {
-  const row = editableRow();
+  const tasks = tasksInWeek();
+  const row = editableRow(tasks.length === 1 ? {task_id: tasks[0].id} : {});
   byId('draft-rows').append(row);
   row.querySelector('select').focus();
   edit();
@@ -1158,6 +1188,7 @@ window.addEventListener('beforeunload', event => {
   }
 });
 
+loadSidebar();
 load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(loaded => {
   if (!loaded || params.get('generate') !== '1') return;
   const url = new URL(location.href);
