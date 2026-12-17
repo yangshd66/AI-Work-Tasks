@@ -11,6 +11,7 @@ const roles = {
   ui: ['UI', '梳理页面交互\n关联 Figma 设计稿', '生成设计提示', 'pen'],
   dev: ['研发', '配置代码仓库\n让 AI 协助开发和自测', 'AI 开发', 'code'],
   qa: ['测试', '生成测试用例\n执行验收并反馈问题', '生成用例', 'test'],
+  admin: ['管理', '核对任务资料\n汇总进度和风险', '核对汇总', 'box'],
 };
 const stages = {product:'需求', ui:'设计', dev:'研发', qa:'测试', release:'待发布', done:'已发布'};
 const statusNames = {wait:'未开始', doing:'进行中', pause:'已暂停', done:'已完成', closed:'已关闭', cancel:'已取消'};
@@ -716,7 +717,7 @@ function runReport(t) {
   return `<section class="source stack small-gap"><div class="between"><strong>Codex CLI · ${roles[run.role][0]} · ${stateText[run.state]}</strong>
     ${run.state==='running' ? button('stop','停止运行','','',data(run.id)) : ''}</div>
     ${run.result ? `<pre>${h(run.result)}</pre>` : ''}
-    ${run.state==='finished' ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明'})[run.role],'enter','text') : ''}
+    ${run.state==='finished' ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明',admin:'需求说明'})[run.role],'enter','text') : ''}
     <small>结果仅保留至本次退出或再次运行。请审核后保存。</small></section>`;
 }
 function scheduleRuns() {
@@ -746,7 +747,7 @@ function useResult() {
   const job = state.runs.find(r=>r.task===task.key && r.state==='finished');
   if (!job) return;
   if (job.role==='qa') return appendCases(job.result.split('\n'));
-  const name = {product:'requirement',ui:'design',dev:'evidence'}[job.role];
+  const name = {product:'requirement',ui:'design',dev:'evidence',admin:'requirement'}[job.role];
   const field = $('#task-form').elements[name];
   const value = [field.value,job.result].filter(Boolean).join('\n\n');
   if (value.length > field.maxLength) throw new Error('内容超出字段长度，请从报告中复制必要部分。');

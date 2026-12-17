@@ -51,6 +51,7 @@ button.mini[data-action*=delete]:hover,button.mini[data-action^=remove]:hover { 
 .ui { --tone:#7754b5; --soft:#e3d7ff; --pale:#f6f1ff }
 .dev { --tone:#11694f; --soft:#beebd2; --pale:#ecf8f2 }
 .qa { --tone:#376eb0; --soft:#c8e3ff; --pale:#eef5fe }
+.admin { --tone:#6b7280; --soft:#e5e7eb; --pale:#f5f6f8 }
 .release { --tone:#b16a37; --pale:#fbf0de }
 .done { --tone:#606d69; --pale:#edf0ef }
 .onboarding {
