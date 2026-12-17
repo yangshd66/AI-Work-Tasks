@@ -9,14 +9,15 @@ const modal = $('#modal');
 const roles = {
   product: ['产品', '整理需求文档\n定义页面和验收条件', '整理需求', 'notes'],
   ui: ['UI', '梳理页面交互\n关联 Figma 设计稿', '生成设计提示', 'pen'],
-  dev: ['研发', '配置代码仓库\n让 AI 协助开发和自测', 'AI 开发', 'code'],
+  dev: ['研发', '维护项目与任务\n记录工时和文档', 'AI 开发', 'code'],
   qa: ['测试', '生成测试用例\n执行验收并反馈问题', '生成用例', 'test'],
-  admin: ['管理', '核对任务资料\n汇总进度和风险', '核对汇总', 'box'],
+  admin: ['管理员', '查看项目周期与整体流转\n维护公司连接', '进入管理', 'settings'],
 };
 const stages = {product:'需求', ui:'设计', dev:'研发', qa:'测试', release:'待发布', done:'已发布'};
 const statusNames = {wait:'未开始', doing:'进行中', pause:'已暂停', done:'已完成', closed:'已关闭', cancel:'已取消'};
 const tools = {codex:'Codex 桌面端', cli:'Codex CLI', cursor:'Cursor', copy:'仅复制提示词'};
-const pages = {tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置'};
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置'};
+const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
   arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6',
@@ -41,11 +42,25 @@ const icons = {
   branch:'M6 4v12m12-6v1q0 6-10 7M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM21 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
   file:'m17 8-8 8a2 2 0 0 1-3-3l9-9a4 4 0 0 1 6 6L11 20a6 6 0 0 1-9-8l9-9',
   copy:'M9 8h11v13H9ZM5 16H3V3h11v2', box:'M3 7l9-5 9 5v10l-9 5-9-5Zm0 0 9 5 9-5m-9 5v10',
+  home:'M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10',
 };
+const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
+  <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="74" cy="57" r="40" fill="var(--soft)" stroke="none"/>
+    <circle cx="74" cy="57" r="33" fill="white"/>
+    <circle cx="74" cy="57" r="33" stroke-dasharray="3 4"/>
+    <circle cx="74" cy="57" r="5" fill="currentColor" stroke="none"/>
+    <path d="M74 34v12M74 68v12M51 57h12M85 57h12"/>
+    <path d="M59 42l8 8M81 64l8 8M89 42l-8 8M67 64l-8 8" opacity=".55"/>
+    <rect x="98" y="70" width="26" height="30" rx="4" fill="white"/>
+    <path d="M103 78h16M103 84h16M103 90h10" opacity=".7"/>
+    <path d="m96 96-4 10 9-3Z" fill="currentColor" stroke="none"/>
+  </g>
+</svg>`;
 function icon(name) {
   return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>`;
 }
-const art = name => `<svg class="art" aria-hidden="true"><use href="#${name}"/></svg>`;
+const art = name => name === 'admin' ? adminArt : `<svg class="art" aria-hidden="true"><use href="#${name}"/></svg>`;
 const brand = `<div class="brand">${art('mark')}AI Work</div>`;
 function button(action, text, symbol='', style='', attrs='') {
   return `<button type="button" class="${style}" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ''}${h(text)}</button>`;
@@ -66,15 +81,37 @@ function external(url, label) {
 }
 const search = placeholder => `<label class="search">${icon('search')}<input type="search" id="search" value="${h(query)}" aria-label="${placeholder}" placeholder="${placeholder}"></label>`;
 
-let state, task, library, selectedRole, preview, page='tasks', tab='', query='', filter='', project='', scope='';
+let state, task, library, selectedRole, preview, page='home', tab='', query='', filter='', project='', scope='';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
 let rowLimit=80, searchTimer;
+let board = null, overview = null;
 const currentRole = () => state.role;
+const isAdmin = () => currentRole() === 'admin';
 const isList = () => ['tasks','archive'].includes(page);
 const isMine = stage => stage === currentRole() || (stage === 'release' && currentRole() === 'qa');
 const ref = () => ({key:task?.key || '', revision:task?.revision || ''});
 const formData = form => Object.fromEntries(new FormData(form));
 const workURL = '/api/workspace/';
+const themeNow = () => themes.some(([id]) => id === document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'mint';
+const themePicker = () => `<div class="theme-picker" role="group" aria-label="主题">${themes.map(([id, name]) =>
+  `<button type="button" class="theme-dot ${id}" data-action="theme" ${data(id)} title="${name}主题" aria-label="${name}主题" aria-pressed="${themeNow() === id}"><i></i></button>`).join('')}</div>`;
+/* 核心配置是否齐全：决定侧栏「连接设置」是否显示红点 */
+function missingCore() {
+  const c = state?.connections || {}, d = state?.defaults || {};
+  const missing = [];
+  if (!c.zentao_ready) missing.push('禅道连接');
+  if (!c.git_root) missing.push('Git 代码目录');
+  if (!d.tool || d.tool === 'copy') missing.push('AI 工具与模型');
+  return missing;
+}
+async function loadBoard() {
+  board = await post('pipeline-state');
+  return board;
+}
+async function loadOverview() {
+  overview = await post('admin-overview');
+  return overview;
+}
 async function request(url, payload) {
   const config = payload === undefined ? {} : {
     method:'POST', body:payload instanceof File ? payload : JSON.stringify(payload),
@@ -126,15 +163,29 @@ function leave() {
 }
 function rolePicker() {
   selectedRole = currentRole();
+  const switching = !!currentRole();
   app.innerHTML = `<div class="onboarding">
     <header>${brand}<span class="local">${icon('laptop')}本地工作区</span></header>
     <main>
-      <h1>选择你的工作角色</h1>
-      <p>工作台将按角色展示任务和 Skills，你可以随时切换。</p>
-      <div class="choices">${Object.entries(roles).map(([id, [name, sub]]) =>
+      <h1>${switching ? '切换工作角色' : '选择你的工作角色'}</h1>
+      <p>${switching ? '角色决定工作台展示的内容。切换后任务与配置按角色分开保存，一般不建议频繁切换。' : '首次进入需要选择角色。之后可在「连接设置 → 高级设置」中更改，一般不需要切换。'}</p>
+      <div class="choices">${Object.entries(roles).filter(([id]) => id !== 'admin').map(([id, [name, sub]]) =>
         `<button type="button" data-role="${id}" class="choice ${id}" aria-pressed="${id === selectedRole}">
           <i>${icon('check')}</i>${art(id)}<strong>${name}</strong><span>${sub}</span>
         </button>`).join('')}</div>
+      <div class="admin-zone ${selectedRole === 'admin' ? 'picked' : ''}">
+        <button type="button" data-role="admin" class="choice admin" aria-pressed="${selectedRole === 'admin'}">
+          <i>${icon('check')}</i>${art('admin')}<strong>管理员</strong>
+          <span>${roles.admin[1]}</span>
+        </button>
+        <div class="admin-note">
+          <h3>管理视角包含</h3>
+          <ul><li>项目总览：周期、进度、逾期与工时预算</li>
+          <li>流转泳道：每个项目的任务卡在哪个阶段、卡在哪</li>
+          <li>公司设置：禅道 / GitLab 地址与凭据</li></ul>
+          <small>不包含：个人任务、每日工时、开发配置</small>
+        </div>
+      </div>
       <div class="actions">${currentRole() ? button('cancel-role','取消','','quiet') : ''}
         <button type="button" class="primary enter" data-action="choose-role" ${selectedRole ? '' : 'disabled'}>进入工作台 ${icon('arrow')}</button>
       </div>
@@ -149,31 +200,45 @@ function shell() {
   const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
     class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
   const list = isList();
+  const missing = missingCore();
+  const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
   const headerActions = {
+    home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
     archive:button('nav','我的任务','back','',data('tasks')),
     profiles:button('profile','新建项目','plus','primary'),
     defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
     settings:button('connections-save','保存设置','check','primary'),
+    overview:button('admin-refresh','刷新总览','sync','quiet'),
+    company:button('connections-save','保存公司设置','check','primary'),
   };
   app.innerHTML = `<div class="shell"><aside>${brand}
-    <nav>
+    ${isAdmin() ? `<nav>
+      <small>管理视角</small>
+      ${nav('overview','tasks')}
+      ${nav('profiles','folder')}
+      ${nav('company','link')}
+      <small>个人</small>
+      ${nav('skills','books')}
+    </nav>` : `<nav>
       <small>工作台</small>
+      ${nav('home','home')}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('profiles','folder')}
       <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}每日工时</a>
       ${nav('archive','archive')}
       <small>工作空间</small>
       ${nav('defaults','code') + nav('skills','books')}
-    </nav>
-    <div class="bottom">${nav('settings','settings')}
-      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="切换角色">
-        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>切换角色</small></span>${icon('switch')}
+    </nav>`}
+    <div class="bottom">${nav('settings','settings',settingsDot)}
+      ${themePicker()}
+      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
+        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已设定'}</small></span>${icon('switch')}
       </button>
     </div>
   </aside>
-  <main><header class="page-head"><h1>${pages[page]}</h1><div class="actions">${headerActions[page]}</div></header>
+  <main><header class="page-head"><h1>${pages[page]}</h1><div class="actions">${headerActions[page] || ''}</div></header>
   <div id="content" class="${list ? 'split' : 'scroll'}"></div></main></div>`;
 }
 function resetFilters() {
@@ -191,6 +256,20 @@ async function navigate(next, key='', creating=false) {
   if (!currentRole() || page === 'roles') return;
   if (creating) return;
   if (isList()) return showList(key);
+  if (page === 'home' || page === 'overview') {
+    if (isAdmin()) {
+      $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
+      try { await loadOverview(); } catch (error) { notice(error.message, true); }
+      if (page === 'home' || page === 'overview') showOverview();
+      return;
+    }
+    if (page === 'overview') return navigate('home');
+    $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
+    try { await loadBoard(); } catch (error) { notice(error.message, true); }
+    if (page === 'home') showHome();
+    return;
+  }
+  if (page === 'company') return showCompany();
   if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return showProfiles();
   if (page === 'settings') return showSettings();
@@ -202,6 +281,171 @@ async function navigate(next, key='', creating=false) {
 }
 function stageTag(stage) {
   return `<span class="tag ${stage}">${stages[stage]}</span>`;
+}
+function greeting() {
+  const hour = new Date().getHours();
+  return hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+}
+function dateLabel(day) {
+  const d = new Date(day + 'T00:00:00');
+  return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
+}
+function shiftDay(day, offset) {
+  const d = new Date(day + 'T00:00:00');
+  d.setDate(d.getDate() + offset);
+  return d.toISOString().slice(0, 10);
+}
+/* 近 7 天工时柱状图：全部为零时给出空态 */
+function weekBars(hours, days) {
+  const values = days.map(d => hours[d] || 0);
+  if (!values.some(Boolean)) {
+    return `<div class="chart-empty"><strong>本周还没有工时记录</strong><span>填写每日工时后，这里会显示每天投入的小时数。</span>
+      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}去填写工时</a></div>`;
+  }
+  const width = 620, height = 196, top = 24, bottom = 28, left = 34, right = 8;
+  const peak = Math.max(...values), max = Math.max(Math.ceil(peak / 2) * 2, 4);
+  const plotH = height - top - bottom, slot = (width - left - right) / days.length, barW = Math.min(36, slot * 0.5);
+  const y = value => top + plotH - value / max * plotH;
+  const grid = [0, max / 2, max].map(t =>
+    `<line class="grid" x1="${left}" x2="${width - right}" y1="${y(t)}" y2="${y(t)}"/><text class="tick" x="${left - 8}" y="${y(t) + 4}" text-anchor="end">${t}h</text>`).join('');
+  const bars = days.map((day, i) => {
+    const value = values[i], x = left + i * slot + (slot - barW) / 2, weekday = new Date(day + 'T00:00:00').getDay();
+    const today = day === state.today;
+    return `<g class="bar${weekday === 0 || weekday === 6 ? ' weekend' : ''}${today ? ' today' : ''}">
+      <rect x="${x.toFixed(1)}" y="${(y(value) - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(top + plotH - y(value) + 2, 4).toFixed(1)}" rx="5" fill="url(#bar-fill)"/>
+      ${value ? `<text class="value" x="${(x + barW / 2).toFixed(1)}" y="${(y(value) - 8).toFixed(1)}" text-anchor="middle">${value}</text>` : ''}
+      <text class="tick" x="${(x + barW / 2).toFixed(1)}" y="${height - 8}" text-anchor="middle">${today ? '今天' : '周' + '日一二三四五六'[weekday]}</text></g>`;
+  }).join('');
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="近 7 天工时柱状图">
+    <defs><linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent-2)"/></linearGradient></defs>
+    ${grid}${bars}</svg>`;
+}
+const stageColors = {product:'var(--role-product)', ui:'var(--role-ui)', dev:'var(--role-dev)', qa:'var(--role-qa)', release:'#e0993a', done:'#6c7bd9'};
+function stageDonut(rows) {
+  const counts = {};
+  for (const row of rows) counts[row.stage] = (counts[row.stage] || 0) + 1;
+  const total = rows.length, radius = 46, circle = 2 * Math.PI * radius;
+  let offset = 0;
+  const arcs = Object.keys(stages).map(stage => {
+    const share = total ? (counts[stage] || 0) / total : 0;
+    const arc = share ? `<circle r="${radius}" cx="64" cy="64" fill="none" stroke="${stageColors[stage]}" stroke-width="12" stroke-linecap="butt"
+      stroke-dasharray="${Math.max(share * circle - 2, 0.5).toFixed(2)} ${(circle - share * circle + 2).toFixed(2)}" stroke-dashoffset="${(-offset * circle).toFixed(2)}" transform="rotate(-90 64 64)"/>` : '';
+    offset += share;
+    return arc;
+  }).join('');
+  return `<div class="donut-wrap"><svg class="donut" viewBox="0 0 128 128" role="img" aria-label="任务阶段分布">
+      <circle r="${radius}" cx="64" cy="64" fill="none" stroke="var(--line)" stroke-width="12"/>${arcs}
+      <text class="donut-total" x="64" y="63" text-anchor="middle">${total}</text><text class="donut-label" x="64" y="80" text-anchor="middle">项任务</text></svg>
+    <ul class="legend">${Object.keys(stages).map(stage => `<li><i style="background:${stageColors[stage]}"></i><span>${stages[stage]}</span>
+      <b>${counts[stage] || 0}</b><small>${total ? Math.round((counts[stage] || 0) / total * 100) : 0}%</small></li>`).join('')}</ul></div>`;
+}
+function todoList(rows) {
+  const mine = rows.filter(row => isMine(row.stage) && !['done','closed','cancel'].includes(row.status)).slice(0, 6);
+  if (!mine.length) return '<p class="empty-line">当前阶段没有待你处理的任务。</p>';
+  return `<ul class="todo-list">${mine.map(row => `<li><button type="button" class="todo-row" data-action="nav" data-id="tasks" data-key="${h(row.key)}">
+    ${stageTag(row.stage)}<span class="clip">${h(row.name)}</span><small>${h(statusNames[row.status] || '未开始')}</small></button></li>`).join('')}</ul>`;
+}
+function showHome() {
+  const rows = board?.tasks?.rows || board?.rows || [], hours = board?.tasks?.hours || board?.hours || {};
+  const days = Array.from({length: 7}, (_, i) => shiftDay(state.today, i - 6));
+  const sum = list => Math.round(list.reduce((total, d) => total + (hours[d] || 0), 0) * 10) / 10;
+  const weekHours = sum(days), lastWeek = sum(days.map(d => shiftDay(d, -7))), todayHours = hours[state.today] || 0;
+  const trend = !lastWeek ? (weekHours ? '上周无记录' : '') : Math.abs(weekHours - lastWeek) < 0.05 ? '与上周持平'
+    : `较上周${weekHours > lastWeek ? '+' : '-'}${Math.round(Math.abs(weekHours - lastWeek) / lastWeek * 100)}%`;
+  const mine = rows.filter(r => isMine(r.stage));
+  const missing = missingCore();
+  const metrics = [
+    ['tasks','进行中任务', rows.length, `${mine.length} 项在${roles[currentRole()][0]}阶段`, 'tasks'],
+    ['hours','本周工时', weekHours + 'h', `今天 ${todayHours}h · ${trend || '暂无对比'}`, 'clock'],
+    ['wait','待发布', rows.filter(r => r.stage === 'release').length, `${rows.filter(r => r.stage === 'qa').length} 项在测试`, 'box'],
+    ['done','已完成', rows.filter(r => r.status === 'done' || r.stage === 'done').length, `累计 ${rows.length} 项任务`, 'check'],
+  ];
+  $('#content').innerHTML = `<div class="page home-page">
+    <section class="hero"><div><p class="eyebrow">${dateLabel(state.today)} · 研发视角</p>
+      <h2>${greeting()}，今天有 ${mine.length} 项任务等你推进</h2>
+      <p>${missing.length ? `还有 ${missing.length} 项核心配置未完成：${missing.join('、')}。完成后可以同步禅道、归集 Git 工时。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'}</p></div>
+    </section>
+    <section class="metrics-grid">${metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
+      <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join('')}</section>
+    <div class="home-grid">
+      <section class="tile"><div class="between"><h3>工时趋势 · 近 7 天</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
+      <section class="tile"><div class="between"><h3>我的任务阶段分布</h3><small>${rows.length} 项任务</small></div>${stageDonut(rows)}</section>
+    </div>
+    <section class="tile"><div class="between"><h3>待我处理</h3>${button('nav','查看全部','tasks','text',data('tasks'))}</div>${todoList(rows)}</section>
+  </div>`;
+}
+function showOverview() {
+  const today = overview?.today || state.today;
+  const projects = overview?.projects || [], tasks = overview?.tasks || [], flow = overview?.flow || [];
+  const stageOrder = Object.keys(stages);
+  const flowDots = counts => stageOrder.map(stage =>
+    `<span class="ov-dot ${stage}" title="${stages[stage]} ${counts[stage] || 0}">${counts[stage] || 0}</span>`).join('');
+  const swimlane = row => `<div class="swim-row">
+      <div class="swim-head"><strong>${h(row.name)}</strong>
+        <small>${row.overdue ? '<b class="ov-flag">已逾期</b>' : row.end ? '至 ' + h(row.end) : '周期未定'}</small>
+        ${row.stuck ? `<span class="stuck-tag" title="卡点：${h(row.stuck.name)}（${stages[row.stuck.stage] || row.stuck.stage}${row.stuck.age !== null && row.stuck.age !== undefined ? ' · ' + row.stuck.age + ' 天未动' : ''}${row.stuck.deadline ? ' · 截止 ' + h(row.stuck.deadline) : ''}）">卡点 ${h(row.stuck.name)}</span>` : ''}
+      </div>
+      <div class="swim-lanes">${stageOrder.map(stage => `
+        <div class="swim-cell" data-stage="${stage}">
+          ${(row.lanes[stage] || []).map(card => `
+            <button type="button" class="lane-card ${stage} ${row.stuck && row.stuck.key === card.key ? 'stuck' : ''}" data-action="flow-open" ${data(card.key)}
+              title="${h(card.name)} · ${stages[stage]}${card.deadline && !card.deadline.startsWith('0000') ? ' · 截止 ' + card.deadline : ''}">
+              <span class="lane-name">${h(card.name)}</span>
+              <small>${card.deadline && !card.deadline.startsWith('0000') && card.deadline < today ? '<b class="late">已过期</b>' : card.deadline && !card.deadline.startsWith('0000') ? '截 ' + h(card.deadline.slice(5)) : card.age !== null && card.age !== undefined ? card.age + ' 天未动' : ''}</small>
+            </button>`).join('') || '<span class="lane-empty">·</span>'}
+        </div>`).join('')}</div>
+    </div>`;
+  $('#content').innerHTML = `<div class="page project-page">
+    ${!overview ? `<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>` : `
+    <section class="settings stack small-gap"><div class="between"><h2>项目周期总览</h2>
+      <small>${h(today)} · ${projects.length} 个项目</small></div>
+      ${projects.length ? `<div class="ov-table" role="table">${projects.map(p => `
+        <div class="ov-row ${p.overdue ? 'overdue' : ''}" role="row">
+          <div class="ov-name"><strong class="${p.parent_id ? 'sub' : ''}">${p.parent_id ? '<span class="tree">└</span>' : ''}${h(p.name)}</strong><small>${h(p.release || '未设版本')}${p.zentao_id ? ` · 禅道 #${h(p.zentao_id)}` : ''}</small></div>
+          <div class="ov-period"><small>${h(p.start || '未定')} → ${h(p.end || '未定')}</small>
+            ${p.overdue ? '<span class="tag qa">已逾期</span>' : p.end ? `<small>${p.deadline !== null && p.deadline !== undefined ? '剩 ' + p.deadline + ' 天' : ''}</small>` : ''}
+          </div>
+          <div class="ov-progress"><div class="stage-track"><i style="width:${p.progress}%;background:var(--accent)"></i></div>
+            <small>${p.progress}%</small></div>
+          <div class="ov-stages">${flowDots(p.stages)}</div>
+          <div class="ov-meta"><small>${p.done}/${p.tasks} 完成 · 累计 ${p.hours}h${p.budget ? `<br>${Math.round(p.hours / p.budget * 100)}% 预算（${p.budget}h）` : ''}</small></div>
+        </div>`).join('')}</div>`
+      : '<p class="empty-line">还没有项目。可在「项目」页建立，或在禅道导入。</p>'}</section>
+    ${flow.length ? `<section class="settings stack small-gap"><div class="between"><h2>流转泳道 · 谁卡住了</h2>
+      <small>任务 3 天未动或截止日已过即标记卡点</small></div>
+      <div class="swim-heads">${stageOrder.map(stage => `<span class="swim-col-name" data-stage="${stage}">${stages[stage]}</span>`).join('')}</div>
+      ${flow.map(swimlane).join('')}</section>` : ''}
+    <section class="settings stack small-gap"><div class="between"><h2>任务流转 · 近期更新</h2><small>${tasks.length} 项</small></div>
+      ${tasks.length ? tasks.slice(0, 24).map(t => `<div class="between project-line">
+        <div><strong>${h(t.name)}</strong><small>${h(t.project || '未关联项目')} · ${h(t.updated?.slice(0,10) || '')}</small></div>
+        ${stageTag(t.stage)}</div>`).join('') : '<p>暂无任务。</p>'}</section>`}
+  </div>`;
+}
+function showCompany() {
+  const c = state.connections;
+  $('#content').innerHTML = `<form id="settings" class="page settings-page">
+    <section class="settings stack"><h2>公司固定连接</h2>
+      <p>这里维护全公司共用的站点地址与账号。保存后对所有角色生效。</p></section>
+    <section class="settings stack"><div class="between"><h2>禅道</h2>${button('test','测试连接','link','',data('zentao'))}</div>
+      <div class="grid">${input('zentao_url','站点地址',c.zentao_url,'https://…')}
+      ${input('zentao_account','登录账号',c.zentao_account,'填写账号','autocomplete="off"')}</div>
+      <p class="hint">可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。</p>
+      ${input('zentao_password','登录密码','',c.has_password?'已配置，留空保留凭据':'保存在本机系统凭据库','type="password" autocomplete="new-password"')}
+      ${c.zentao_stored ? `<label class="tick"><input name="clear_zentao" type="checkbox">移除已保存的系统凭据</label>`:''}
+    </section>
+    <section class="settings stack"><div class="between"><h2>GitLab</h2>${button('test','测试连接','link','',data('gitlab'))}</div>
+      <div class="grid">${input('gitlab_url','站点根地址',c.gitlab_url,'https://…')}
+      ${input('gitlab_account','登录账号',c.gitlab_account,'填写账号','autocomplete="off"')}</div>
+      ${input('gitlab_token','只读 API Token','',c.has_token?'已配置，留空保留凭据':'保存在本机系统凭据库','type="password" autocomplete="new-password"')}
+      ${c.gitlab_stored ? `<label class="tick"><input name="clear_gitlab" type="checkbox">移除已保存的系统凭据</label>`:''}
+    </section>
+    <section class="settings stack"><h2>代码与提交身份（全员默认）</h2>
+      ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
+      <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+    <section class="settings stack"><h2>飞书发布</h2>
+      ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
+      <p class="hint">在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。仅保存在本机，发布前仍需人工确认。</p></section>
+    <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存公司设置','check','primary')}</div></form>`;
 }
 function filtered() {
   const needle = query.toLowerCase().trim();
@@ -527,8 +771,9 @@ function cards() {
 }
 function showSettings() {
   const c = state.connections;
-  const service = (key, title, field, label, known) => `<section class="settings stack">
-    <div class="between"><h2>${title}</h2>${button('test','测试已保存的连接','link','',data(key))}</div>
+  const mark = core => core ? '<b class="dot" title="核心配置，建议先完成"></b>' : '';
+  const service = (key, title, field, label, known, core) => `<section class="settings stack">
+    <div class="between"><h2>${title}${mark(core)}</h2>${button('test','测试已保存的连接','link','',data(key))}</div>
     <div class="grid">${input(key+'_url',key==='zentao'?'站点地址':'站点根地址（可带端口）',c[key+'_url'],'https://…')}
       ${input(key+'_account','登录账号',c[key+'_account'],'填写账号','autocomplete="off"')}</div>
     ${key==='zentao' ? '<p class="hint">可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。</p>' : ''}
@@ -536,12 +781,20 @@ function showSettings() {
     ${c[key+'_stored'] ? `<label class="tick"><input name="clear_${key}" type="checkbox">移除已保存的系统凭据</label>`:''}
     </section>`;
   $('#content').innerHTML = `<form id="settings" class="page settings-page">
-    <p>先保存，再测试连接。密码和 Token 存放在系统凭据库，已有环境变量和外部配置仍然可用。</p>
-    ${service('zentao','禅道','zentao_password','登录密码',c.has_password)}
-    ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token)}
-    <section class="settings stack"><h2>本机 Git</h2>
-    ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
-    <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+    <p>设置一次，所有项目和任务都会沿用。标 <b class="dot"></b> 的为核心配置，未完成时侧栏会提示红点。密码和 Token 存放在系统凭据库。</p>
+    ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
+    ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
+    <section class="settings stack"><h2>本机 Git${mark(!c.git_root)}</h2>
+      <p>影响每日工时的 Git 提交归集。代码目录选多个仓库所在的父目录，偶尔支援其他定制版本时在项目或任务里单独指定分支即可。</p>
+      ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
+      <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+    <section class="settings stack"><h2>飞书发布</h2>
+      ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
+      <p class="hint">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
+    <details class="settings stack advanced"><summary>高级设置</summary>
+      <div class="between"><div><strong>工作角色</strong><p>当前：${roles[currentRole()][0]}。角色决定工作台展示的内容，一般不需要切换。</p></div>
+        ${button('nav','切换角色','switch','',data('roles'))}</div>
+    </details>
     <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
 }
 function editSkill(id) {
@@ -675,7 +928,9 @@ async function synchronize(links) {
     const next = await load();
     state.tasks = next.tasks;
     state.week = next.week;
-    if (page==='tasks' && version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
+    board = overview = null;
+    if (page === 'home') { await loadBoard(); showHome(); }
+    else if (page==='tasks' && version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
       if (explicit) resetFilters();
       await showList(explicit ? result.keys[0] : id);
     } else if (isList()) {
@@ -758,12 +1013,13 @@ function useResult() {
 }
 
 async function chooseRole(role) {
+  if (currentRole() && role !== currentRole() && !confirm(`切换为「${roles[role][0]}」？任务与配置按角色分开保存，切换后看到的内容会变化。`)) return;
   await post('role',{role});
   library = null;
-  const key = task?.key;
+  board = overview = null;
   state = await load();
   if (state.runs.length) await updateRuns();
-  await navigate('tasks',key);
+  await navigate('home');
 }
 async function taskAction(action,id,b) {
   switch (action) {
@@ -892,8 +1148,22 @@ async function dispatch(b) {
   }
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
-    case 'cancel-role': await navigate('tasks'); break;
+    case 'cancel-role': await navigate('home'); break;
     case 'nav': if (leave()) await navigate(id); break;
+    case 'theme': {
+      try { localStorage.setItem('aiwork.theme', id); } catch (error) { /* ignore */ }
+      if (id === 'mint') delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = id;
+      $$('.theme-dot').forEach(dot => dot.setAttribute('aria-pressed', String(dot.dataset.id === id)));
+      break;
+    }
+    case 'admin-refresh':
+      board = overview = null;
+      await navigate(isAdmin() ? 'overview' : 'home');
+      break;
+    case 'flow-open':
+      if (leave()) await navigate('tasks', id);
+      break;
     case 'retry': await initialize(); break;
     case 'close': closeModal(); break;
     case 'scope':
@@ -1075,7 +1345,8 @@ async function initialize() {
   try {
     state=await load();
     const destination=location.hash.slice(1);
-    await navigate(Object.hasOwn(pages,destination) || destination==='roles' ? destination:'tasks');
+    const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' || isAdmin());
+    await navigate(allowed || destination==='roles' ? destination : 'home');
     if (state.runs.length) await updateRuns();
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');

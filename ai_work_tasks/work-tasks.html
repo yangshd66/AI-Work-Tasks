@@ -3,9 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11694f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="AI Work">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <script src="/theme.js"></script>
   <title>每日工时 · AI Work</title>
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/daily/tasks/style.css">
+  <script src="/pwa.js" defer></script>
   <script src="/daily/tasks/app.js" defer></script>
 </head>
 <body>
@@ -21,6 +29,7 @@
       </svg>AI Work</div>
     <nav aria-label="工作台">
       <small>工作台</small>
+      <a class="nav" href="/workspace#home" title="工作台"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10"/></svg>工作台</a>
       <a class="nav" id="workspace-back" href="/workspace#tasks" title="我的任务"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h12q2 0 2 2v14q0 2-2 2H6q-2 0-2-2ZM7 9l1.5 1.5L11 7m2 2h4M7 15h10"/></svg>我的任务<b id="active-task-count"></b></a>
       <a class="nav" href="/workspace#profiles" title="项目"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5q0-1 1-1h5l2 3h9q1 0 1 1v10q0 2-2 2H5q-2 0-2-2ZM3 10h18"/></svg>项目</a>
       <span class="nav active" aria-current="page" title="每日工时"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2"/></svg>每日工时</span>
@@ -30,10 +39,15 @@
       <a class="nav" href="/workspace#skills" title="Skills 仓库"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM11 4v16M14 5l4-1 3 15-4 1z"/></svg>Skills 仓库</a>
     </nav>
     <div class="bottom">
+      <div class="theme-picker" role="group" aria-label="主题">
+        <button type="button" class="theme-dot mint" data-theme-next title="薄荷主题" aria-label="薄荷主题"><i></i></button>
+        <button type="button" class="theme-dot violet" data-theme-next title="霓虹主题" aria-label="霓虹主题"><i></i></button>
+        <button type="button" class="theme-dot aurora" data-theme-next title="极光主题" aria-label="极光主题"><i></i></button>
+      </div>
       <a class="nav" href="/workspace#settings" title="连接设置"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h10m4 0h2M4 12h3m4 0h9M4 18h8m4 0h4M18 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM16 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>连接设置</a>
-      <a class="who" href="/workspace#roles" id="role-link" title="切换角色">
-        <i><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18"/></svg></i>
-        <span><strong id="role-name">选择角色</strong><small>切换角色</small></span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5m0 6-5 5-5-5"/></svg>
+      <a class="who" href="/workspace#home" id="role-link" title="返回工作台">
+        <i><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10"/></svg></i>
+        <span><strong id="role-name">工作台</strong><small>返回工作台</small></span>
       </a>
     </div>
   </aside>
@@ -131,18 +145,18 @@
       <header class="panel-header">
         <div>
           <h2>每周工时统计</h2>
-          <p>按周一至周日汇总清单内任务的本人禅道日志。</p>
+          <p>按周一至周日汇总本人禅道日志和已保存的工时草稿。草稿计入合计，写入禅道后自动转为已写入。</p>
         </div>
         <label class="date-control" for="stats-week">统计周 <select id="stats-week"></select></label>
       </header>
       <div class="metrics">
-        <div><span>已记录工时</span><strong id="week-hours">0</strong> 小时</div>
-        <div><span>有日志的日期</span><strong id="week-days">0</strong> 天</div>
-        <div><span>待处理草稿</span><strong id="week-pending">0</strong> 条</div>
+        <div><span>本周合计</span><strong id="week-hours">0</strong> 小时</div>
+        <div><span>已写入禅道</span><strong id="week-logged">0</strong> 小时</div>
+        <div><span>待写入草稿</span><strong id="week-drafted">0</strong> 小时</div>
       </div>
       <div class="table-wrap">
         <table aria-label="每日工时明细">
-          <thead><tr><th>日期</th><th>已记录工时</th><th>待处理</th><th>草稿和日志</th></tr></thead>
+          <thead><tr><th>日期</th><th>合计</th><th>已写入</th><th>待写入</th><th>操作</th></tr></thead>
           <tbody id="stats-body"></tbody>
         </table>
       </div>

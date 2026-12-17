@@ -193,6 +193,29 @@ class WorkspaceTests(unittest.TestCase):
         self.call('profile-delete', **self.ws.state(summary=True)['profiles'][0])
         self.assertFalse(self.ws.state(summary=True)['profiles'])
 
+    def test_main_and_sub_projects(self):
+        main = self.call('profile-save', project='SACP', stack='Vue', branch='dev')['id']
+        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main, zentao_id='7')['id']
+        profiles = self.ws.read()['profiles']
+        self.assertEqual((profiles[sub]['parent_id'], profiles[main].get('parent_id', '')), (main, ''))
+        # No third level, no self parent, no unknown parent.
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='三级', parent_id=sub)
+        with self.assertRaises(ValueError):
+            self.call('profile-save', **dict(profiles[main], parent_id=main))
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='孤儿', parent_id='missing')
+        # Same name is fine under a different parent.
+        self.call('profile-save', project='智算一体化', release='2.3', parent_id='')
+        # A main project with children cannot be removed; the sub project can.
+        with self.assertRaises(ValueError):
+            self.call('profile-delete', **profiles[main])
+        self.call('profile-delete', **profiles[sub])
+        # Sub project inherits unset fields from the main project.
+        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7')['id']
+        task = self.call('save', name='子项目任务', profile_id=sub)['task']
+        self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
+
     def test_project_inheritance_and_weekly_hours(self):
         with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
             self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor')

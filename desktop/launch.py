@@ -90,11 +90,14 @@ def run(root, test=False):
                     return False
 
                 try:
-                    if not wait_until("document.querySelectorAll('[data-role]').length === 4"):
+                    if not wait_until("document.querySelectorAll('[data-role]').length >= 4"):
                         return
                     window.run_js("document.querySelector('[data-role=dev]').click()")
                     window.run_js("document.querySelector('[data-action=choose-role]').click()")
                     if not wait_until("document.body.innerText.includes('我的任务')"):
+                        return
+                    window.run_js("document.querySelector('[data-action=nav][data-id=tasks]').click()")
+                    if not wait_until("!!document.querySelector('[data-action=new]')"):
                         return
                     window.run_js("document.querySelector('[data-action=new]').click()")
                     if not wait_until("!!document.querySelector('input[value=vue]')"):

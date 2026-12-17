@@ -27,7 +27,8 @@ from .work_task_plan import (
 
 # Keep the page and its API on the same version for the lifetime of this service.
 _TASK_ASSETS = {
-    route: (Path(__file__).with_name(filename).read_bytes(), mime + '; charset=utf-8')
+    route: (Path(__file__).with_name(filename).read_bytes(),
+            mime + ('' if mime.startswith('image/') else '; charset=utf-8'))
     for route, filename, mime in (
         ('/daily/tasks', 'work-tasks.html', 'text/html'),
         ('/daily/tasks/app.js', 'work-tasks.js', 'text/javascript'),
@@ -329,17 +330,27 @@ class TaskStore:
 
     @staticmethod
     def task_summary(week, start):
+        """Per-day and per-week totals. Hours include drafts that are saved but not
+        yet written to ZenTao, so the week view reflects today's work in real time."""
         totals = {}
         for log in week['logs'].values():
-            day = totals.setdefault(log['date'], {'hours': 0, 'pending': 0})
+            day = totals.setdefault(log['date'], {'hours': 0, 'pending': 0, 'draft_hours': 0})
             day['hours'] = round(day['hours'] + log['hours'], 2)
         for key, draft in week['days'].items():
-            day = totals.setdefault(key, {'hours': 0, 'pending': 0})
-            day['pending'] = sum(row['status'] != 'written' for row in draft['rows'])
+            day = totals.setdefault(key, {'hours': 0, 'pending': 0, 'draft_hours': 0})
+            for row in draft['rows']:
+                if row['status'] != 'written':
+                    day['pending'] += 1
+                    day['draft_hours'] = round(day['draft_hours'] + row.get('hours', 0) / 100, 2)
+        logged = sum(day['hours'] for day in totals.values())
+        drafted = sum(day['draft_hours'] for day in totals.values())
         return {
             'start': start, 'end': (date.fromisoformat(start) + timedelta(days=6)).isoformat(),
-            'hours': round(sum(day['hours'] for day in totals.values()), 2),
-            'logged_days': sum(day['hours'] > 0 for day in totals.values()),
+            # Total = already written to ZenTao + saved drafts pending write.
+            'hours': round(logged + drafted, 2),
+            'logged_hours': round(logged, 2),
+            'draft_hours': round(drafted, 2),
+            'logged_days': sum(day['hours'] > 0 or day['draft_hours'] > 0 for day in totals.values()),
             'pending': sum(day['pending'] for day in totals.values()),
             'days': totals,
         }

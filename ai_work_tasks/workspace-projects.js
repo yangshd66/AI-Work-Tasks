@@ -8,8 +8,10 @@ const projectPeriod = p => [p.start || '未定', p.end || '未定'].join(' 至 '
 const taskWeek = t => t.task_week || t.week || t.updated?.slice(0,10) || '';
 const choiceMap = (list, label) => Object.fromEntries(list.map(item=>[item.id,label(item)]));
 function inherited(p={}) {
+  // Sub projects fall back to their main project before personal defaults.
+  const chain=[projectById(p.parent_id) || {}, p];
   const out = {tool:'codex', ...state.defaults};
-  for (const [key,value] of Object.entries(p)) if (value) out[key]=value;
+  for (const item of chain) for (const [key,value] of Object.entries(item)) if (value) out[key]=value;
   return out;
 }
 function configurationFields(values, base, level) {
@@ -48,35 +50,55 @@ function showProfiles() {
     ${button('nav','个人配置','code','quiet',data('defaults'))}</div><div class="stack" id="project-list"></div></div>`;
   projectList();
 }
+function projectCard(p) {
+  const rows=projectTasks(p), config=inherited(p);
+  return `<article class="tile dev project-tile" data-project="${h(p.id)}">
+    <div class="between"><i>${icon('folder')}</i><small>${h(p.release)}</small></div>
+    <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
+    <div class="path">${icon('code')}${h(config.stack || '未指定技术栈')} · ${h(tools[config.tool])}</div>
+    <div class="between"><small>${rows.length} 项任务 · 本周 ${rows.filter(t=>taskWeek(t)===state.week).length} 项</small>
+      ${button('project-open','进入项目','chevron','text',data(p.id))}</div></article>`;
+}
 function projectList() {
   const unmatched=new Map();
   for (const t of state.tasks) {
     if (!t.profile_id && !t.archived && t.project) unmatched.set(t.project_id || t.project,t);
   }
-  const matches = p => [p.project,p.release,p.stack].join(' ').toLowerCase().includes(query.trim().toLowerCase());
-  const projects=state.profiles.filter(matches);
-  const unbound=[...unmatched.values()].filter(matches);
+  const needle=query.trim().toLowerCase();
+  const matches = p => [p.project,p.release,p.stack].join(' ').toLowerCase().includes(needle);
+  const hit = p => matches(p) || subProjects(p.id).some(matches);
+  const projects=mainProjects().filter(hit);
+  const unbound=[...unmatched.values()].filter(t => [t.project].join(' ').toLowerCase().includes(needle));
+  const empty=projects.length?'':blank(query?'未找到项目':'建立第一个主项目',
+    '主项目对应本地的大项目（如 Gridview、SACP、Fabricview），子项目挂在主项目下，可绑定各自的禅道版本。',
+    button('profile','新建主项目','plus','primary'),'dev');
   $('#project-list').innerHTML=`<div class="cards">${projects.map(p=>{
-    const rows=projectTasks(p), config=inherited(p);
-    return `<article class="tile dev project-tile">
-      <div class="between"><i>${icon('folder')}</i><small>${h(p.release)}</small></div>
-      <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
-      <div class="path">${icon('code')}${h(config.stack || '未指定技术栈')} · ${h(tools[config.tool])}</div>
-      <div class="between"><small>${rows.length} 项任务 · 本周 ${rows.filter(t=>taskWeek(t)===state.week).length} 项</small>
-      ${button('project-open','进入项目','chevron','text',data(p.id))}</div></article>`;
+    const subs=subProjects(p.id).filter(matches);
+    return `<div class="project-group" data-project="${h(p.id)}">${projectCard(p)}
+      <div class="sub-projects">${subs.map(s=>{
+        const rows=projectTasks(s);
+        return `<button type="button" class="sub-project" data-action="project-open" ${data(s.id)}>
+          <span class="tree"></span><i>${icon('branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
+          <small>${h(s.release || '未设版本')}${s.zentao_id?' · 禅道 #'+h(s.zentao_id):''} · ${rows.length} 项任务</small></span>
+          ${mini('profile','子项目设置','settings',data(s.id))}${icon('chevron')}</button>`;
+      }).join('')}${button('profile-sub','＋ 新建子项目','plus','text',data(p.id))}</div>
+    </div>`;
   }).join('')}</div>
     ${unbound.length?`<section class="settings stack"><h2>待关联项目</h2>${unbound.map(t=>`<div class="between">
       <span>${h(t.project)} ${t.project_id?' · 禅道 #'+h(t.project_id):''}</span>${button('project-bind','建立项目','plus','',data(t.key))}</div>`).join('')}</section>`:''}
-    ${projects.length || unbound.length?'':blank(query?'未找到项目':'建立第一个项目','在项目中维护需求，再按周创建任务。',button('profile','新建项目','plus','primary'),'dev')}`;
+    ${empty}`;
 }
 function showProject(id) {
   const p=projectById(id);
   if (!p) return showProfiles();
   openedProject=id;
   const cfg=inherited(p);
-  $('.page-head h1').textContent='项目';
+  const parent=projectById(p.parent_id);
+  $('.page-head h1').textContent=parent?`${parent.project} · 子项目`:'项目';
   $('.page-head .actions').innerHTML=button('project-list','全部项目','back','quiet')+
-    button('profile','项目设置','settings','',data(id))+button('project-task','新建任务','plus','primary');
+    button('profile','项目设置','settings','',data(id))+
+    (parent?'':button('profile-sub','新建子项目','plus','',data(id)))+
+    button('project-task','新建任务','plus','primary');
   const rows=projectTasks(p);
   const stories=p.stories || [];
   const weeks=[...new Set(rows.flatMap(t=>t.weeks || [taskWeek(t)]).filter(Boolean))].sort().reverse();
@@ -84,6 +106,8 @@ function showProject(id) {
   $('#content').innerHTML=`<div class="page project-page">
     <section class="settings stack small-gap"><div class="between"><h2>${h(projectLabel(p))}</h2>
       <small>${h(p.start || p.end ? projectPeriod(p) : '')}</small></div>
+      ${parent?`<p class="parent-line">${icon('folder')}所属主项目
+        <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button></p>`:''}
       <p>${h([cfg.stack,tools[cfg.tool],cfg.model,cfg.branch,cfg.local_path].filter(Boolean).join(' · '))}</p></section>
     <section class="settings stack small-gap"><div class="between"><h2>需求</h2>${button('story','新建需求','plus','text')}</div>
       ${stories.map(s=>`<div class="between project-line">
@@ -103,12 +127,21 @@ function projectRows(week='',story='') {
       <small>${h(week || taskWeek(t) || '未设周次')}</small><span>${h(t.name)}<small>${h(t.story || (t.week?'禅道 #'+t.id:'本机任务'))}</small></span>
       ${stageTag(t.stage)}${icon('chevron')}</button>`).join('') || '<p>暂无任务，可以从上方需求创建。</p>';
 }
+const mainProjects = () => state.profiles.filter(p => !p.parent_id);
+const subProjects = parent => state.profiles.filter(p => p.parent_id === parent);
 function editProfile(id, source={}) {
-  const p=projectById(id) || {project:source.project,zentao_id:source.project_id};
-  pop(id?'项目设置':'新建项目',`<div class="grid">${input('project','项目名称',p.project,'与禅道项目名称一致可自动关联','maxlength="200"')}
-      ${input('zentao_id','禅道项目编号',p.zentao_id,'可选，优先按编号匹配')}</div>
+  const p=projectById(id) || {project:source.project,zentao_id:source.project_id,parent_id:source.parent_id || ''};
+  const parents=mainProjects().filter(item => item.id !== id);
+  pop(id?'项目设置':p.parent_id?'新建子项目':'新建项目',
+    `<div class="grid">${input('project',p.parent_id?'子项目名称':'项目名称',p.project,
+        p.parent_id?'例如：智算一体化 2.3':'主项目或子项目名称，与禅道项目名称一致可自动关联','maxlength="200"')}
+      ${select('parent_id','所属主项目',{'':p.parent_id?'':'无 · 作为主项目',...choiceMap(parents,item=>item.project)},p.parent_id)}</div>
+    <p class="hint">${p.parent_id?'子项目沿用主项目的开发配置，可单独绑定禅道项目和版本。'
+      :parents.length?'不选主项目即作为主项目（如 Gridview、SACP、Fabricview）；选择后成为它的子项目。'
+      :'还没有主项目。直接保存即创建主项目，之后可在主项目下新建子项目（如 SACP 智算一体化 x.x）。'}</p>
+    <div class="grid">${input('zentao_id','禅道项目编号',p.zentao_id,'可选，优先按编号匹配')}</div>
     <div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期',p.end,'','type="date"')}</div>
-    <h3>项目开发配置</h3><p class="hint">留空沿用个人配置，以下设置适用于项目各周的任务。</p>
+    <h3>项目开发配置</h3><p class="hint">${p.parent_id?'留空沿用主项目，再沿用个人配置。':'留空沿用个人配置，以下设置适用于项目各周的任务。'}</p>
     ${configurationFields(p,inherited(),'project')}`,
     (id?button('profile-delete','移除项目','trash','quiet',data(id)):'')+button('close','取消')+
      button('profile-save','保存项目','check','primary',data(id||'')),'profile',true);
@@ -134,6 +167,7 @@ async function projectAction(action,id) {
   if (action==='project-open') return showProject(id);
   if (action==='project-bind') return editProfile('',state.tasks.find(t=>t.key===id));
   if (action==='profile') return editProfile(id);
+  if (action==='profile-sub') return editProfile('',{parent_id:id});
   if (action==='story') return editStory(id);
   if (action==='remote-story') {
     const source=projectTasks(projectById(openedProject)).find(t=>t.week && t.story===id);
@@ -163,10 +197,16 @@ async function projectAction(action,id) {
 function taskIdentity(t) {
   const project=projectById(t.profile_id);
   const loose=t.profile_id?'':t.project || '';
+  const mains=mainProjects();
+  const groups=[['主项目',mains],...mains.map(m=>[m.project,subProjects(m.id)])];
+  const orphan=state.profiles.filter(p=>p.parent_id && !projectById(p.parent_id));
+  if (orphan.length) groups.push(['未分组',orphan]);
   return `<div id="identity" class="stack small-gap">
     ${t.week?'':`<div class="grid">${input('name','任务名称',t.name,'本周要完成什么？','maxlength="500"')+
       input('task_week','所属周（任选一天）',t.task_week || state.week,'','type="date"')}</div>`}
-    <div class="grid">${select('profile_id','所属项目',{'':loose || (t.week?'自动匹配':'不关联项目'),...choiceMap(state.profiles,projectLabel)},t.profile_id)}
+    <div class="grid"><label>所属项目<select name="profile_id">
+        <option value="">${h(loose || (t.week?'自动匹配':'不关联项目'))}</option>
+        ${groups.filter(([,items])=>items.length).map(([label,items])=>`<optgroup label="${h(label)}">${options(choiceMap(items,projectLabel),t.profile_id)}</optgroup>`).join('')}</select></label>
       ${select('story_id','关联需求',{'':t.week&& !t.story_id ? t.story || '未关联':'可选',...choiceMap(project?.stories || [],s=>s.title)},t.story_id)}</div>
       <div id="inherited-story"></div></div>`;
 }

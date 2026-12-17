@@ -18,7 +18,14 @@ FIELDS = {**PROFILE, **STORY,
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
-          '/workspace.css': ('workspace.css', 'text/css')}
+          '/workspace.css': ('workspace.css', 'text/css'),
+          '/theme.js': ('theme.js', 'text/javascript'),
+          '/pwa.js': ('pwa.js', 'text/javascript'),
+          '/sw.js': ('sw.js', 'text/javascript'),
+          '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json'),
+          '/icons/icon-192.png': ('icons/icon-192.png', 'image/png'),
+          '/icons/icon-512.png': ('icons/icon-512.png', 'image/png'),
+          '/icons/icon-maskable-512.png': ('icons/icon-maskable-512.png', 'image/png')}
 
 
 def field(body, key, size):
@@ -165,6 +172,101 @@ class Workspace:
         if not item:
             raise ValueError('该附件已移除。')
         return self.store.materials.file(task['id'], item)
+
+    def board_tasks(self):
+        """Flatten task rows and per-day worklog hours for the personal dashboard."""
+        local = self.read()
+        data = self.store.read()
+        rows = []
+        for key, (week, task) in self.records(local, data).items():
+            work = task.get('workspace', {})
+            if work.get('archived'):
+                continue
+            config = resolve(local, task)
+            rows.append({'key': key, 'name': task.get('name', '') or work.get('name', ''),
+                         'stage': work.get('stage', 'dev'), 'week': week,
+                         'status': task.get('status', ''), 'updated': work.get('updated', '')[:10],
+                         'project': config.get('project', task.get('project', '')),
+                         'deadline': task.get('deadline', '')})
+        hours = {}
+        for start, bucket in data.items():
+            if not isinstance(bucket, dict):
+                continue
+            for log in bucket.get('logs', {}).values():
+                hours[log['date']] = round(hours.get(log['date'], 0) + log['hours'], 2)
+            # Saved-but-unwritten drafts count as today's investment, same as the weekly stats page.
+            for day, draft in bucket.get('days', {}).items():
+                pending = sum(row.get('hours', 0) for row in draft['rows'] if row['status'] != 'written') / 100
+                if pending:
+                    hours[day] = round(hours.get(day, 0) + pending, 2)
+        return {'rows': rows[:200], 'hours': hours}
+
+    def admin_overview(self):
+        """Company-wide view: project periods, task flow lanes and stuck points.
+
+        Only the admin role calls this. Execution roles never see other people's
+        flow details, matching the single-user focus of this workbench.
+        """
+        local = self.read()
+        data = self.store.read()
+        today = now().date().isoformat()
+        today_date = date.fromisoformat(today)
+        all_rows = [dict(self.summary(local, key, week, task),
+                         **{'week': week})
+                    for key, (week, task) in self.records(local, data).items()
+                    if not task.get('workspace', {}).get('archived')]
+        # Per-task hours: worklogs reference zentao ids; local tasks use their key.
+        spent = {}
+        for bucket in data.values():
+            if not isinstance(bucket, dict):
+                continue
+            for log in bucket.get('logs', {}).values():
+                spent[str(log.get('task_id', ''))] = round(spent.get(str(log.get('task_id', '')), 0) + log.get('hours', 0), 1)
+        projects = []
+        for ident, profile in local['profiles'].items():
+            rows = [r for r in all_rows if r['profile_id'] == ident]
+            stages = {stage: 0 for stage in STAGES}
+            for row in rows:
+                stages[row['stage']] = stages.get(row['stage'], 0) + 1
+            done = stages['done']
+            start, end = profile.get('start', ''), profile.get('end', '')
+            overdue = bool(end and end < today)
+            invested = round(sum(spent.get(r['id'], 0) for r in rows), 1)
+            budget = profile.get('budget')
+            projects.append({'id': ident, 'name': profile.get('project', ''), 'release': profile.get('release', ''),
+                             'revision': profile.get('revision', ''), 'budget': budget,
+                             'zentao_id': profile.get('zentao_id', ''), 'parent_id': profile.get('parent_id', ''),
+                             'start': start, 'end': end, 'overdue': overdue,
+                             'tasks': len(rows), 'done': done,
+                             'progress': round(done / len(rows) * 100) if rows else 0,
+                             'stages': stages, 'hours': invested,
+                             'deadline': (date.fromisoformat(end) - today_date).days
+                                         if end and end >= today else None})
+        projects.sort(key=lambda item: (not item['overdue'], item['end'] or '9999'))
+        flow = []
+        for project in projects:
+            rows = [t for t in all_rows if t['profile_id'] == project['id']]
+            ages = []
+            for t in rows:
+                updated = t.get('updated', '')[:10]
+                ages.append((today_date - date.fromisoformat(updated)).days if updated else None)
+            stuck = next((t for t, age in zip(rows, ages)
+                          if (age is not None and age >= 3) or (t.get('deadline') and t['deadline'][:10] < today and not t['deadline'].startswith('0000'))),
+                         None)
+            flow.append({'id': project['id'], 'name': project['name'], 'end': project['end'],
+                         'overdue': project['overdue'], 'progress': project['progress'],
+                         'lanes': {stage: [dict(key=t['key'], name=t['name'], stage=t['stage'],
+                                                deadline=t.get('deadline', ''), age=age,
+                                                owner=t.get('owner', ''), updated=t.get('updated', '')[:10])
+                                           for t, age in zip(rows, ages) if t['stage'] == stage]
+                                   for stage in STAGES},
+                         'stuck': dict(key=stuck['key'], name=stuck['name'], stage=stuck['stage'],
+                                       deadline=stuck.get('deadline', ''),
+                                       age=ages[rows.index(stuck)]) if stuck else None})
+        return {'projects': projects, 'today': today, 'flow': flow,
+                'tasks': sorted(all_rows, key=lambda t: (t['stage'] != 'release', t.get('updated', '')),
+                                reverse=True)[:60],
+                'connections': connections.settings(self.root)}
 
     def upload(self, body, stream, length, filename):
         with self.store.materials.stage(stream, length, filename) as staged:
@@ -338,12 +440,25 @@ class Workspace:
             zt = field(body, 'zentao_id', 32)
             if zt and not zt.isdigit():
                 raise ValueError('请填写禅道项目编号。')
+            # Two-level structure: a main project (e.g. Gridview / SACP / Fabricview)
+            # owns sub projects (e.g. "SACP 智算一体化 2.3"). Sub projects carry the
+            # zentao binding; main projects are local-only containers.
+            parent = field(body, 'parent_id', 64)
+            if parent:
+                parent_profile = profiles.get(parent)
+                if not parent_profile:
+                    raise ValueError('所属主项目不存在。')
+                if parent_profile.get('parent_id'):
+                    raise ValueError('子项目下不能再建子项目，请选择主项目。')
+                if parent == ident:
+                    raise ValueError('项目不能作为自己的主项目。')
             for key, p in profiles.items():
                 if key == ident:
                     continue
                 if zt and p.get('zentao_id') == zt:
                     raise ValueError('该禅道项目已绑定其他项目。')
-                if p['project'] == project and p['release'] == values['release'] and p.get('zentao_id', '') == zt:
+                if (p['project'] == project and p['release'] == values['release']
+                        and p.get('zentao_id', '') == zt and p.get('parent_id', '') == parent):
                     raise ValueError('已有同名同版本的项目。')
             start, end = (field(body, k, 10) for k in ('start', 'end'))
             if any(v and date.fromisoformat(v).isoformat() != v for v in [start, end]) or (start and end and start > end):
@@ -351,11 +466,13 @@ class Workspace:
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
             ident = ident or serial()
-            profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, start=start, end=end,
-                                   stories=old.get('stories', []), revision=serial())
+            profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
+                                   start=start, end=end, stories=old.get('stories', []), revision=serial())
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':
+            if any(p.get('parent_id') == ident for p in profiles.values()):
+                raise ValueError('该主项目下还有子项目，请先移除或移出子项目。')
             if any(resolve(local, t)['profile_id'] == ident for _, t in self.records(local, self.store.read()).values()):
                 raise ValueError('项目仍有关联任务，请先调整所属项目。')
             local.setdefault('removed_profiles', []).append(profiles.pop(ident))
@@ -392,6 +509,20 @@ class Workspace:
             return {}
         if name == 'runs':
             return {'runs': self.runs.state()}
+        if name == 'pipeline-state':
+            local = self.read()
+            role = local['role']
+            if role != body.get('role'):
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            result = self.board_tasks()
+            result['counts'] = dict(active=len(result['rows']),
+                                    review=sum(1 for r in result['rows'] if r['stage'] == 'release'))
+            return result
+        if name == 'admin-overview':
+            local = self.read()
+            if local['role'] != 'admin' or body.get('role') != 'admin':
+                raise FileExistsError('仅管理员可查看全局数据。')
+            return self.admin_overview()
         if name == 'detail':
             local, data = self.read(), self.store.read()
             key = field(body, 'key', 60)
