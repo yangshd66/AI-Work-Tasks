@@ -616,30 +616,54 @@ dialog footer .actions { margin-left:auto }
 .stage-track i { display:block; height:100%; border-radius:999px }
 
 /* ========== 主项目 / 子项目 ========== */
-.project-group { display:flex; flex-direction:column; gap:10px; min-width:0 }
+.project-group { display:flex; flex-direction:column; gap:8px; min-width:0 }
 .project-group .project-tile { height:100% }
-.sub-projects { display:flex; flex-direction:column; gap:6px; padding:0 0 0 14px; margin-left:18px; border-left:1.5px solid var(--line-strong) }
-.sub-project { display:grid; grid-template-columns:12px auto minmax(0,1fr) auto 16px; align-items:center; gap:9px; width:100%; text-align:left;
-  padding:9px 10px 9px 4px; border:1px solid transparent; border-radius:var(--r-md); background:transparent; color:var(--ink); font:inherit; white-space:normal }
-.sub-project:hover { border-color:var(--line); background:var(--canvas) }
-.sub-project .tree { position:relative; width:12px; height:1px; background:var(--line-strong) }
-.sub-project .tree::before { content:""; position:absolute; left:0; top:-14px; width:1.5px; height:14px; background:var(--line-strong) }
-.sub-project i { display:grid; place-items:center; width:26px; height:26px; border-radius:8px; color:var(--tone); background:var(--soft) }
+.sub-projects { display:flex; flex-direction:column; gap:4px; padding:8px 10px 6px 16px; margin-left:18px; border-left:1.5px solid var(--line-strong);
+  border-radius:var(--r-md); background:color-mix(in srgb,var(--canvas) 60%, transparent) }
+.tl-axis { display:flex; justify-content:space-between; margin:0 36px 4px 36px; font-size:11px; color:var(--faint); font-variant-numeric:tabular-nums;
+  border-bottom:1px dashed var(--line); padding-bottom:3px }
+.sub-project { position:relative; display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; width:100%; text-align:left;
+  padding:8px 10px 8px 8px; border:1px solid transparent; border-radius:var(--r-md); background:transparent; color:var(--ink); font:inherit; white-space:normal;
+  cursor:pointer; transition:border-color var(--t-fast), background var(--t-fast) }
+.sub-project:hover, .sub-project:focus-visible { border-color:var(--line); background:var(--card); outline:none }
+.sub-project i { display:grid; place-items:center; width:28px; height:28px; border-radius:8px; color:var(--tone); background:var(--soft) }
 .sub-project i .icon { width:14px; height:14px }
-.sub-project .sub-body { display:grid; gap:1px; min-width:0 }
+.sub-project .sub-body { display:grid; gap:2px; min-width:0 }
 .sub-project .sub-body strong { font-size:var(--fs-body); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .sub-project .sub-body small { color:var(--muted); font-size:var(--fs-caption); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.sub-project > .icon { width:16px; height:16px; color:var(--faint) }
-.sub-projects > button.text { align-self:flex-start; margin-left:4px; color:var(--muted); padding:4px 8px; min-height:26px; font-size:var(--fs-caption) }
-.sub-projects > button.text:hover { color:var(--green) }
+/* Mini timeline bar: absolute so it reads as an axis across the row, below the text. */
+.sub-project .tl-track { position:absolute; left:36px; right:36px; bottom:4px; height:3px; border-radius:3px; background:var(--canvas); overflow:hidden; pointer-events:none }
+.sub-project .tl-bar { position:absolute; top:0; height:100%; border-radius:3px; background:linear-gradient(90deg,var(--accent),var(--accent-2)); opacity:.9 }
+.sub-project .tl-bar.unset { background:var(--line-strong); opacity:.6 }
+.sub-project .mini { position:relative; z-index:1 }
+.sub-foot { padding:2px 4px 0 }
+.sub-foot small { color:var(--faint); font-size:var(--fs-caption) }
+.toggle { align-self:flex-start; margin-left:4px; color:var(--muted); padding:4px 8px; min-height:26px; font-size:var(--fs-caption) }
+.toggle .icon { transform:rotate(90deg); transition:transform var(--t-fast) }
+.toggle.closed .icon { transform:rotate(0deg) }
 .parent-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:var(--fs-sub); color:var(--muted) }
 .ov-name strong.sub { font-weight:500; color:var(--ink-2) }
 .ov-name strong.sub .tree { color:var(--faint); font-weight:400; margin-right:4px }
 .parent-line .icon { width:15px; height:15px }
 button.link { border:0; background:none; padding:0; color:var(--green); font:inherit; font-weight:600; text-decoration:underline; text-underline-offset:3px; cursor:pointer }
 button.link:hover { color:var(--ink) }
+/* 个人配置：代码目录列表 + AI 工具优先级 */
+.root-line { padding:8px 10px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+.root-line .path-text { display:flex; align-items:center; gap:8px; min-width:0; font-size:var(--fs-sub); overflow-wrap:anywhere }
+.root-line .path-text .icon { width:15px; height:15px; color:var(--muted); flex-shrink:0 }
+.tool-order { list-style:none; margin:0; padding:0; display:grid; gap:6px }
+.tool-order li { padding:10px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card); cursor:grab }
+.tool-order li:first-child { border-color:var(--accent); background:var(--tint) }
+.tool-order .ordinal { display:grid; place-items:center; width:24px; height:24px; border-radius:50%; background:var(--chip); color:var(--muted); font-size:var(--fs-caption); font-weight:600; flex-shrink:0 }
+.tool-order li:first-child .ordinal { background:var(--accent); color:var(--accent-ink) }
+.tool-order .tool-text { display:grid; gap:2px; min-width:0; flex:1 }
+.tool-order .tool-text strong { font-size:var(--fs-body) }
+.tool-order .tool-text small { color:var(--muted); font-size:var(--fs-caption); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .project-page .settings > p:last-child { margin:0 }
 #dialog-body > .hint { margin-top:-14px }
+details.stories summary { margin:0; font-weight:600; font-size:var(--fs-h3) }
+details.stories[open] summary { margin-bottom:12px }
+.project-page .settings .between .actions { gap:8px }
 
 /* ========== 页面间距统一（所有页面共用） ========== */
 /* 页面外边距：工作台/项目/配置/每日工时统一为 --page-pad；区块间距统一为 --page-gap；卡片圆角统一为 --r-card */

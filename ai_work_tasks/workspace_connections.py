@@ -10,10 +10,22 @@ from .runtime import atomic, configuration, json_text, service_url
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
 from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
+from .workspace_ai import TOOLS as TOOL_ORDER
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
           'git_root', 'git_name', 'git_email')
+# AI tools in preference order (same set as the task tool picker). The first one is the default;
+# projects and tasks may still override the tool individually.
 SERVICES = {'zentao': 'zentao_password', 'gitlab': 'gitlab_token'}
+
+
+def git_roots(cfg):
+    """All configured code roots. ``git_roots`` is a list; ``git_root`` is kept as the primary one."""
+    roots = []
+    for item in [cfg.get('git_root'), *(cfg.get('git_roots') or [])]:
+        if item and item not in roots:
+            roots.append(item)
+    return roots
 
 
 def vault():
@@ -54,6 +66,8 @@ def external(cfg, service):
 def settings(root):
     cfg = configuration(root)
     result = {key: str(cfg.get(key) or '') for key in FIELDS}
+    result['git_roots'] = git_roots(cfg)
+    result['tool_order'] = [t for t in cfg.get('tool_order') or TOOL_ORDER if t in TOOL_ORDER] or list(TOOL_ORDER)
     if not result['zentao_account'] and cfg.get('zentao_login_file'):
         try:
             result['zentao_account'] = login_file(root, cfg['zentao_login_file'])[1]
@@ -83,6 +97,31 @@ def save_settings(root, body):
             if not path.is_absolute() or not path.is_dir():
                 raise ValueError('请选择本机已存在的代码根目录。')
             cfg['git_root'] = str(path.resolve())
+        # Multiple code roots (e.g. several Git workspaces). Each must be an existing directory.
+        roots = body.get('git_roots', public['git_roots'])
+        if isinstance(roots, str):
+            roots = [line.strip() for line in roots.splitlines() if line.strip()]
+        if not isinstance(roots, list) or len(roots) > 20:
+            raise ValueError('代码目录最多 20 个。')
+        cleaned = []
+        for item in roots:
+            path = Path(str(item)).expanduser()
+            if not path.is_absolute() or not path.is_dir():
+                raise ValueError(f'代码目录不存在：{item}')
+            resolved = str(path.resolve())
+            if resolved not in cleaned:
+                cleaned.append(resolved)
+        if cfg['git_root']:
+            primary = str(Path(cfg['git_root']).expanduser().resolve())
+            if primary not in cleaned:
+                cleaned.insert(0, primary)
+        cfg['git_roots'] = cleaned
+        if cleaned and not cfg['git_root']:
+            cfg['git_root'] = cleaned[0]
+        order = body.get('tool_order', public['tool_order'])
+        if not isinstance(order, list) or not order or any(t not in TOOL_ORDER for t in order):
+            raise ValueError('请检查 AI 工具优先级。')
+        cfg['tool_order'] = list(dict.fromkeys(order))
 
         if any(cfg['zentao_' + field] != public['zentao_' + field] for field in ('url', 'account')):
             if public['zentao_url'] and any(w['tasks'] for w in store.read().values()):

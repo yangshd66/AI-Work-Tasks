@@ -437,9 +437,13 @@ class Workspace:
             project = field(body, 'project', 200)
             if not project:
                 raise ValueError('请填写项目名称。')
-            zt = field(body, 'zentao_id', 32)
+            zt = field(body, 'zentao_id', 200)
+            # Accept pasted ZenTao links such as .../project-task-831-unclosed.html.
+            link = re.search(r'project(?:-task)?-(\d+)', zt)
+            if link:
+                zt = link.group(1)
             if zt and not zt.isdigit():
-                raise ValueError('请填写禅道项目编号。')
+                raise ValueError('请填写禅道项目编号，或直接粘贴禅道项目链接。')
             # Two-level structure: a main project (e.g. Gridview / SACP / Fabricview)
             # owns sub projects (e.g. "SACP 智算一体化 2.3"). Sub projects carry the
             # zentao binding; main projects are local-only containers.

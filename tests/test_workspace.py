@@ -215,6 +215,21 @@ class WorkspaceTests(unittest.TestCase):
         sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7')['id']
         task = self.call('save', name='子项目任务', profile_id=sub)['task']
         self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
+        # A pasted ZenTao project link is reduced to its numeric id.
+        linked = self.call('profile-save', project='链接子项', parent_id=main,
+                           zentao_id='http://hpczentao.sugon.com/project-task-831-unclosed.html')
+        self.assertEqual(self.ws.read()['profiles'][linked['id']]['zentao_id'], '831')
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='坏链接', parent_id=main, zentao_id='not-a-project')
+        # Multiple code roots and the AI tool preference are device-level settings.
+        roots = self.call('connections-save', git_roots=[str(self.root), str(self.root.parent)],
+                          tool_order=['cursor', 'codex'])['settings']
+        self.assertEqual((roots['git_roots'], roots['git_root'], roots['tool_order']),
+                         ([str(self.root), str(self.root.parent)], str(self.root), ['cursor', 'codex']))
+        with self.assertRaises(ValueError):
+            self.call('connections-save', git_roots=['/definitely/not/here'])
+        with self.assertRaises(ValueError):
+            self.call('connections-save', tool_order=['nonsense'])
 
     def test_project_inheritance_and_weekly_hours(self):
         with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):

@@ -16,11 +16,28 @@ const roles = {
 const stages = {product:'需求', ui:'设计', dev:'研发', qa:'测试', release:'待发布', done:'已发布'};
 const statusNames = {wait:'未开始', doing:'进行中', pause:'已暂停', done:'已完成', closed:'已关闭', cancel:'已取消'};
 const tools = {codex:'Codex 桌面端', cli:'Codex CLI', cursor:'Cursor', copy:'仅复制提示词'};
+/* AI tool preference: personal config order, first wins. Projects/tasks may still override. */
+function toolOrder() {
+  const order = state.connections?.tool_order || [];
+  return [...order.filter(t => tools[t]), ...Object.keys(tools).filter(t => !order.includes(t))];
+}
+function defaultTool() { return state.defaults.tool || toolOrder()[0]; }
+function toolChoices(base) {
+  // Ordered by preference so the first real option after "inherit" is the preferred one.
+  const inherit = base ? {'':'沿用 · '+tools[base]} : {};
+  return {...inherit, ...Object.fromEntries(toolOrder().map(t=>[t,tools[t]]))};
+}
+/* Known code roots for dropdowns: personal roots plus their immediate sub-folders (common repo layout). */
+function knownPaths() {
+  const roots = state.connections?.git_roots || (state.connections?.git_root ? [state.connections.git_root] : []);
+  return roots;
+}
 const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置'};
 const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
   arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6',
+  'arrow-up':'M12 20V4m-6 6 6-6 6 6', 'arrow-down':'M12 4v16m-6-6 6 6 6-6',
   chevron:'m9 6 6 6-6 6', switch:'m7 9 5-5 5 5m0 6-5 5-5-5',
   search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5',
   tasks:'M4 5a2 2 0 0 1 2-2h12q2 0 2 2v14q0 2-2 2H6q-2 0-2-2ZM7 9l1.5 1.5L11 7m2 2h4M7 15h10',
@@ -290,10 +307,12 @@ function dateLabel(day) {
   const d = new Date(day + 'T00:00:00');
   return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
 }
+const pad2 = n => String(n).padStart(2, '0');
+const localDay = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 function shiftDay(day, offset) {
   const d = new Date(day + 'T00:00:00');
   d.setDate(d.getDate() + offset);
-  return d.toISOString().slice(0, 10);
+  return localDay(d);  // toISOString() would shift to the previous day in GMT+8.
 }
 /* 近 7 天工时柱状图：全部为零时给出空态 */
 function weekBars(hours, days) {
@@ -581,7 +600,9 @@ function requirement(t) {
     ${resources(t)}</div></details>`;
 }
 function folderField(name, label, value, placeholder) {
-  return `<div class="folder-field">${input(name, label, value, placeholder, 'maxlength="2000"')}
+  const known = knownPaths();
+  const list = known.length ? `<datalist id="paths-${name}">${known.map(p=>`<option value="${h(p)}">`).join('')}</datalist>` : '';
+  return `<div class="folder-field">${input(name, label, value, placeholder || '下拉选择已配置的代码目录，或粘贴路径', `maxlength="2000"${known.length?' list="paths-'+name+'"':''}`)}${list}
     ${mini('folder','选择目录','folder',data(name))}</div>`;
 }
 function toolHint(tool) {
@@ -785,8 +806,9 @@ function showSettings() {
     ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
     ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
     <section class="settings stack"><h2>本机 Git${mark(!c.git_root)}</h2>
-      <p>影响每日工时的 Git 提交归集。代码目录选多个仓库所在的父目录，偶尔支援其他定制版本时在项目或任务里单独指定分支即可。</p>
-      ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
+      <p>影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
+      <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
+        ${button('nav','去登记目录','arrow','text',data('defaults'))}</div>
       <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
     <section class="settings stack"><h2>飞书发布</h2>
       ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
@@ -1197,7 +1219,7 @@ async function dispatch(b) {
       break;
     case 'receive-preview': await receiveHandoff(); break;
     case 'folder': {
-      const field = b.closest('.folder-field').querySelector('input');
+      const field = b.dataset.target ? $(`[name="${b.dataset.target}"]`) : b.closest('.folder-field').querySelector('input');
       const result = await request('/api/work-tasks/choose-directory',{start:field.value || (id==='local_path'?state.connections.git_root:'')});
       if (result.path) {
         field.value=result.path;
@@ -1208,8 +1230,9 @@ async function dispatch(b) {
     case 'branches': await branches(b.closest('form')); break;
     case 'defaults-save':
     case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
-    case 'profile': case 'profile-save': case 'profile-delete':
+    case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
+    case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
       await projectAction(action,id); break;
     case 'skill-scope': scope=id || ''; showSkills(); break;
     case 'skill': editSkill(id); break;
@@ -1278,6 +1301,11 @@ async function upload(files) {
   }
   notice(`已添加 ${files.length} 个附件。`);
 }
+document.addEventListener('keydown',event=>{
+  if (event.key!=='Enter' && event.key!==' ') return;
+  const row=event.target.closest('.sub-project[data-action]');
+  if (row && event.target===row) { event.preventDefault(); row.click(); }
+});
 document.addEventListener('click',event=>{
   const b=event.target.closest('[data-action], [data-role]');
   if (!b || b.disabled || busy) return;
@@ -1320,7 +1348,7 @@ document.addEventListener('input',event=>{
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
   if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo'].includes(el.name)) updateContext(el.name==='profile_id');
-  if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || state.defaults.tool || 'codex');
+  if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || defaultTool());
   if (el.id==='week-filter') projectRows(el.value);
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
