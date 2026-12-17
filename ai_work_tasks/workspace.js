@@ -11,12 +11,14 @@ const roles = {
   ui: ['UI', '梳理页面交互\n关联 Figma 设计稿', '生成设计提示', 'pen'],
   dev: ['研发', '配置代码仓库\n让 AI 协助开发和自测', 'AI 开发', 'code'],
   qa: ['测试', '生成测试用例\n执行验收并反馈问题', '生成用例', 'test'],
+  admin: ['管理员', '维护公司连接与项目周期\n查看整体进度', '进入管理', 'settings'],
 };
 const stages = {product:'需求', ui:'设计', dev:'研发', qa:'测试', release:'待发布', done:'已发布'};
 const statusNames = {wait:'未开始', doing:'进行中', pause:'已暂停', done:'已完成', closed:'已关闭', cancel:'已取消'};
 const tools = {codex:'Codex 桌面端', cli:'Codex CLI', cursor:'Cursor', copy:'仅复制提示词'};
-const pages = {tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置'};
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', company:'公司设置', overview:'项目总览', users:'用户管理', account:'账号安全'};
 const icons = {
+  home:'M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10',
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
   arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6',
   chevron:'m9 6 6 6-6 6', switch:'m7 9 5-5 5 5m0 6-5 5-5-5',
@@ -30,6 +32,8 @@ const icons = {
   sync:'M20 10a8 8 0 0 0-14-4L4 9m0-5v5h5m-5 5a8 8 0 0 0 14 4l2-3m-5 0h5v5',
   enter:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
   laptop:'M4 5h16v12H4ZM2 20h20', link:'M9 15l6-6m-3-3 2-2a4.24 4.24 0 0 1 6 6l-3 3m-5 5-2 2a4.24 4.24 0 0 1-6-6l3-3',
+  eye:'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
+  eyeOff:'M3 3l18 18M10.6 5.3A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 3.9M6.6 6.6C3.8 8.6 2 12 2 12s4 7 10 7a9.7 9.7 0 0 0 4.3-1M9.9 9.9a3 3 0 0 0 4.2 4.2',
   ai:'M10 3c1 6 2 8 8 9-6 1-7 3-8 9-1-6-2-8-8-9 6-1 7-3 8-9Zm8 0v5m-2.5-2.5h5M19 16v4m-2-2h4',
   code:'m7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18',
   notes:'M5 3h10l4 4v14H5ZM8 11h8m-8 4h5M14 3v5h5',
@@ -41,10 +45,23 @@ const icons = {
   file:'m17 8-8 8a2 2 0 0 1-3-3l9-9a4 4 0 0 1 6 6L11 20a6 6 0 0 1-9-8l9-9',
   copy:'M9 8h11v13H9ZM5 16H3V3h11v2', box:'M3 7l9-5 9 5v10l-9 5-9-5Zm0 0 9 5 9-5m-9 5v10',
 };
+const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
+  <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="74" cy="57" r="40" fill="var(--soft)" stroke="none"/>
+    <circle cx="74" cy="57" r="33" fill="white"/>
+    <circle cx="74" cy="57" r="33" stroke-dasharray="3 4"/>
+    <circle cx="74" cy="57" r="5" fill="currentColor" stroke="none"/>
+    <path d="M74 34v12M74 68v12M51 57h12M85 57h12"/>
+    <path d="M59 42l8 8M81 64l8 8M89 42l-8 8M67 64l-8 8" opacity=".55"/>
+    <rect x="98" y="70" width="26" height="30" rx="4" fill="white"/>
+    <path d="M103 78h16M103 84h16M103 90h10" opacity=".7"/>
+    <path d="m96 96-4 10 9-3Z" fill="currentColor" stroke="none"/>
+  </g>
+</svg>`;
 function icon(name) {
   return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>`;
 }
-const art = name => `<svg class="art" aria-hidden="true"><use href="#${name}"/></svg>`;
+const art = name => name === 'admin' ? adminArt : `<svg class="art" aria-hidden="true"><use href="#${name}"/></svg>`;
 const brand = `<div class="brand">${art('mark')}AI Work</div>`;
 function button(action, text, symbol='', style='', attrs='') {
   return `<button type="button" class="${style}" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ''}${h(text)}</button>`;
@@ -55,6 +72,10 @@ const options = (items, value) => Object.entries(items).map(([id, text]) =>
   `<option value="${h(id)}" ${id === value ? 'selected' : ''}>${h(text)}</option>`).join('');
 const input = (name, label, value, placeholder='', attrs='') =>
   `<label>${label}<input name="${name}" value="${h(value)}" placeholder="${h(placeholder)}" ${attrs}></label>`;
+// Password field with a show/hide toggle. The toggle is a <span> (not a button) so it never submits the form.
+const passwordInput = (name, label, placeholder='', attrs='') =>
+  `<label>${label}<span class="pw-field"><input name="${name}" type="password" placeholder="${h(placeholder)}" ${attrs}>
+    <span class="pw-eye" data-pw-toggle="${name}" role="button" tabindex="0" aria-label="显示密码" aria-pressed="false" title="显示/隐藏密码">${icon('eye')}</span></span></label>`;
 const area = (name, label, value, placeholder, rows=3, max=8000) =>
   `<label>${label}<textarea name="${name}" rows="${rows}" maxlength="${max}" placeholder="${h(placeholder)}">${h(value)}</textarea></label>`;
 const select = (name, label, items, selected) =>
@@ -68,18 +89,50 @@ const search = placeholder => `<label class="search">${icon('search')}<input typ
 let state, task, library, selectedRole, preview, page='tasks', tab='', query='', filter='', project='', scope='';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
 let rowLimit=80, searchTimer;
+const themes = [['mint','薄荷'],['violet','霓虹'],['aurora','极光']];
+const themeNow = () => themes.some(([id]) => id === document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'mint';
+function applyTheme(id) {
+  if (!themes.some(([key]) => key === id)) return;
+  if (id === 'mint') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = id;
+  try { localStorage.setItem('aiwork.theme', id); } catch (error) {}
+  $$('[data-action=theme]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.id === id)));
+}
+try { applyTheme(localStorage.getItem('aiwork.theme')); } catch (error) {}
+/* 智能流程：草稿生成与审核只发生在当前页面会话内，改动内容后必须重新审核 */
+let draftState = { generated:false, reviewed:false, text:'' };
+const flowSteps = [
+  ['sync','自动同步','从禅道拉取任务与工时'],
+  ['ai','生成草稿','汇总今日工时与任务进展'],
+  ['review','人工审核','逐行确认或修改内容'],
+  ['publish','飞书发布','卡片消息发送到群'],
+];
 const currentRole = () => state.role;
 const isList = () => ['tasks','archive'].includes(page);
 const isMine = stage => stage === currentRole() || (stage === 'release' && currentRole() === 'qa');
 const ref = () => ({key:task?.key || '', revision:task?.revision || ''});
 const formData = form => Object.fromEntries(new FormData(form));
 const workURL = '/api/workspace/';
+let board = null, overview = null;
+async function loadBoard() {
+  board = await post('pipeline-state');
+  return board;
+}
+async function loadOverview() {
+  overview = await post('admin-overview');
+  return overview;
+}
 async function request(url, payload) {
   const config = payload === undefined ? {} : {
     method:'POST', body:payload instanceof File ? payload : JSON.stringify(payload),
     headers:{'X-Notebook-Token':state.token, 'Content-Type':payload instanceof File ? 'application/octet-stream' : 'application/json'},
   };
   const response = await fetch(url, config);
+  if (response.status === 401) {
+    // Session expired or role not permitted: back to the login screen.
+    location.href = '/workspace';
+    await new Promise(() => {});
+  }
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || '操作未完成，请重试。');
   return result;
@@ -129,11 +182,24 @@ function rolePicker() {
     <header>${brand}<span class="local">${icon('laptop')}本地工作区</span></header>
     <main>
       <h1>选择你的工作角色</h1>
-      <p>工作台将按角色展示任务和 Skills，你可以随时切换。</p>
-      <div class="choices">${Object.entries(roles).map(([id, [name, sub]]) =>
+      <p>执行角色按阶段推进任务；管理员负责项目、周期和公司配置，不参与具体开发。</p>
+      <div class="choices">${Object.entries(roles).filter(([id]) => id !== 'admin').map(([id, [name, sub]]) =>
         `<button type="button" data-role="${id}" class="choice ${id}" aria-pressed="${id === selectedRole}">
           <i>${icon('check')}</i>${art(id)}<strong>${name}</strong><span>${sub}</span>
         </button>`).join('')}</div>
+      <div class="admin-zone ${selectedRole === 'admin' ? 'picked' : ''}">
+        <button type="button" data-role="admin" class="choice admin" aria-pressed="${selectedRole === 'admin'}">
+          <i>${icon('check')}</i>${art('admin')}<strong>管理员</strong>
+          <span>${roles.admin[1]}</span>
+        </button>
+        <div class="admin-note">
+          <h3>管理视角包含</h3>
+          <ul><li>项目总览：周期、进度、逾期与工时预算</li>
+          <li>项目与需求：建立项目、维护需求池</li>
+          <li>公司设置：禅道 / GitLab 地址与凭据</li></ul>
+          <small>不包含：个人任务、每日工时、开发配置</small>
+        </div>
+      </div>
       <div class="actions">${currentRole() ? button('cancel-role','取消','','quiet') : ''}
         <button type="button" class="primary enter" data-action="choose-role" ${selectedRole ? '' : 'disabled'}>进入工作台 ${icon('arrow')}</button>
       </div>
@@ -149,30 +215,51 @@ function shell() {
     class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
   const list = isList();
   const headerActions = {
+    home:button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
     archive:button('nav','我的任务','back','',data('tasks')),
     profiles:button('profile','新建项目','plus','primary'),
     defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
-    settings:button('connections-save','保存设置','check','primary'),
+    settings:button('connections-save',currentRole() === 'admin' ? '保存设置' : '保存凭据','check','primary'),
+    company:button('connections-save','保存公司设置','check','primary'),
+    overview:button('admin-import','从禅道导入','enter','quiet') + button('admin-refresh','刷新总览','sync','quiet'),
+    users:button('admin-users-refresh','刷新','sync','quiet'),
+    account:'',
   };
   app.innerHTML = `<div class="shell"><aside>${brand}
-    <nav>
+    ${role === 'admin' ? `<nav>
+      <small>管理视角</small>
+      ${nav('overview','tasks')}
+      ${nav('profiles','folder')}
+      ${nav('users','settings')}
+      ${nav('company','link')}
+      ${nav('home','home')}
+      <small>个人</small>
+      ${nav('account','pen')}
+    </nav>` : `<nav>
       <small>工作台</small>
+      ${nav('home','home')}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('profiles','folder')}
       <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}每日工时</a>
       ${nav('archive','archive')}
       <small>工作空间</small>
       ${nav('defaults','code') + nav('skills','books')}
-    </nav>
+    </nav>`}
     <div class="bottom">${nav('settings','settings')}
-      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="切换角色">
+      <div class="theme-picker" role="group" aria-label="主题">${themes.map(([id, name]) =>
+        `<button type="button" class="theme-dot ${id}" data-action="theme" ${data(id)} title="${name}主题" aria-label="${name}主题" aria-pressed="${themeNow() === id}"><i></i></button>`).join('')}</div>
+      <button type="button" class="text install-app" data-install-app hidden title="安装到桌面 / 手机，像 App 一样使用">${icon('laptop')}</button>
+      ${state.user ? `<div class="who ${role}" title="${h(state.user.account)}">
+        <i>${icon(roles[role][3])}</i><span><strong>${h(state.user.name)}</strong><small>${roles[role][0]} · ${h(state.user.account)}</small></span>
+        <button type="button" class="text logout" data-action="logout" title="退出登录">${icon('switch')}</button>
+      </div>` : `<button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="切换角色">
         <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>切换角色</small></span>${icon('switch')}
-      </button>
+      </button>`}
     </div>
   </aside>
-  <main><header class="page-head"><h1>${pages[page]}</h1><div class="actions">${headerActions[page]}</div></header>
+  <main><header class="page-head"><h1>${pages[page]}</h1><div class="actions">${headerActions[page] || ''}</div></header>
   <div id="content" class="${list ? 'split' : 'scroll'}"></div></main></div>`;
 }
 function resetFilters() {
@@ -182,6 +269,10 @@ function resetFilters() {
 async function navigate(next, key='', creating=false) {
   clearTimeout(searchTimer);
   generation++;
+  // Login mode: roles are bound to the account; the role picker is disabled.
+  if (state.user && (next === 'roles' || !next)) {
+    next = state.role === 'admin' ? 'overview' : 'tasks';
+  }
   if (page !== next) resetFilters();
   page = next;
   task = null;
@@ -189,18 +280,166 @@ async function navigate(next, key='', creating=false) {
   shell();
   if (!currentRole() || page === 'roles') return;
   if (creating) return;
-  if (isList()) return showList(key);
+  if (page === 'home') {
+    $('#content').innerHTML = `<div class="page">${skeletonCards}</div>`;
+    await loadBoard().then(showHome).catch(error => {
+      console.error(error);
+      if (page === 'home') $('#content').innerHTML = blank('看板读取失败', error.message, button('retry','重新读取','sync'));
+    });
+    return;
+  }
+  if (isList()) {
+    $('#content').innerHTML = `<section class="list">${listControls()}<div id="rows">${skeleton(6)}</div></section><section id="detail">${skeleton(5)}</section>`;
+    return showList(key);
+  }
+  if (page === 'company') return showCompany();
+  if (page === 'users') return showUsers();
+  if (page === 'overview') {
+    $('#content').innerHTML = `<div class="page">${skeletonCards}</div>`;
+    await loadOverview().then(showOverview).catch(error => {
+      if (page === 'overview') $('#content').innerHTML = blank('总览读取失败', error.message, button('admin-refresh','重新读取','sync'));
+    });
+    return;
+  }
   if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return showProfiles();
   if (page === 'settings') return showSettings();
+  if (page === 'account') return showAccount();
   if (page === 'skills') {
-    $('#content').innerHTML = '<div class="blank">正在读取规范…</div>';
+    $('#content').innerHTML = `<div class="page">${skeletonCards}</div>`;
     await readLibrary();
     if (page === 'skills') showSkills();
   }
 }
 function stageTag(stage) {
   return `<span class="tag ${stage}">${stages[stage]}</span>`;
+}
+function greeting() {
+  const hour = new Date().getHours();
+  return hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+}
+function dateLabel(day) {
+  const d = new Date(day + 'T00:00:00');
+  return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
+}
+function shiftDay(day, offset) {
+  const d = new Date(day + 'T00:00:00');
+  d.setDate(d.getDate() + offset);
+  return d.toISOString().slice(0, 10);
+}
+/* 近 7 天工时柱状图：全部为零时给出空态，而不是画一条看不见的线 */
+function weekBars(hours, days) {
+  const values = days.map(d => hours[d] || 0);
+  if (!values.some(Boolean)) {
+    return `<div class="chart-empty"><strong>本周还没有工时记录</strong><span>填写每日工时后，这里会显示每天投入的小时数。</span>
+      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}去填写工时</a></div>`;
+  }
+  const width = 620, height = 196, top = 24, bottom = 28, left = 34, right = 8;
+  const peak = Math.max(...values), max = Math.max(Math.ceil(peak / 2) * 2, 4);
+  const plotH = height - top - bottom, slot = (width - left - right) / days.length, barW = Math.min(36, slot * 0.5);
+  const y = value => top + plotH - value / max * plotH;
+  const grid = [0, max / 2, max].map(t =>
+    `<line class="grid" x1="${left}" x2="${width - right}" y1="${y(t)}" y2="${y(t)}"/><text class="tick" x="${left - 8}" y="${y(t) + 4}" text-anchor="end">${t}h</text>`).join('');
+  const bars = days.map((day, i) => {
+    const value = values[i], x = left + i * slot + (slot - barW) / 2, weekday = new Date(day + 'T00:00:00').getDay();
+    const today = day === state.today;
+    return `<g class="bar${weekday === 0 || weekday === 6 ? ' weekend' : ''}${today ? ' today' : ''}">
+      <rect x="${x.toFixed(1)}" y="${(y(value) - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(top + plotH - y(value) + 2, 4).toFixed(1)}" rx="5" fill="url(#bar-fill)"/>
+      ${value ? `<text class="value" x="${(x + barW / 2).toFixed(1)}" y="${(y(value) - 8).toFixed(1)}" text-anchor="middle">${value}</text>` : ''}
+      <text class="tick" x="${(x + barW / 2).toFixed(1)}" y="${height - 8}" text-anchor="middle">${today ? '今天' : '周' + '日一二三四五六'[weekday]}</text></g>`;
+  }).join('');
+  return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="近 7 天工时柱状图">
+    <defs><linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent-2)"/></linearGradient></defs>
+    ${grid}${bars}</svg>`;
+}
+const stageColors = {product:'var(--role-product)', ui:'var(--role-ui)', dev:'var(--role-dev)', qa:'var(--role-qa)', release:'#e0993a', done:'#6c7bd9'};
+function stageDonut(rows) {
+  const counts = {};
+  for (const row of rows) counts[row.stage] = (counts[row.stage] || 0) + 1;
+  const total = rows.length, radius = 46, circle = 2 * Math.PI * radius;
+  let offset = 0;
+  const arcs = Object.keys(stages).map(stage => {
+    const share = total ? (counts[stage] || 0) / total : 0;
+    const arc = share ? `<circle r="${radius}" cx="64" cy="64" fill="none" stroke="${stageColors[stage]}" stroke-width="12" stroke-linecap="butt"
+      stroke-dasharray="${Math.max(share * circle - 2, 0.5).toFixed(2)} ${(circle - share * circle + 2).toFixed(2)}" stroke-dashoffset="${(-offset * circle).toFixed(2)}" transform="rotate(-90 64 64)"/>` : '';
+    offset += share;
+    return arc;
+  }).join('');
+  return `<div class="donut-wrap"><svg class="donut" viewBox="0 0 128 128" role="img" aria-label="任务阶段分布">
+      <circle r="${radius}" cx="64" cy="64" fill="none" stroke="var(--line)" stroke-width="12"/>${arcs}
+      <text class="donut-total" x="64" y="63" text-anchor="middle">${total}</text><text class="donut-label" x="64" y="80" text-anchor="middle">项任务</text></svg>
+    <ul class="legend">${Object.keys(stages).map(stage => `<li><i style="background:${stageColors[stage]}"></i><span>${stages[stage]}</span>
+      <b>${counts[stage] || 0}</b><small>${total ? Math.round((counts[stage] || 0) / total * 100) : 0}%</small></li>`).join('')}</ul></div>`;
+}
+function todoList(rows) {
+  const mine = rows.filter(row => isMine(row.stage) && !['done','closed','cancel'].includes(row.status)).slice(0, 6);
+  if (!mine.length) return '<p class="empty-line">当前阶段没有待你处理的任务。</p>';
+  return `<ul class="todo-list">${mine.map(row => `<li><button type="button" class="todo-row" data-action="nav" data-id="tasks" data-key="${h(row.key)}">
+    ${stageTag(row.stage)}<span class="clip">${h(row.name)}</span><small>${h(statusNames[row.status] || '未开始')}</small></button></li>`).join('')}</ul>`;
+}
+function flowDone(history) {
+  const done = new Set(history.filter(item => item.time.slice(0, 10) === state.today).map(item => item.step));
+  if (draftState.generated) done.add('ai');
+  if (draftState.reviewed) done.add('review');
+  return done;
+}
+function stepper(done) {
+  const now = flowSteps.find(([id]) => !done.has(id));
+  return `<ol class="stepper">${flowSteps.map(([id, name, desc], i) => `
+    <li class="${done.has(id) ? 'done' : now && now[0] === id ? 'now' : ''}"><i>${done.has(id) ? icon('check') : i + 1}</i>
+      <div><strong>${name}</strong><small>${desc}</small></div></li>`).join('')}</ol>`;
+}
+function flowTimeline(history) {
+  const names = {sync:'同步禅道', ai:'生成草稿', review:'人工审核', publish:'飞书发布'};
+  if (!history.length) return '<p class="empty-line">今天还没有流程记录。同步禅道或生成草稿后，这里会显示动态。</p>';
+  return `<ul class="timeline">${history.map(item => `<li class="step-${['sync','ai','review','publish'].includes(item.step) ? item.step : 'sync'}">
+    <strong>${names[item.step] || '流程'}</strong><small>${h(item.time.slice(5, 16).replace('T', ' '))}</small><div>${h(item.text)}</div></li>`).join('')}</ul>`;
+}
+function showHome() {
+  const rows = board.tasks.rows, hours = board.tasks.hours;
+  const days = Array.from({length: 7}, (_, i) => shiftDay(state.today, i - 6));
+  const sum = list => Math.round(list.reduce((total, d) => total + (hours[d] || 0), 0) * 10) / 10;
+  const weekHours = sum(days), lastWeek = sum(days.map(d => shiftDay(d, -7))), todayHours = hours[state.today] || 0;
+  const trend = !lastWeek ? (weekHours ? '上周无记录' : '') : Math.abs(weekHours - lastWeek) < 0.05 ? '与上周持平'
+    : `较上周${weekHours > lastWeek ? '+' : '-'}${Math.round(Math.abs(weekHours - lastWeek) / lastWeek * 100)}%`;
+  const counts = board.counts || {}, history = board.history;
+  const month = state.today.slice(0, 7);
+  const metrics = [
+    ['tasks','进行中任务', counts.active ?? rows.length, `${rows.filter(r => isMine(r.stage)).length} 项在${roles[currentRole()][0]}阶段`, 'tasks'],
+    ['hours','本周工时', weekHours ? weekHours + 'h' : '0h', `今天 ${todayHours}h · ${trend}`, 'clock'],
+    ['wait','待发布任务', rows.filter(r => r.stage === 'release').length, `${counts.review || 0} 项待审核`, 'box'],
+    ['done','已发布任务', counts.released ?? 0, `本月发布 ${history.filter(h => h.step === 'publish' && h.time.startsWith(month)).length} 次`, 'check'],
+  ];
+  const done = flowDone(history), canPublish = board.webhook;
+  $('#content').innerHTML = `<div class="page home-page">
+    <section class="hero"><div><p class="eyebrow">${dateLabel(state.today)} · ${roles[currentRole()][0]}视角</p>
+      <h2>${greeting()}，今天有 ${rows.filter(r => isMine(r.stage)).length} 项任务等你推进</h2>
+      <p>${canPublish ? '飞书已连接，审核通过的内容可以直接发布到群。' : '尚未配置飞书，发布前请先在连接设置里填写机器人地址。'}</p></div>
+      <div class="actions">${button('draft','生成今日草稿','ai','primary')}${button('nav','我的任务','tasks','quiet',data('tasks'))}</div></section>
+    <section class="metrics-grid">${metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
+      <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join('')}</section>
+    <div class="home-grid">
+      <section class="tile"><div class="between"><h3>工时趋势 · 近 7 天</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
+      <section class="tile"><div class="between"><h3>阶段分布</h3><small>${rows.length} 项任务</small></div>${stageDonut(rows)}</section>
+    </div>
+    <section class="tile"><div class="between"><h3>智能流程</h3><span class="flow-state ${canPublish ? 'enabled' : ''}">${canPublish ? '飞书已连接' : '飞书未配置'}</span></div>
+      ${stepper(done)}
+      <div class="flow-workbench">
+        <div class="stack small-gap">
+          <label>日报草稿（审核后发布）
+            <textarea id="publish-lines" rows="7" maxlength="8000" placeholder="点击「生成今日草稿」，系统会按今天的工时和任务进展整理出草稿；也可以直接手动输入，每行一条。">${h(draftState.text)}</textarea></label>
+          <label class="review-box"><input type="checkbox" id="review-check">我已逐行审核以上内容，确认可以发布到飞书</label>
+          <div class="inline">
+            <button type="button" id="publish-btn" class="primary" data-action="publish-feishu" disabled>发布到飞书</button>
+            ${button('draft','重新生成草稿','ai','quiet')}
+            ${canPublish ? '' : button('nav','配置飞书 Webhook','settings','',data('settings'))}
+          </div>
+          <p class="hint">草稿由本机数据整理生成，不经过外部模型；发布记录保留在本机。</p>
+        </div>
+        <div><h3>今日动态</h3>${flowTimeline(history.filter(item => item.time.slice(0, 10) === state.today).slice(0, 8))}</div>
+      </div></section>
+    <section class="tile"><div class="between"><h3>待我处理</h3>${button('nav','查看全部','tasks','text',data('tasks'))}</div>${todoList(rows)}</section>
+  </div>`;
 }
 function filtered() {
   const needle = query.toLowerCase().trim();
@@ -223,7 +462,8 @@ function listControls() {
 function refreshList() {
   if (!$('#rows')) return;
   const rows = filtered();
-  $('#task-count').textContent = state.tasks.filter(t => !t.archived).length || '';
+  const badge = $('#task-count');
+  if (badge) badge.textContent = state.tasks.filter(t => !t.archived).length || '';
   const node = $('#rows');
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
@@ -280,8 +520,8 @@ async function openTask(key,profile_id='',story_id='') {
   markDirty(false);
   task = null;
   tab = '';
-  if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
-  $('#detail').innerHTML = '<div class="blank">正在读取任务…</div>';
+  if (!$('#detail')) $('#content').innerHTML = `<section id="detail" class="full">${skeleton(5)}</section>`;
+  else $('#detail').innerHTML = skeleton(5);
   const result = key ? await post('detail',{key}) : {task:{
     key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
   }};
@@ -295,8 +535,9 @@ async function openTask(key,profile_id='',story_id='') {
 
 function pipeline(stage) {
   const keys = Object.keys(stages);
+  const owners = {product:'产品', ui:'UI', dev:'研发', qa:'测试', release:'测试', done:'已完成'};
   return `<div class="pipeline">${keys.map((key, i) => `<span class="${key === stage ? 'now' : i < keys.indexOf(stage) ? 'past' : ''}">
-    <i>${i < keys.indexOf(stage) ? icon('check') : i+1}</i>${stages[key]}</span>`).join('')}</div>`;
+    <i>${i < keys.indexOf(stage) ? icon('check') : i+1}</i><b>${stages[key]}</b>${key === stage ? '<em>当前</em>' : `<small>${owners[key]}</small>`}</span>`).join('')}</div>`;
 }
 function resourceRow(label='', value='') {
   return `<div class="resource inline"><input class="res-name" aria-label="资料名称" placeholder="资料名称" list="labels" maxlength="60" value="${h(label)}">
@@ -348,7 +589,7 @@ function toolHint(tool) {
 function skillChecks(t) {
   const ids = t.skills[currentRole()] || [];
   if (!library || library.role !== currentRole()) {
-    return '<p>正在读取当前角色的 Skills…</p>';
+    return '<p>正在读取当前角色的 Skills。</p>';
   }
   if (library.error) return `<p class="warning">${h(library.error)}</p>`;
   const missing = ids.filter(id=>!library.skills.some(s=>s.id === id));
@@ -357,6 +598,9 @@ function skillChecks(t) {
     <span>${h(s.name)}</span></label>`).join('') || '<p>前往 Skills 仓库添加当前角色的规范。</p>'}
     ${missing.length ? '<p class="warning">部分规范已被移除，保存后将取消关联。</p>' : ''}`;
 }
+const skeleton = rows => `<div class="skeleton" aria-hidden="true">${Array.from({length:rows}, (_,i) =>
+  `<div class="bone ${i===0?'title':i%3===1?'w40':'w70'}"></div>`).join('')}</div>`;
+const skeletonCards = `<div class="skeleton" aria-hidden="true">${'<div class="card"></div>'.repeat(6)}</div>`;
 async function readLibrary() {
   const role = currentRole();
   try {
@@ -524,6 +768,172 @@ function cards() {
   }).join('') || (query || scope ? '<p>没有匹配的记录。</p>' :
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
+function showCompany() {
+  const c = state.connections;
+  const service = (key, title, field, label, known) => `<section class="settings stack">
+    <div class="between"><h2>${title}</h2>${button('test','测试连接','link','',data(key))}</div>
+    <div class="grid">${input(key+'_url',key==='zentao'?'站点地址（全员固定）':'站点根地址（全员固定）',c[key+'_url'],'https://…')}
+      ${input(key+'_account','登录账号',c[key+'_account'],'填写账号','autocomplete="off"')}</div>
+    ${key==='zentao' ? '<p class="hint">可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。</p>' : ''}
+    ${input(field,label,'',known?'已配置，留空保留凭据':'保存在本机系统凭据库','type="password" autocomplete="new-password"')}
+    ${c[key+'_stored'] ? `<label class="tick"><input name="clear_${key}" type="checkbox">移除已保存的系统凭据</label>`:''}
+    </section>`;
+  $('#content').innerHTML = `<form id="settings" class="page settings-page">
+    <section class="settings stack"><h2>公司固定连接</h2>
+      <p>这里维护全公司共用的站点地址与账号。普通角色在「连接设置」里只能查看地址、更新自己的凭据，改不了地址。</p></section>
+    ${service('zentao','禅道','zentao_password','登录密码',c.has_password)}
+    ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token)}
+    <section class="settings stack"><h2>代码与提交身份（全员默认）</h2>
+    ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
+    <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+    <section class="settings stack"><h2>飞书发布</h2>
+    ${input('feishu_webhook','飞书自定义机器人 Webhook','','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
+    <p class="hint">在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。仅保存在本机，发布前仍需人工确认。</p></section>
+    <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存公司设置','check','primary')}</div></form>`;
+}
+function showOverview() {
+  if (!overview) return;
+  const today = overview.today;
+  const projects = overview.projects, tasks = overview.tasks, flow = overview.flow || [];
+  const stageOrder = Object.keys(stages);
+  const flowDots = counts => stageOrder.map(stage =>
+    `<span class="ov-dot ${stage}" title="${stages[stage]} ${counts[stage] || 0}">${counts[stage] || 0}</span>`).join('');
+  const laneCell = (lane, stage) => {
+    const cards = lane[stage] || [];
+    if (!cards.length) return `<td class="lane-cell" data-stage="${stage}"></td>`;
+    return `<td class="lane-cell" data-stage="${stage}">${cards.map(card => `
+      <button type="button" class="lane-card ${stage}" data-action="flow-open" ${data(card.key)}
+        title="${h(card.name)} · ${stages[stage]}${card.deadline ? ' · 截止 ' + card.deadline : ''}">
+        <span class="lane-name">${h(card.name)}</span>
+        <small>${card.deadline ? '截 ' + h(card.deadline.slice(5)) : card.age !== null && card.age !== undefined ? h(card.age) + ' 天未动' : ''}</small>
+      </button>`).join('')}</td>`;
+  };
+  const swimlane = row => `<div class="swim-row">
+      <div class="swim-head"><strong>${h(row.name)}</strong>
+        <small>${row.overdue ? '<b class="ov-flag">已逾期</b>' : row.end ? '至 ' + h(row.end) : '周期未定'}</small>
+        ${row.stuck ? `<span class="stuck-tag" title="卡点：${h(row.stuck.name)}（${stages[row.stuck.stage] || row.stuck.stage}${row.stuck.age !== null && row.stuck.age !== undefined && row.stuck.age !== undefined ? ' · ' + row.stuck.age + ' 天' : ''}${row.stuck.deadline ? ' · 截止 ' + h(row.stuck.deadline) : ''}）">卡点 ${h(row.stuck.name)}</span>` : ''}
+      </div>
+      <div class="swim-lanes">${stageOrder.map(stage => `
+        <div class="swim-cell" data-stage="${stage}">
+          ${(row.lanes[stage] || []).map(card => `
+            <button type="button" class="lane-card ${stage} ${row.stuck && row.stuck.key === card.key ? 'stuck' : ''}" data-action="flow-open" ${data(card.key)}
+              title="${h(card.name)} · ${stages[stage]}${card.deadline ? ' · 截止 ' + card.deadline : ''}">
+              <span class="lane-name">${h(card.name)}</span>
+              <small>${card.deadline && card.deadline < today ? '<b class="late">已过期</b>' : card.deadline ? '截 ' + h(card.deadline.slice(5)) : card.age !== null && card.age !== undefined ? h(card.age) + ' 天未动' : ''}</small>
+            </button>`).join('') || '<span class="lane-empty">·</span>'}
+        </div>`).join('')}</div>
+    </div>`;
+  $('#content').innerHTML = `<div class="page project-page">
+    <section class="settings stack small-gap"><div class="between"><h2>项目周期总览</h2>
+      <small>${h(today)} · ${projects.length} 个项目</small></div>
+      ${projects.length ? `<div class="ov-table" role="table">${projects.map(p => `
+        <div class="ov-row ${p.overdue ? 'overdue' : ''}" role="row">
+          <div class="ov-name"><strong>${h(p.name)}</strong><small>${h(p.release || '未设版本')}${p.zentao_id ? ` · 禅道 #${h(p.zentao_id)}` : ''}</small></div>
+          <div class="ov-period"><small>${h(p.start || '未定')} → ${h(p.end || '未定')}</small>
+            ${p.overdue ? '<span class="tag qa">已逾期</span>' : p.end ? `<small>${p.deadline !== null && p.deadline !== undefined && p.end >= today ? '剩 ' + p.deadline + ' 天' : ''}</small>` : ''}
+          </div>
+          <div class="ov-progress"><div class="stage-track"><i style="width:${p.progress}%;background:var(--accent)"></i></div>
+            <small>${p.progress}%</small></div>
+          <div class="ov-stages">${flowDots(p.stages)}</div>
+          <div class="ov-meta"><small>${p.done}/${p.tasks} 完成 · 累计 ${p.hours}h${p.budget ? `<br>${Math.round(p.hours / p.budget * 100)}% 预算（${p.budget}h）` : ''}</small></div>
+          <span class="ov-actions"><button type="button" class="text" data-action="admin-assign" ${data(p.id)} ${p.zentao_id ? '' : 'disabled title="仅禅道导入的项目可分配"'}>分配任务</button>
+          <button type="button" class="text" data-action="admin-schedule" ${data(p.id)} data-revision="${h(p.revision || '')}">调整周期</button></span>
+        </div>`).join('')}</div>`
+      : '<p class="empty-line">还没有项目。可从禅道导入，或在「项目」页手动建立。</p>'}</section>
+    ${flow.length ? `<section class="settings stack small-gap"><div class="between"><h2>流程泳道 · 谁卡住了</h2>
+      <small>任务 3 天未动或截止日已过即标记卡点</small></div>
+      <div class="swim-heads">${stageOrder.map(stage => `<span class="swim-col-name" data-stage="${stage}">${stages[stage]}</span>`).join('')}</div>
+      ${flow.map(swimlane).join('')}</section>` : ''}
+    <section class="settings stack small-gap"><div class="between"><h2>任务流转 · 近期更新</h2><small>${tasks.length} 项</small></div>
+      ${tasks.length ? tasks.slice(0, 24).map(t => `<div class="between project-line">
+        <div><strong>${h(t.name)}</strong><small>${h(t.project || '未关联项目')} · ${h(t.updated?.slice(0,10) || '')}</small></div>
+        ${stageTag(t.stage)}</div>`).join('') : '<p>暂无任务。</p>'}</section></div>`;
+}
+async function showUsers() {
+  const container = $('#content');
+  container.innerHTML = `<div class="page">${skeletonCards}</div>`;
+  let result;
+  try {
+    const response = await fetch('/api/auth/users', {
+      method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+      body: JSON.stringify({action:'list'}),
+    });
+    result = await response.json();
+    if (!response.ok) throw new Error(result.error || '读取失败。');
+  } catch (error) {
+    container.innerHTML = blank('用户列表读取失败', error.message, button('admin-users-refresh','重试','sync'));
+    return;
+  }
+  const roleNames = {product:'产品', ui:'设计', dev:'研发', qa:'测试', admin:'管理员'};
+  const rows = result.users || [];
+  container.innerHTML = `<div class="page">
+    <section class="settings stack small-gap"><div class="between"><h2>用户管理</h2><small>${rows.length} 个账号</small></div>
+      <p class="hint">同事可自行注册执行角色账号；管理员只能由现有管理员在这里提升。停用后该账号立即无法登录。</p>
+      ${rows.length ? `<div class="ov-table">${rows.map(u => `
+        <div class="ov-row ${u.disabled ? 'overdue' : ''}">
+          <div class="ov-name"><strong>${h(u.name)}</strong><small>@${h(u.account)}</small></div>
+          <div class="ov-period"><span class="tag ${u.role === 'admin' ? 'qa' : u.role}">${roleNames[u.role] || u.role}</span>
+            ${u.disabled ? '<span class="tag qa">已停用</span>' : ''}</div>
+          <div class="ov-meta"><small>注册于 ${h((u.created || '').slice(0,10))}</small></div>
+          <span class="ov-actions">
+            ${u.id === state.user?.id ? '<small>当前账号</small>' : `
+              <select data-user-role ${data(u.id)} aria-label="调整角色">${Object.entries(roleNames).map(([id,name]) =>
+                `<option value="${id}" ${id === u.role ? 'selected' : ''}>${name}</option>`).join('')}</select>
+              <button type="button" class="text" data-action="admin-user-reset" ${data(u.id)} title="重置该账号的密码">重置密码</button>
+              <button type="button" class="text" data-action="admin-user-toggle" ${data(u.id)}>${u.disabled ? '启用' : '停用'}</button>`}
+          </span>
+        </div>`).join('')}</div>` : '<p class="empty-line">还没有其他账号。</p>'}
+    </section></div>`;
+  $$('[data-user-role]').forEach(select => select.addEventListener('change', async () => {
+    try {
+      const response = await fetch('/api/auth/users', {
+        method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+        body: JSON.stringify({action:'role', id:select.dataset.id, role:select.value}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '更新失败。');
+      notice(`已调整为${roleNames[select.value]}。`);
+      showUsers();
+    } catch (error) { notice(error.message, true); }
+  }));
+}
+function importProject() {
+  const c = overview.connections || {};
+  pop('从禅道导入项目',
+    (!c.zentao_url ? '<p class="hint">尚未配置禅道地址。请先到「公司设置」填写站点与账号。</p>' : '') +
+    input('project','禅道项目编号','','在禅道项目页地址里取数字，例如 project-view-7.html 中的 7','inputmode="numeric" maxlength="9"') +
+    '<p class="hint">将读取项目名称与起止时间写入总览；任务清单稍后用于流程分配。不会改动禅道数据。</p>',
+    button('close','取消') + button('admin-import-save','导入项目','enter','primary'),'profile',true);
+  $('#dialog-body input[name=project]')?.focus();
+}
+function assignTask(id) {
+  const row = (overview.flow || []).find(item => item.id === id);
+  const project = overview.projects.find(item => item.id === id);
+  if (!row || !project) return;
+  const pending = (row.upstream || []).filter(t => !t.assigned);
+  const stages = {product:'产品', ui:'设计', dev:'研发', qa:'测试'};
+  const list = pending.length ? pending.map(t => `
+      <label class="tick assign-row"><input type="radio" name="task_id" value="${h(t.id)}" ${t === pending[0] ? 'checked' : ''}>
+        <span class="assign-main"><strong>${h(t.name)}</strong>
+        <small>#${h(t.id)} · ${h(t.assignee || '未指派')} · ${h(statusNames[t.status] || t.status || '未知状态')}${t.estimate ? ' · 预估 ' + h(t.estimate) + 'h' : ''}${t.deadline && t.deadline !== '0000-00-00' ? ' · 截止 ' + h(t.deadline) : ''}</small></span></label>`).join('')
+    : '<p class="empty-line">上游任务都已分配。重新导入项目可同步最新清单。</p>';
+  pop(`分配禅道任务 · ${project.name}`,
+    (pending.length ? select('stage','承接角色',stages,'dev') : '') +
+    `<div class="assign-list">${list}</div>
+    <p class="hint">分配会在对应角色的本机工作台创建任务卡，禅道上的指派人保持不变；对方接手后可正常流转。</p>`,
+    pending.length ? button('close','取消') + button('admin-assign-save','分配','enter','primary',data(id)) : button('close','知道了'),'profile',true);
+}
+function editSchedule(id) {
+  const p = overview.projects.find(item => item.id === id);
+  if (!p) return;
+  const used = p.hours ? Math.min(Math.round(p.hours / (p.budget || Infinity) * 100), 999) : 0;
+  pop('调整项目周期', input('project_name','项目',p.name,'','disabled') +
+    `<div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期（含）',p.end,'','type="date"')}</div>
+    ${input('budget','预算总工时（人时）',p.budget ?? '','例如 320；填写后总览会显示投入占比','inputmode="decimal"')}
+    ${p.budget ? `<div class="stage-track"><i style="width:${used}%;background:${used > 100 ? 'var(--danger)' : 'var(--accent)'}"></i></div><p class="hint">已投入 ${p.hours}h / 预算 ${p.budget}h（${used}%）</p>` : ''}
+    <p class="hint">周期与预算只用于本工作台的总览与预警，不会改动禅道。</p>`,
+    button('close','取消') + button('admin-schedule-save','保存周期','check','primary',data(id)),'profile',true);
+}
 function showSettings() {
   const c = state.connections;
   const service = (key, title, field, label, known) => `<section class="settings stack">
@@ -538,10 +948,34 @@ function showSettings() {
     <p>先保存，再测试连接。密码和 Token 存放在系统凭据库，已有环境变量和外部配置仍然可用。</p>
     ${service('zentao','禅道','zentao_password','登录密码',c.has_password)}
     ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token)}
+    <section class="settings stack"><h2>飞书发布</h2>
+    ${input('feishu_webhook','飞书自定义机器人 Webhook','','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
+    <p class="hint">在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。仅保存在本机，发布前仍需人工确认。</p></section>
     <section class="settings stack"><h2>本机 Git</h2>
     ${folderField('git_root','代码根目录',c.git_root,'多个仓库所在的父目录，可选')}
     <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
-    <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
+    <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>
+  ${passwordSection()}`;
+}
+// Password change card, shared by the personal settings page and the admin "account" page.
+function passwordSection() {
+  if (!state.user) return '';
+  return `<section class="settings stack pw-change"><h2>修改密码</h2>
+    <p class="hint">修改后其他设备上的登录会自动退出，当前设备保持登录。</p>
+    <form id="pw-form" class="stack">
+      ${passwordInput('old', '原密码', '当前使用的密码', 'required autocomplete="current-password"')}
+      <div class="grid">${passwordInput('new', '新密码', '至少 8 位', 'required minlength="8" maxlength="128" autocomplete="new-password"')}
+      ${passwordInput('again', '确认新密码', '再输入一次', 'required minlength="8" maxlength="128" autocomplete="new-password"')}</div>
+      <div class="between"><small id="pw-strength" aria-live="polite"></small>${button('pw-save','更新密码','check','primary')}</div>
+    </form></section>`;
+}
+function showAccount() {
+  $('#content').innerHTML = `<div class="page settings-page">
+    <section class="settings stack"><h2>账号信息</h2>
+      <div class="grid"><label>账号<input value="${h(state.user.account)}" disabled></label>
+      <label>角色<input value="${state.role === 'admin' ? '管理员' : (roles[state.role] || [state.role])[0]}" disabled></label></div>
+      <p class="hint">账号与角色由管理员维护。如需调整，请联系公司管理员。</p></section>
+    ${passwordSection()}</div>`;
 }
 function editSkill(id) {
   const s = library.skills.find(s=>s.id===id) || {};
@@ -679,6 +1113,9 @@ async function synchronize(links) {
       await showList(explicit ? result.keys[0] : id);
     } else if (isList()) {
       refreshList();
+    } else if (page==='home' && version===generation && !busy) {
+      await loadBoard();
+      showHome();
     }
     notice([result.message,...result.warnings].join('\n'),!!result.warnings.length);
   } finally {
@@ -712,7 +1149,7 @@ async function copyPrompt() {
 function runReport(t) {
   const run = state.runs.find(r=>r.task===t.key);
   if (!run) return '';
-  const stateText = {running:'运行中',finished:'已返回结果',error:'运行失败',stopped:'已停止'};
+  const stateText = {running:'运行中',finished:'已完成',error:'运行失败',stopped:'已停止'};
   return `<section class="source stack small-gap"><div class="between"><strong>Codex CLI · ${roles[run.role][0]} · ${stateText[run.state]}</strong>
     ${run.state==='running' ? button('stop','停止运行','','',data(run.id)) : ''}</div>
     ${run.result ? `<pre>${h(run.result)}</pre>` : ''}
@@ -762,7 +1199,7 @@ async function chooseRole(role) {
   const key = task?.key;
   state = await load();
   if (state.runs.length) await updateRuns();
-  await navigate('tasks',key);
+  await navigate(role === 'admin' ? 'overview' : 'tasks', key);
 }
 async function taskAction(action,id,b) {
   switch (action) {
@@ -878,6 +1315,65 @@ async function taskAction(action,id,b) {
       await updateRuns();
       break;
     case 'use-result': useResult(); break;
+    case 'draft': {
+      const result = await post('pipeline-draft');
+      draftState = { generated:true, reviewed:false, text:result.lines.join('\n') };
+      board.history = result.history;
+      showHome();
+      notice(`已生成 ${result.lines.length} 行草稿，请逐行审核后再发布。`);
+      break;
+    }
+    case 'admin-schedule': editSchedule(id); break;
+    case 'admin-import': importProject(); break;
+    case 'admin-assign': assignTask(id); break;
+    case 'admin-assign-save': {
+      const values = formData($('#dialog-body'));
+      const target = overview.projects.find(item => item.id === id);
+      const result = await post('admin-assign-task', {...values, profile_id: id, revision: target?.revision});
+      closeModal(true);
+      await loadOverview();
+      showOverview();
+      notice(`已分配「${result.name}」给${ {product:'产品', ui:'设计', dev:'研发', qa:'测试'}[result.stage] || result.stage }，对方工作台将出现该任务。`);
+      break;
+    }
+    case 'flow-open':
+      if (leave()) await openTask(id);
+      break;
+    case 'admin-import-save': {
+      const values = formData($('#dialog-body'));
+      const result = await post('admin-import-project', values);
+      closeModal(true);
+      await loadOverview();
+      showOverview();
+      notice(result.message || '项目已导入。');
+      break;
+    }
+    case 'admin-schedule-save': {
+      const values = formData($('#dialog-body'));
+      const target = overview.projects.find(item => item.id === id);
+      await post('admin-schedule', {id, ...values, revision: target?.revision});
+      closeModal(true);
+      await loadOverview();
+      showOverview();
+      notice('项目周期已更新。');
+      break;
+    }
+    case 'admin-refresh': {
+      await loadOverview();
+      showOverview();
+      notice('总览已刷新。');
+      break;
+    }
+    case 'publish-feishu': {
+      const lines = $('#publish-lines').value.split('\n').map(l => l.trim()).filter(Boolean);
+      if (!lines.length) throw new Error('请填写要发布的内容。');
+      if (!draftState.reviewed) throw new Error('请先勾选审核确认，再发布到飞书。');
+      const title = `${roles[currentRole()][0]}工作日报 · ${state.today.slice(5)}`;
+      notice((await post('pipeline-publish', {confirmed: true, title, lines})).message);
+      await loadBoard();
+      showHome();
+      break;
+    }
   }
 }
 
@@ -892,8 +1388,52 @@ async function dispatch(b) {
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
     case 'cancel-role': await navigate('tasks'); break;
-    case 'nav': if (leave()) await navigate(id); break;
+    case 'nav': if (leave()) await navigate(id, b.dataset.key || ''); break;
+    case 'theme': applyTheme(id); break;
     case 'retry': await initialize(); break;
+    case 'show-login': showLogin('login'); break;
+    case 'show-signup': showLogin('signup'); break;
+    case 'admin-users-refresh': showUsers(); break;
+    case 'admin-user-toggle': {
+      try {
+        const response = await fetch('/api/auth/users', {
+          method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+          body: JSON.stringify({action:b.textContent.includes('启用') ? 'enable' : 'disable', id}),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || '操作失败。');
+        notice(data.user?.disabled ? '该账号已停用，立即生效。' : '该账号已启用。');
+        showUsers();
+      } catch (error) { notice(error.message, true); }
+      break;
+    }
+    case 'admin-user-reset': {
+      const row = b.closest('.ov-row');
+      const who = row ? `${row.querySelector('.ov-name strong')?.textContent || ''}（${row.querySelector('.ov-name small')?.textContent || ''}）` : '该账号';
+      pop('重置密码',
+        `<p class="hint">为 <strong>${h(who)}</strong> 设置新密码。重置后该账号所有已登录设备会立即退出。</p>
+         ${passwordInput('password', '新密码', '至少 8 位', 'required minlength="8" maxlength="128" autocomplete="new-password"')}
+         ${passwordInput('again', '确认新密码', '再输入一次', 'required minlength="8" maxlength="128" autocomplete="new-password"')}`,
+        button('close','取消') + button('admin-user-reset-save','确认重置','check','primary',data(id)), 'reset');
+      break;
+    }
+    case 'admin-user-reset-save': {
+      const values = Object.fromEntries(new FormData($('#dialog-body')).entries());
+      if (values.password !== values.again) throw new Error('两次输入的密码不一致。');
+      const response = await fetch('/api/auth/users', {
+        method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+        body: JSON.stringify({action:'reset', id, password: values.password}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '重置失败。');
+      closeModal(true);
+      notice('密码已重置，对方需要使用新密码重新登录。');
+      break;
+    }
+    case 'logout':
+      await fetch('/api/auth/logout', {method:'POST', headers:{'X-Notebook-Token':state.token}}).catch(() => {});
+      location.href = '/workspace';
+      break;
     case 'close': closeModal(); break;
     case 'scope':
       scope=id;
@@ -961,10 +1501,31 @@ async function dispatch(b) {
       const body = formData($('#settings'));
       for (const key of ['clear_zentao','clear_gitlab']) body[key]=!!body[key];
       const result = await post('connections-save',body);
+      if (typeof body.feishu_webhook === 'string') {
+        await post('pipeline-webhook',{webhook:body.feishu_webhook});
+      }
       state.connections=result.settings;
       markDirty(false);
-      showSettings();
+      if (page === 'company') showCompany();
+      else showSettings();
       notice(result.message);
+      break;
+    }
+    case 'pw-save': {
+      const form = $('#pw-form');
+      const values = Object.fromEntries(new FormData(form).entries());
+      if (values.new !== values.again) throw new Error('两次输入的新密码不一致。');
+      if (values.new === values.old) throw new Error('新密码不能与原密码相同。');
+      const response = await fetch('/api/auth/password', {
+        method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+        body: JSON.stringify({old: values.old, new: values.new}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '密码未更新。');
+      form.reset();
+      form.querySelectorAll('.pw-eye').forEach(eye => { eye.innerHTML = icon('eye'); eye.setAttribute('aria-pressed', 'false'); });
+      form.querySelectorAll('input').forEach(field => { field.type = 'password'; });
+      notice('密码已更新，其他设备需要重新登录。');
       break;
     }
     default: await taskAction(action,id,b);
@@ -1054,6 +1615,17 @@ document.addEventListener('input',event=>{
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
 document.addEventListener('change',e=>{
+  if (e.target.id==='review-check') {
+    draftState.reviewed=e.target.checked;
+    $('#publish-btn').disabled=!e.target.checked;
+    return;
+  }
+  if (e.target.id==='publish-lines') {
+    draftState.reviewed=false;
+    $('#review-check').checked=false;
+    $('#publish-btn').disabled=true;
+    return;
+  }
   if (e.target.id==='files' && e.target.files.length) {
     const files=[...e.target.files];
     e.target.value='';
@@ -1072,12 +1644,76 @@ window.addEventListener('beforeunload',e=>{
 });
 async function initialize() {
   try {
+    const authInfo = await fetch('/api/auth/me').then(r => r.json());
+    state = {token: authInfo.token};
+    if (authInfo.mode === 'login' && !authInfo.account) {
+      return showLogin();
+    }
     state=await load();
     const destination=location.hash.slice(1);
-    await navigate(Object.hasOwn(pages,destination) || destination==='roles' ? destination:'tasks');
+    const fallback = state.role === 'admin' ? 'overview' : 'tasks';
+    await navigate(Object.hasOwn(pages,destination) || destination==='roles' ? destination:fallback);
     if (state.runs.length) await updateRuns();
   } catch(error) {
-    app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');
+    console.error(error.stack || error);
+    const offline = !navigator.onLine || /fetch|network|load/i.test(error.message || '');
+    app.innerHTML=blank(offline?'当前处于离线状态':'暂时无法打开工作台',
+      offline?'无法连接服务器，请检查网络后重试。':error.message,button('retry','重新连接','sync'),'dev');
   }
+}
+function showLogin(mode='login') {
+  const roles = [['product','产品'],['ui','设计'],['dev','研发'],['qa','测试']];
+  const signup = mode === 'signup';
+  app.innerHTML = `<div class="login-wrap"><form class="login-card" id="login-form">
+    <div class="brand login-brand">${art('mark')}AI Work</div>
+    <h1>${signup ? '注册账号' : '登录工作台'}</h1>
+    <p class="login-sub">${signup ? '选择你的角色，注册后不可更改；管理员账号由公司统一开通。' : '使用公司分配或自己注册的账号登录。'}</p>
+    <label>账号<input name="account" autocomplete="username" placeholder="字母或数字，3 至 32 位" maxlength="32" required></label>
+    ${signup ? `<label>姓名（可选）<input name="name" placeholder="用于展示" maxlength="40"></label>` : ''}
+    ${passwordInput('password', '密码', '至少 8 位', `maxlength="128" required autocomplete="${signup ? 'new-password' : 'current-password'}"`)}
+    ${signup ? `<div class="login-roles" role="radiogroup" aria-label="选择角色">${roles.map(([id,name]) =>
+      `<label class="login-role"><input type="radio" name="role" value="${id}" ${id === 'dev' ? 'checked' : ''}><span>${name}</span></label>`).join('')}</div>` : ''}
+    <button class="primary" type="submit">${signup ? '注册并进入' : '登录'}</button>
+    <p class="login-switch">${signup ? '已有账号？' : '还没有账号？'}<button type="button" class="text" data-action="${signup ? 'show-login' : 'show-signup'}">${signup ? '直接登录' : '注册一个'}</button></p>
+    <p class="warning" role="alert" id="login-error"></p>
+  </form></div>`;
+  $('#login-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.target;
+    const errorNode = $('#login-error');
+    errorNode.textContent = '';
+    const values = Object.fromEntries(new FormData(form));
+    try {
+      const response = await fetch('/api/auth/' + (signup ? 'register' : 'login'), {
+        method:'POST', headers:{'Content-Type':'application/json', 'X-Notebook-Token':state.token},
+        body: JSON.stringify(values),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '操作未完成。');
+      location.reload();
+    } catch (error) {
+      errorNode.textContent = error.message;
+    }
+  });
+  $('#login-form [name=account]').focus();
+}
+// Password show/hide: delegated so it works in the login card, dialogs and the settings form.
+document.addEventListener('click', event => {
+  const eye = event.target.closest('[data-pw-toggle]');
+  if (eye) togglePassword(eye);
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const eye = event.target.closest?.('[data-pw-toggle]');
+  if (eye) { event.preventDefault(); togglePassword(eye); }
+});
+function togglePassword(eye) {
+  const field = document.querySelector(`input[name="${eye.dataset.pwToggle}"]`);
+  if (!field) return;
+  const show = field.type === 'password';
+  field.type = show ? 'text' : 'password';
+  eye.innerHTML = icon(show ? 'eyeOff' : 'eye');
+  eye.setAttribute('aria-pressed', String(show));
+  eye.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
 }
 initialize();

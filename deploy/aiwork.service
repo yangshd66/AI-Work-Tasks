@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Work collaboration workbench
+After=network.target
+
+[Service]
+Type=simple
+User=aiwork
+Group=aiwork
+WorkingDirectory=/opt/ai-work
+# Public origin must match the domain in the Caddyfile; cookies get the Secure flag on https.
+Environment=AI_WORK_TASKS_DATA_DIR=/var/lib/ai-work
+ExecStart=/opt/ai-work/.venv/bin/python -m ai_work_tasks --host 127.0.0.1 --port 8765 --public-origin https://__DOMAIN__
+Restart=on-failure
+RestartSec=3
+
+# Hardening: the app only needs its own data directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ai-work
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

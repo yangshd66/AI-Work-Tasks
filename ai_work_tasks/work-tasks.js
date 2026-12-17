@@ -30,11 +30,17 @@ async function loadSidebar() {
     ui: ['UI', 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4'],
     dev: ['研发', 'm7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18'],
     qa: ['测试', 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6'],
+    admin: ['管理员', 'M12 3a9 9 0 1 0 9 9h-9V3Zm3-1v6h6A6 6 0 0 0 15 2Z'],
   };
   try {
     const response = await fetch('/api/workspace?summary=1');
     if (!response.ok) return;
     const {role, tasks} = await response.json();
+    if (role === 'admin') {
+      // 管理员没有工时视角，统一回管理总览，避免出现半残缺的每日工时页。
+      location.replace('/workspace#overview');
+      return;
+    }
     byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
     if (!Object.hasOwn(roles, role)) return;
     const [title, symbol] = roles[role];
@@ -75,6 +81,10 @@ async function request(action, payload, day) {
     body: JSON.stringify(payload),
   } : {};
   const reply = await fetch('/api/work-tasks' + suffix, options);
+  if (reply.status === 401) {
+    location.href = '/workspace';
+    await new Promise(() => {});
+  }
   const data = await reply.json();
   if (!reply.ok) throw new Error(data.error || '操作失败，请稍后重试。');
   if (data.token) token = data.token;
@@ -216,7 +226,7 @@ async function loadVersions(selected = '') {
   input.value = selected;
   input.disabled = !validRepo;
   branchPicker.setItems([]);
-  setMappingHelp(canRead ? '正在读取分支…' : '');
+  setMappingHelp(canRead ? '正在读取分支。' : '');
   if (!canRead) return;
   try {
     const data = await repositoryData(repo, localPath);
@@ -441,7 +451,7 @@ async function editConfiguration() {
   byId('mapping-version').disabled = true;
   byId('routes-input').value = config.routes.join('\n');
   byId('config-local-path').value = config.local_path;
-  setMappingHelp('正在读取本机仓库…');
+  setMappingHelp('正在读取本机仓库。');
   const rows = orderedResources(config.resources).map(item => resourceEditor(item, item.preset));
   byId('config-resources').replaceChildren(...rows);
   byId('config-view').hidden = true;

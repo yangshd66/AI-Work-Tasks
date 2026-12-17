@@ -123,7 +123,8 @@ def _state(directory, role, shared):
     folder = directory / role
     skills, deleted = [], []
     # Keep shared checkouts untouched until someone explicitly edits a skill.
-    for ident, fields in EXAMPLES[role].items():
+    # Admin has no personal skills; EXAMPLES lookup is guarded below.
+    for ident, fields in EXAMPLES.get(role, {}).items():
         path = folder / ident / ACTIVE
         if path.parent.exists() or path.parent.is_symlink():
             continue

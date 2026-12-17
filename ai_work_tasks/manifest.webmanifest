@@ -1,0 +1,18 @@
+{
+  "id": "/workspace",
+  "name": "AI Work · 协作工作台",
+  "short_name": "AI Work",
+  "description": "AI 版禅道：产品、设计、研发、测试协作工作台",
+  "lang": "zh-CN",
+  "start_url": "/workspace",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F8F9F7",
+  "theme_color": "#11694f",
+  "icons": [
+    {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}

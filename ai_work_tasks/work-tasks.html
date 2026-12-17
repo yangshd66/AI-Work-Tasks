@@ -3,9 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11694f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="AI Work">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <script src="/theme.js"></script>
   <title>每日工时 · AI Work</title>
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/daily/tasks/style.css">
+  <script src="/pwa.js" defer></script>
   <script src="/daily/tasks/app.js" defer></script>
 </head>
 <body>
@@ -30,6 +38,11 @@
       <a class="nav" href="/workspace#skills" title="Skills 仓库"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM11 4v16M14 5l4-1 3 15-4 1z"/></svg>Skills 仓库</a>
     </nav>
     <div class="bottom">
+      <div class="theme-picker" role="group" aria-label="主题">
+        <button type="button" class="theme-dot mint" data-theme-next title="薄荷主题" aria-label="薄荷主题"><i></i></button>
+        <button type="button" class="theme-dot violet" data-theme-next title="霓虹主题" aria-label="霓虹主题"><i></i></button>
+        <button type="button" class="theme-dot aurora" data-theme-next title="极光主题" aria-label="极光主题"><i></i></button>
+      </div>
       <a class="nav" href="/workspace#settings" title="连接设置"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h10m4 0h2M4 12h3m4 0h9M4 18h8m4 0h4M18 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM16 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>连接设置</a>
       <a class="who" href="/workspace#roles" id="role-link" title="切换角色">
         <i><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18"/></svg></i>

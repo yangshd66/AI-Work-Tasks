@@ -3,14 +3,16 @@ from datetime import date
 import re
 from urllib.parse import urlsplit
 
-from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
+from . import pipeline, workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
 from .runtime import atomic, json_text, now
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import PROFILE, STORY, read_workspace, resolve, code_task
+from .zentao_projects import project_id as zentao_project_id, ZenTaoProjects
+from .workspace_auth import user_directory
 
-ROLES = tuple(ai.INSTRUCTIONS)
+ROLES = tuple(ai.INSTRUCTIONS) + ('admin',)
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
 LABELS = dict(zip(STAGES, ('需求', '设计', '研发', '测试', '待发布', '已发布')))
 FIELDS = {**PROFILE, **STORY,
@@ -18,7 +20,14 @@ FIELDS = {**PROFILE, **STORY,
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
-          '/workspace.css': ('workspace.css', 'text/css')}
+          '/workspace.css': ('workspace.css', 'text/css'),
+          '/theme.js': ('theme.js', 'text/javascript'),
+          '/pwa.js': ('pwa.js', 'text/javascript'),
+          '/sw.js': ('sw.js', 'text/javascript'),
+          '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json'),
+          '/icons/icon-192.png': ('icons/icon-192.png', 'image/png'),
+          '/icons/icon-512.png': ('icons/icon-512.png', 'image/png'),
+          '/icons/icon-maskable-512.png': ('icons/icon-maskable-512.png', 'image/png')}
 
 
 def field(body, key, size):
@@ -74,8 +83,25 @@ class Workspace:
         self.store = TaskStore(root)
         self.runs = runs
 
-    def read(self):
+    def read(self, user=None):
+        """Read the caller's workspace. In legacy local mode (no users yet)
+        everything stays in <root>/workspace.json; after signup each user
+        gets an isolated directory, while company-level profiles remain shared."""
+        if user and user.get('role') != 'admin' and user.get('id'):
+            folder = user_directory(self.root, user['id'])
+            local = read_workspace(folder)
+            local.setdefault('profiles', {})
+            # Company projects come from the shared admin workspace so every
+            # execution role sees the same project list.
+            company = read_workspace(self.root)
+            local['profiles'] = company.get('profiles', {})
+            return local
         return read_workspace(self.root)
+
+    def write_path(self, user=None):
+        if user and user.get('role') != 'admin' and user.get('id'):
+            return user_directory(self.root, user['id']) / 'workspace.json'
+        return self.path
 
     def records(self, local, data):
         records = {key: ('', task) for key, task in local['tasks'].items()}
@@ -123,9 +149,9 @@ class Workspace:
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
 
-    def state(self, summary=False):
-        local = self.read()
-        role = local['role']
+    def state(self, summary=False, user=None):
+        local = self.read(user)
+        role = local['role'] if not user else user['role']
         data = self.store.read() if role or not summary else {}
         records = self.records(local, data) if role or not summary else {}
         tasks = [self.summary(local, key, *record) if summary else self.view(local, data, key, *record)
@@ -141,7 +167,7 @@ class Workspace:
         tasks.sort(key=lambda t: (t.get('updated', '')[:10] or t['week'], t.get('updated', ''),
                                   t['id'].zfill(10)), reverse=True)
         library = None
-        if role and not summary:
+        if role and role in ai.INSTRUCTIONS and not summary:
             try:
                 library = skills.skills_state(self.root, role)
             except (ValueError, OSError) as error:
@@ -149,13 +175,37 @@ class Workspace:
         return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
                     tasks=tasks, role=role, defaults=local.get('defaults', {}),
                     profiles=list(local['profiles'].values()), library=library,
-                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary))
+                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary),
+                    user=dict(id=user['id'], account=user['account'], name=user['name'], role=user['role']) if user else None)
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
         if not record:
             raise ValueError('任务已移出工作台，请刷新。')
         return record
+
+    def board_tasks(self):
+        """Flatten task + weekly worklog numbers for the home dashboard."""
+        local = self.read()
+        data = self.store.read()
+        rows = []
+        for key, (week, task) in self.records(local, data).items():
+            work = task.get('workspace', {})
+            if work.get('archived'):
+                continue
+            stage = work.get('stage', 'dev')
+            rows.append({'key': key, 'name': task.get('name', '') or work.get('name', ''),
+                         'stage': stage, 'week': week, 'updated': work.get('updated', '')[:10],
+                         'status': task.get('status', '')})
+        hours = {}
+        for start, bucket in data.items():
+            for log in bucket['logs'].values():
+                hours[log['date']] = round(hours.get(log['date'], 0) + log['hours'], 2)
+            for day, draft in bucket['days'].items():
+                pending = sum(row['status'] != 'written' for row in draft['rows'])
+                if pending:
+                    hours[day] = hours.get(day, 0)
+        return {'rows': rows[:200], 'hours': hours}
 
     def attachment(self, key, ident):
         data = self.store.read()
@@ -310,6 +360,124 @@ class Workspace:
                     if (old['local_path'], old['branch']) != (new['local_path'], new['branch']):
                         self.store.check_finish_source(week, task['id'])
 
+    def admin_overview(self):
+        """Company-wide view: every project's period, task flow and overdue risk."""
+        local = self.read()
+        data = self.store.read()
+        today = now().date().isoformat()
+        projects = []
+        for ident, profile in local['profiles'].items():
+            rows = [self.summary(local, key, week, task)
+                    for key, (week, task) in self.records(local, data).items()
+                    if resolve(local, task)['profile_id'] == ident and not task.get('workspace', {}).get('archived')]
+            stages = {stage: 0 for stage in STAGES}
+            for row in rows:
+                stages[row['stage']] = stages.get(row['stage'], 0) + 1
+            done = stages['done']
+            start, end = profile.get('start', ''), profile.get('end', '')
+            overdue = bool(end and end < today)
+            week_logs = [log for bucket in data.values() if isinstance(bucket, dict)
+                         for log in bucket.get('logs', {}).values()
+                         if log.get('task_id') in {r['id'] for r in rows}]
+            invested = round(sum(log.get('hours', 0) for log in week_logs), 1)
+            projects.append({'id': ident, 'name': profile.get('project', ''), 'release': profile.get('release', ''),
+                             'revision': profile.get('revision', ''), 'budget': profile.get('budget'),
+                             'zentao_id': profile.get('zentao_id', ''),
+                             'start': start, 'end': end, 'overdue': overdue,
+                             'tasks': len(rows), 'done': done,
+                             'progress': round(done / len(rows) * 100) if rows else 0,
+                             'stages': stages, 'hours': invested,
+                             'deadline': (date.fromisoformat(end) - date.fromisoformat(today)).days
+                                         if end and end >= today else None})
+        projects.sort(key=lambda item: (not item['overdue'], item['end'] or '9999'))
+        tasks = [self.summary(local, key, week, task) for key, (week, task) in self.records(local, data).items()
+                 if not task.get('workspace', {}).get('archived')]
+        tasks.sort(key=lambda t: (t['stage'] != 'release', t.get('updated', '')), reverse=True)
+        today_date = date.fromisoformat(today)
+        assigned = {t.get('workspace', {}).get('upstream_task_id')
+                    for t in local['tasks'].values()
+                    if t.get('workspace', {}).get('upstream_task_id')}
+        flow = []
+        for project in projects:
+            rows = [t for t in tasks if t['profile_id'] == project['id']]
+            profile = local['profiles'].get(project['id'], {})
+            upstream = [dict(t, assigned=str(t.get('id')) in assigned)
+                        for t in profile.get('upstream_tasks', [])]
+            ages = []
+            for t in rows:
+                updated = t.get('updated', '')[:10]
+                ages.append((today_date - date.fromisoformat(updated)).days if updated else None)
+            stuck = next((t for t, age in zip(rows, ages)
+                          if (age is not None and age >= 3) or (t['deadline'] and t['deadline'] < today)), None)
+            flow.append({'id': project['id'], 'name': project['name'], 'end': project['end'],
+                         'overdue': project['overdue'], 'progress': project['progress'],
+                         'lanes': {stage: [dict(key=t['key'], name=t['name'], stage=t['stage'],
+                                                owner=t.get('owner', ''), deadline=t['deadline'],
+                                                age=age, updated=t.get('updated', '')[:10])
+                                           for t, age in zip(rows, ages) if t['stage'] == stage]
+                                   for stage in STAGES},
+                         'stuck': dict(key=stuck['key'], name=stuck['name'], stage=stuck['stage'],
+                                       deadline=stuck['deadline'],
+                                       age=ages[rows.index(stuck)]) if stuck else None,
+                         'upstream': upstream[:80]})
+        return {'projects': projects, 'tasks': tasks[:60], 'today': today, 'flow': flow,
+                'connections': connections.settings(self.root)}
+
+    def admin_schedule(self, local, body):
+        """Admin-only project period adjustment. Non-admin roles never reach here
+        because the action dispatcher checks role membership above."""
+        ident = field(body, 'id', 64)
+        profile = local['profiles'].get(ident)
+        if not profile:
+            raise ValueError('项目不存在，可能已被移除。')
+        if profile.get('revision') != body.get('revision'):
+            raise FileExistsError('项目已在其他窗口修改，请刷新。')
+        start, end = (field(body, k, 10) for k in ('start', 'end'))
+        if any(v and date.fromisoformat(v).isoformat() != v for v in [start, end]) or (start and end and start > end):
+            raise ValueError('请检查项目起止日期。')
+        budget = field(body, 'budget', 9)
+        if budget and (not budget.replace('.', '', 1).isdigit() or float(budget) < 0 or float(budget) > 99999):
+            raise ValueError('预算总工时请填写 0 至 99999 的数字。')
+        local['profiles'][ident] = dict(profile, start=start, end=end,
+                                        budget=float(budget) if budget else None, revision=serial())
+
+    def admin_assign(self, local, body):
+        """Admin assigns one ZenTao upstream task to an execution role. Creates a
+        local task card owned by that role; never touches the ZenTao assignee."""
+        profile_id = field(body, 'profile_id', 64)
+        project = local['profiles'].get(profile_id)
+        if not project:
+            raise ValueError('项目不存在，可能已被移除。')
+        if project.get('revision') != body.get('revision'):
+            raise FileExistsError('项目已在其他窗口修改，请刷新。')
+        target = body.get('stage')
+        if target not in ('product', 'ui', 'dev', 'qa'):
+            raise ValueError('请选择承接角色（产品 / 设计 / 研发 / 测试）。')
+        zt_id = str(body.get('task_id') or '')
+        upstream = next((t for t in project.get('upstream_tasks', [])
+                         if str(t.get('id')) == zt_id), None)
+        if not upstream:
+            raise ValueError('未找到该禅道任务，请重新同步项目。')
+        existing = next((key for key, task in local['tasks'].items()
+                         if task.get('workspace', {}).get('upstream_task_id') == zt_id
+                         and task.get('workspace', {}).get('profile_id') == profile_id), None)
+        if existing:
+            raise ValueError(f'该禅道任务已分配（任务 {existing}）。')
+        name = clean(upstream.get('name') or f'禅道任务 #{zt_id}', 500, '任务名过长。')
+        key = 'local-' + serial()
+        work = {'stage': target, 'profile_id': profile_id,
+                'upstream_task_id': zt_id, 'upstream_status': upstream.get('status', ''),
+                'updated': now().isoformat(timespec='microseconds')}
+        history(work, 'admin', f'管理员分配自禅道任务 #{zt_id}（{upstream.get("assignee") or "未指派"}）')
+        estimate = upstream.get('estimate') or ''
+        local['tasks'][key] = dict(
+            id=key, name=name, project=project['project'],
+            deadline=upstream.get('deadline') or '', resources=[], routes=[],
+            workspace=work)
+        local['profiles'][profile_id] = dict(project, revision=serial())
+        return {'key': key, 'name': name, 'stage': target,
+                'estimate': estimate}
+
     def profile_action(self, local, name, body):
         profiles = local['profiles']
         ident = field(body, 'id', 64)
@@ -384,7 +552,49 @@ class Workspace:
             profiles[ident] = dict(old, stories=stories, revision=serial())
         return {'id': ident}
 
-    def action(self, name, body, *, staged=None):
+    def action(self, name, body, *, staged=None, user=None):
+        # In login mode the role comes from the session, never from the request
+        # body: the client cannot pick or switch roles.
+        if user is not None:
+            body = dict(body, role=user['role'])
+        if name == 'pipeline-state':
+            state = pipeline.read_state(self.root)
+            counts = pipeline.digest_tasks(self)
+            return {'webhook': bool(pipeline.webhook_of(self.root)),
+                    'history': state['history'][:30], 'counts': counts,
+                    'tasks': self.board_tasks()}
+        if name == 'pipeline-draft':
+            lines = pipeline.draft_lines(self, now().date().isoformat())
+            state = pipeline.read_state(self.root)
+            pipeline.record(state, 'ai', f'按本机工时与任务生成日报草稿（{len(lines)} 行），等待人工审核')
+            pipeline.save_state(self.root, state)
+            return {'lines': lines, 'history': state['history'][:30]}
+        if name == 'pipeline-webhook':
+            pipeline.save_webhook(self.root, body.get('webhook', ''))
+            return {'message': '已保存飞书 Webhook 设置。' if pipeline.webhook_of(self.root)
+                    else '已清除飞书 Webhook 设置。'}
+        if name == 'pipeline-publish':
+            local = self.read(user)
+            role = local['role'] if not user else user['role']
+            if role not in ROLES or body.get('role') != role:
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            if not body.get('confirmed'):
+                raise ValueError('发布前请先在页面上确认审核结论。')
+            title = field(body, 'title', 60) or '工作台日报'
+            lines = body.get('lines', [])
+            if not isinstance(lines, list) or not lines or len(lines) > 12:
+                raise ValueError('请填写要发布的 1 至 12 行内容。')
+            lines = [clean(str(line), 800, '发布内容单行过长。') for line in lines]
+            state = pipeline.read_state(self.root)
+            pipeline.publish(self.root, title, lines, str(body.get('color') or 'green'))
+            pipeline.record(state, 'publish', f'{role} 发布「{title}」到飞书',
+                            {'title': title, 'lines': len(lines)})
+            pipeline.save_state(self.root, state)
+            return {'message': '已发布到飞书。'}
+        if name == 'admin-overview':
+            if user is not None and user['role'] != 'admin':
+                raise PermissionError('仅管理员可查看项目总览。')
+            return self.admin_overview()
         if name in ('connections-save', 'connections-test', 'sync'):
             return connections.action(self.root, name, body)
         if name == 'stop':
@@ -393,9 +603,10 @@ class Workspace:
         if name == 'runs':
             return {'runs': self.runs.state()}
         if name == 'detail':
-            local, data = self.read(), self.store.read()
+            local, data = self.read(user), self.store.read()
             key = field(body, 'key', 60)
-            if not local['role'] or body.get('role') != local['role']:
+            role = local['role'] if not user else user['role']
+            if not role or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             return {'task': self.view(local, data, key, *self.record(local, data, key))}
         if name == 'skills':
@@ -403,19 +614,60 @@ class Workspace:
         if name.startswith(('skill-', 'skills-')):
             return skills.action(self.root, name, body)
         with self.store.lock():
-            local = self.read()
-            if name == 'role' and body.get('role') in ROLES:
+            local = self.read(user)
+            if user is None and name == 'role' and body.get('role') in ROLES:
                 local['role'] = body['role']
                 atomic(self.path, json_text(local))
                 return {}
-            role = local['role']
+            role = local['role'] if user is None else user['role']
             if role not in ROLES or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            if name == 'admin-import-project':
+                ident = zentao_project_id(body.get('project', ''))
+                card = ZenTaoProjects(self.root).import_card(ident)
+                existing = next((pid for pid, p in local['profiles'].items()
+                                 if p.get('zentao_id') == ident), None)
+                if existing:
+                    profile = local['profiles'][existing]
+                    if profile.get('revision') != body.get('revision'):
+                        raise FileExistsError('项目已在其他窗口修改，请刷新。')
+                    local['profiles'][existing] = dict(
+                        profile, project=card['name'],
+                        start=profile.get('start') or card['begin'],
+                        end=profile.get('end') or card['end'],
+                        upstream_tasks=card['tasks'], revision=serial())
+                    result_id = existing
+                else:
+                    result_id = serial()
+                    local['profiles'][result_id] = dict(
+                        id=result_id, project=card['name'], zentao_id=ident,
+                        start=card['begin'], end=card['end'], stories=[],
+                        upstream_tasks=card['tasks'], revision=serial(),
+                        **{k: '' for k in PROFILE if k != 'release'})
+                pipeline_state = pipeline.read_state(self.root)
+                pipeline.record(pipeline_state, 'sync',
+                                f'管理员导入禅道项目 #{ident}「{card["name"]}」，含 {len(card["tasks"])} 项任务')
+                pipeline.save_state(self.root, pipeline_state)
+                atomic(self.write_path(user), json_text(local))
+                return {'id': result_id, 'card': card,
+                        'message': f'已导入「{card["name"]}」，禅道上有 {len(card["tasks"])} 项任务。'}
+            if name == 'admin-schedule':
+                self.admin_schedule(local, body)
+                atomic(self.write_path(user), json_text(local))
+                return {}
+            if name == 'admin-assign-task':
+                result = self.admin_assign(local, body)
+                atomic(self.write_path(user), json_text(local))
+                pipeline_state = pipeline.read_state(self.root)
+                pipeline.record(pipeline_state, 'sync',
+                                f'管理员把禅道任务「{result["name"]}」分配给{LABELS[result["stage"]]}角色')
+                pipeline.save_state(self.root, pipeline_state)
+                return result
             if name in ('defaults-save', 'profile-save', 'profile-delete', 'story-save', 'story-delete'):
                 before = {**local, 'profiles': dict(local['profiles'])}
                 result = self.profile_action(local, name, body)
                 self.check_pending_sources(before, local)
-                atomic(self.path, json_text(local))
+                atomic(self.write_path(user), json_text(local))
                 return result
             data = self.store.read()
             key = field(body, 'key', 60)
@@ -445,7 +697,7 @@ class Workspace:
                 if week:
                     self.store.write(data)
                 else:
-                    atomic(self.path, json_text(local))
+                    atomic(self.write_path(user), json_text(local))
 
             if name in ('archive', 'restore'):
                 work['archived'] = name == 'archive'

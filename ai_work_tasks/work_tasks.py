@@ -833,6 +833,8 @@ def handle_get(handler, url, root, token, query):
     if url.path in _TASK_ASSETS:
         content, mime = _TASK_ASSETS[url.path]
         handler.send(200, content, mime)
+    elif url.path in ('/api/work-tasks/repos', '/api/work-tasks', '/api/work-tasks/attachment'):
+        handler.require_user()
     elif url.path == '/api/work-tasks/repos':
         repo = query.get('repo', [None])[0]
         local_path = query.get('local_path', [''])[0]
@@ -907,6 +909,7 @@ finally:
 def handle_post(handler, path, body, root):
     if not path.startswith('/api/work-tasks/'):
         return False
+    handler.require_user()
     try:
         store = TaskStore(root)
         if path == '/api/work-tasks/choose-directory':

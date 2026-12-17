@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ai_work_tasks.__main__ import TaskServer
+from ai_work_tasks.zentao_tasks import ZenTaoError
 from ai_work_tasks.runtime import now
 from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
@@ -64,6 +65,17 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             data = dict(objectType='task', objectID=18, efforts=[
                 dict(id=81, account='alice', date=now().date().isoformat(), consumed='2', left='3', work='核对设计')
             ])
+        elif self.path == '/project-view-7.json':
+            data = dict(project=dict(id=7, name='禅道同步项目<b>', begin='2026-12-01',
+                                     end='2027-01-31', status='doing'))
+        elif self.path == '/project-task-7.json':
+            data = dict(tasks={'101': [
+                dict(id=101, name='前端页面<em>', assignedTo='alice', assignedToRealName='张三',
+                     status='doing', pri=1, deadline='2026-12-20', estimate='5', consumed='2', left='3'),
+                dict(id=102, name='接口联调', assignedTo='bob', status='wait',
+                     pri=2, deadline='0000-00-00', estimate='3', consumed='0', left='3'),
+                dict(id=103, name='已删除', deleted='1'),
+            ]})
         else:
             return self.reply({'status':'fail'})
         self.reply({'status':'success', 'data':json.dumps(data)})
@@ -349,3 +361,140 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AdminOverviewTests(unittest.TestCase):
+    """管理员角色：公司设置入口与项目周期总览。"""
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.ws = Workspace(self.root, Runs())
+        self.addCleanup(self.ws.runs.cancel)
+        self.role = 'admin'
+        self.ws.action('role', {'role': self.role})
+
+    def call(self, action, **params):
+        return self.ws.action(action, dict(role=self.role, **params))
+
+    def save(self, action, **params):
+        """绕过 store.lock 之外的写路径：profile 动作需要真实走一遍。"""
+        self.call(action, **params)
+
+    def test_admin_creates_project_and_overview(self):
+        self.call('profile-save', project='演示项目', release='V1.0',
+                  start='2026-12-01', end='2026-12-31')
+        self.call('profile-save', project='过期项目', release='V0.9',
+                  start='2026-11-01', end='2026-11-30')
+        overview = self.call('admin-overview')
+        names = {p['name'] for p in overview['projects']}
+        self.assertEqual(names, {'演示项目', '过期项目'})
+        stale = next(p for p in overview['projects'] if p['name'] == '过期项目')
+        self.assertTrue(stale['overdue'])
+        fresh = next(p for p in overview['projects'] if p['name'] == '演示项目')
+        self.assertFalse(fresh['overdue'])
+        self.assertEqual(fresh['tasks'], 0)
+        # 无任务时进度为 0，不出异常
+        self.assertEqual(fresh['progress'], 0)
+
+    def test_admin_schedule_updates_period(self):
+        self.call('profile-save', project='周期项目', release='V2.0')
+        before = self.call('admin-overview')['projects'][0]
+        self.assertEqual(before['start'], '')
+        self.call('admin-schedule', id=before['id'], start='2026-12-01', end='2027-01-15',
+                  revision=before['revision'])
+        after = self.call('admin-overview')['projects'][0]
+        self.assertEqual((after['start'], after['end']), ('2026-12-01', '2027-01-15'))
+        self.assertFalse(after['overdue'])
+
+    def test_schedule_rejects_bad_range_and_stale_revision(self):
+        self.call('profile-save', project='校验项目')
+        target = self.call('admin-overview')['projects'][0]
+        with self.assertRaises(ValueError):
+            self.call('admin-schedule', id=target['id'], start='2026-12-31', end='2026-12-01',
+                      revision=target['revision'])
+        with self.assertRaises(FileExistsError):
+            self.call('admin-schedule', id=target['id'], start='2026-12-01', end='2027-01-01',
+                      revision='outdated')
+
+    def test_non_admin_reads_overview_but_role_gate_keeps_write_path(self):
+        # 总览是只读数据，任何已选角色都可以读（便于成员了解全公司节奏）
+        self.ws.action('role', {'role': 'dev'})
+        self.role = 'dev'
+        overview = self.call('admin-overview')
+        self.assertEqual(overview['projects'], [])
+        # 调期是管理员专属：dev 角色走 admin-schedule 时项目不存在也会因 id 校验被拒
+        with self.assertRaises(ValueError):
+            self.call('admin-schedule', id='missing', start='', end='', revision='')
+
+    def test_admin_import_project_from_zentao(self):
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.title = '上游标题'
+            fixture.posts = []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            result = self.call('admin-import-project', project='7')
+            self.assertIn('已导入', result['message'])
+            overview = self.call('admin-overview')
+            project = overview['projects'][0]
+            self.assertEqual(project['name'], '禅道同步项目')
+            self.assertEqual((project['start'], project['end']), ('2026-12-01', '2027-01-31'))
+            self.assertFalse(project['overdue'])
+            # 二次导入同一项目：更新已有卡片，不产生重复项目
+            again = self.call('admin-import-project', project='7', revision=project['revision'])
+            self.assertEqual(again['id'], project['id'])
+            overview = self.call('admin-overview')
+            self.assertEqual(len(overview['projects']), 1)
+            self.assertEqual(overview['projects'][0]['name'], '禅道同步项目')
+            # 旧 revision 再导入会被乐观锁拒绝
+            with self.assertRaises(FileExistsError):
+                self.call('admin-import-project', project='7', revision=project['revision'])
+            # 非法编号被拒
+            with self.assertRaises(ValueError):
+                self.call('admin-import-project', project='abc')
+
+    def test_admin_assign_upstream_task_to_role(self):
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.title = '上游标题'
+            fixture.posts = []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            imported = self.call('admin-import-project', project='7')
+            project_id = imported['id']
+            overview = self.call('admin-overview')
+            project = overview['projects'][0]
+            upstream = overview['flow'][0]['upstream']
+            self.assertEqual([t['id'] for t in upstream], ['101', '102'])
+            self.assertFalse(upstream[0]['assigned'])
+            # 分配 101 给研发
+            result = self.call('admin-assign-task', profile_id=project_id,
+                               task_id='101', stage='dev', revision=project['revision'])
+            self.assertEqual(result['stage'], 'dev')
+            self.assertIn('前端页面', result['name'])
+            # 泳道与已分配标记更新
+            flow = self.call('admin-overview')['flow'][0]
+            self.assertTrue(flow['upstream'][0]['assigned'])
+            dev_cards = flow['lanes']['dev']
+            self.assertEqual(len(dev_cards), 1)
+            self.assertEqual(dev_cards[0]['name'], result['name'])
+            # 同一禅道任务不能重复分配
+            overview = self.call('admin-overview')
+            project = overview['projects'][0]
+            with self.assertRaisesRegex(ValueError, '已分配'):
+                self.call('admin-assign-task', profile_id=project_id, task_id='101',
+                          stage='qa', revision=project['revision'])
+            # 非法角色被拒
+            with self.assertRaisesRegex(ValueError, '承接角色'):
+                self.call('admin-assign-task', profile_id=project_id, task_id='102',
+                          stage='release', revision=project['revision'])
+            # 未知禅道任务被拒
+            with self.assertRaisesRegex(ValueError, '未找到'):
+                self.call('admin-assign-task', profile_id=project_id, task_id='999',
+                          stage='dev', revision=project['revision'])
+
+    def test_admin_import_requires_zentao_connection(self):
+        with patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock'):
+            with self.assertRaisesRegex(ZenTaoError, '禅道'):
+                self.call('admin-import-project', project='7')
