@@ -323,9 +323,11 @@ class WorkspaceTests(unittest.TestCase):
         # Editing a project keeps its status.
         saved = self.call('profile-save', **dict(self.ws.read()['profiles'][sub], stack='React'))
         self.assertEqual(self.ws.read()['profiles'][saved['id']]['status'], '')
-        # The local task is gone from the active list but kept recoverable.
+        # A hard delete leaves nothing behind: not in the active list and not in a recovery store.
         self.assertNotIn(task['key'], self.ws.read()['tasks'])
-        self.assertIn(task['key'], self.ws.read()['removed_tasks'])
+        self.assertNotIn('removed_tasks', self.ws.read())
+        with self.assertRaisesRegex(ValueError, '任务已移出工作台'):
+            self.call('task-delete', task)
 
     def test_create_task_in_zentao(self):
         with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
@@ -348,6 +350,41 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual((sent['name'], sent['type'], sent['pri'], sent['module'], sent['estimate']),
                              ('新建的禅道任务', 'devel', '2', '4135', '8'))
             self.assertEqual(sent['assignedTo[]'], 'alice')
+
+    def test_delete_zentao_task_purges_every_local_trace(self):
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            remote = client.return_value
+            remote.assigned.return_value = [dict(id='42')]
+            remote.details.return_value = dict(id='42', name='删除我', project='项目')
+            remote.worklog.return_value = []
+            self.call('sync')
+            task = self.call('detail', key='zt-42')['task']
+            self.call('save', task, requirement='本机补充')
+        # Leave traces in a weekly bucket: a draft hour row, an hour log and the task copy.
+        data = self.ws.store.read()
+        week = next(iter(data))
+        data[week]['days'][week] = {'rows': [dict(id='r1', task_id='42', hours=100, status='draft', mode='finish', work='x')], 'note': '', 'version': 'approved'}
+        data[week]['logs']['l1'] = dict(id='l1', task_id='42', date='2026-12-15', hours=2, work='x', status='written')
+        self.ws.store.write(data)
+        materials = self.ws.store.materials.task_directory('42')
+        materials.mkdir(parents=True)
+        (materials / '任务资料.md').write_text('# 42')
+        self.call('task-delete', self.call('detail', key='zt-42')['task'])
+        data = self.ws.store.read()
+        self.assertNotIn('42', data[week]['tasks'])
+        self.assertNotIn('l1', data[week]['logs'])
+        self.assertEqual(data[week]['days'][next(iter(data[week]['days']))]['rows'], [])
+        self.assertEqual(data[week]['days'][next(iter(data[week]['days']))]['version'], '')
+        self.assertFalse(materials.exists())
+        self.assertNotIn('zt-42', self.ws.read()['tasks'])
+        # Only the id is remembered, so an automatic sync does not resurrect the deleted task.
+        self.assertEqual(self.ws.read().get('dismissed'), ['42'])
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            remote = client.return_value
+            remote.assigned.return_value = [dict(id='42', name='删除我', project='项目')]
+            result = self.call('sync')
+        self.assertEqual(result['keys'], [])
+        self.assertNotIn('zt-42', {t['key'] for t in self.ws.state()['tasks']})
 
     def test_loopback_sync_preserves_configuration_and_does_not_write_upstream(self):
         with serving(ThreadingHTTPServer(('127.0.0.1',0),ZenTaoFixture)) as fixture, \

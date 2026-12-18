@@ -1,6 +1,7 @@
 """Personal pipeline. ZenTao fields stay upstream-owned; decisions stay on this device."""
 from datetime import date
 import re
+import shutil
 from urllib.parse import urlsplit
 
 from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
@@ -412,6 +413,39 @@ class Workspace:
                     if (old['local_path'], old['branch']) != (new['local_path'], new['branch']):
                         self.store.check_finish_source(week, task['id'])
 
+    def purge_task(self, local, data, key, week, task):
+        """Hard delete a task from this machine. Nothing is kept for recovery.
+
+        Local tasks live in ``local['tasks']``. ZenTao tasks have a copy in every weekly bucket,
+        plus hour logs and draft rows keyed by the ZenTao id; all of them are removed. Attachments
+        and the generated reference file are erased outright instead of going to the cleanup backup.
+        The upstream ZenTao task is never touched; only its id is remembered so a later sync does
+        not silently bring the deleted task back.
+        """
+        ident = task['id']
+        if week:
+            for bucket in data.values():
+                bucket['tasks'].pop(ident, None)
+                bucket['logs'] = {i: log for i, log in bucket['logs'].items() if log['task_id'] != ident}
+                for draft in bucket['days'].values():
+                    if any(row.get('task_id') == ident for row in draft['rows']):
+                        draft['rows'] = [row for row in draft['rows'] if row.get('task_id') != ident]
+                        # Approval was bound to the previous content; make the draft confirm again.
+                        draft['version'] = ''
+            self.store.write(data)
+            dismissed = local.setdefault('dismissed', [])
+            if ident not in dismissed:
+                dismissed.append(ident)
+                atomic(self.path, json_text(local))
+        else:
+            local['tasks'].pop(key, None)
+            local.pop('removed_tasks', None)
+            atomic(self.path, json_text(local))
+        self.runs.forget(key)
+        directory = self.store.materials.task_directory(ident)
+        if directory.exists():
+            shutil.rmtree(directory, ignore_errors=True)
+
     def profile_action(self, local, name, body):
         profiles = local['profiles']
         ident = field(body, 'id', 64)
@@ -616,21 +650,11 @@ class Workspace:
                 work['archived'] = name == 'archive'
                 history(work, role, '归档到本机' if work['archived'] else '恢复任务')
             elif name == 'task-delete':
-                # Local tasks are removed for good (kept in removed_tasks). ZenTao tasks are only
-                # detached from this machine: the upstream task itself is never touched.
-                if week:
-                    task['active'] = False
-                    history(work, role, '从本机移出清单')
-                else:
-                    local.setdefault('removed_tasks', {})[key] = task
-                    local['tasks'].pop(key, None)
-                    persist()
-                    if item['attachments']:
-                        directory = self.store.materials.task_directory(task['id'])
-                        with self.store.materials.recycle([(directory, f"开发资料/{task['id']}")],
-                                                          {'task_id': task['id'], 'attachments': item['attachments']}):
-                            pass
-                    return {'removed': key}
+                # Hard delete: nothing is kept for recovery (archiving is the way to keep a task).
+                # ZenTao tasks: every local weekly copy, hour log and draft row is purged, and the
+                # material folder is erased. The upstream ZenTao task itself is never touched.
+                self.purge_task(local, data, key, week, task)
+                return {'removed': key}
             elif item['archived']:
                 raise ValueError('请先恢复已归档的任务。')
             elif name == 'save':

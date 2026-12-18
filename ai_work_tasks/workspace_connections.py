@@ -7,6 +7,7 @@ from datetime import timedelta, date
 from pathlib import Path
 
 from .runtime import atomic, configuration, json_text, service_url
+from .project_settings import read_workspace
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
 from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
@@ -259,9 +260,11 @@ def sync(root, day, links=None):
                 raise
             assigned = []
             warnings.append(f'读取指派列表失败，仅刷新已导入任务。{error}')
+        # Tasks deleted on this machine stay deleted: an automatic sync must not bring them back.
+        dismissed = set(read_workspace(root).get('dismissed', []))
         for row in assigned:
             key = row['id']
-            if key not in tasks and relevant(row, day):
+            if key not in tasks and key not in dismissed and relevant(row, day):
                 keys.append(key)
     updates = {}
     for key in keys:

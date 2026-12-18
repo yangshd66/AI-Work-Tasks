@@ -1121,18 +1121,17 @@ async function taskAction(action,id,b) {
       await navigate(action==='restore'?'tasks':page,action==='restore'?task.key:'');
       break;
     case 'task-delete': {
-      // Local tasks are removed from the workbench (attachments recycled, record kept for recovery);
-      // ZenTao tasks are only detached here, the upstream task is untouched.
+      // Hard delete: nothing is kept (archive is the way to keep a task). For a ZenTao task every
+      // local copy, hour log and draft row is erased; the upstream ZenTao task is not touched.
       const prompt=task.week
-        ? `从本机清单移出「${task.name}」？\n\n禅道里的任务不受影响，之后同步时也不会再自动导入。`
-        : `删除本机任务「${task.name}」？\n\n任务及其附件会从工作台移出，并保留在本机清理记录中以便找回。`;
+        ? `永久删除「${task.name}」？\n\n本机的任务副本、工时草稿和附件都会被清除，无法恢复。禅道里的任务不受影响。`
+        : `永久删除「${task.name}」？\n\n任务及附件会彻底清除，无法恢复。需要保留记录请改用「归档」。`;
       if (!leave() || !confirm(prompt)) return;
-      const remote=!!task.week;
       await post('task-delete',ref());
       state=await load();
       task=null;
       await navigate('tasks');
-      notice(remote?'已从本机清单移出。':'任务已删除。');
+      notice('任务已永久删除。');
       break;
     }
     case 'switch-stage':

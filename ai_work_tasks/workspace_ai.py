@@ -159,6 +159,12 @@ class Runs:
                     if job.get('_process'):
                         self._stop(job['_process'])
 
+    def forget(self, key):
+        """Drop a finished report once its task has been deleted."""
+        with self.lock:
+            if self.jobs.get(key, {}).get('state') != 'running':
+                self.jobs.pop(key, None)
+
     @staticmethod
     def _stop(process):
         if process.poll() is not None:
