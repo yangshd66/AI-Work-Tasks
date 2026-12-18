@@ -77,12 +77,15 @@ function showProfiles() {
 }
 function projectCard(p) {
   const rows=projectTasks(p), config=inherited(p);
-  return `<article class="tile dev project-tile" data-project="${h(p.id)}">
-    <div class="between"><i>${icon('folder')}</i><small>${h(p.release)}</small></div>
+  const archived=p.status==='archived';
+  return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
+    <div class="between"><i>${icon(archived?'archive':'folder')}</i><small>${h(p.release)}${archived?' · 已归档':''}</small></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
     <div class="path">${icon('code')}${h(config.stack || '未指定技术栈')} · ${h(tools[config.tool])}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周 ${rows.filter(t=>taskWeek(t)===state.week).length} 项</small>
-      ${button('project-open','进入项目','chevron','text',data(p.id))}</div></article>`;
+      <span class="actions">${archived
+        ? button('profile-reopen','恢复项目','back','',data(p.id))
+        : button('profile-archive','归档','archive','quiet',data(p.id))+button('project-open','进入项目','chevron','text',data(p.id))}</span></div></article>`;
 }
 /* Sub projects shown as a mini timeline inside the main project's period (or the subs' own span). */
 const collapsed = new Set();
@@ -97,11 +100,13 @@ function timelineMarkup(parent, subs) {
     ${subs.map(s=>{
       const rows=projectTasks(s), l=pct(toTs(s.start)), r=pct(toTs(s.end));
       const left=l ?? 0, width=(r ?? 100) - left;
-      return `<div class="sub-project" data-action="project-open" ${data(s.id)} role="button" tabindex="0">
-        <i>${icon('branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
+      const done=s.status==='done';
+      return `<div class="sub-project${done?' done':''}" data-action="project-open" ${data(s.id)} role="button" tabindex="0">
+        <i>${icon(done?'check':'branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
           <small>${h(s.release || '未设版本')}${s.zentao_id?' · 禅道 #'+h(s.zentao_id):''} · ${rows.length} 项任务${s.start||s.end?' · '+h(projectPeriod(s)):' · 未设周期'}</small></span>
         <span class="tl-track"><span class="tl-bar${s.start||s.end?'':' unset'}" style="left:${left.toFixed(1)}%;width:${Math.max(width,3).toFixed(1)}%"></span></span>
-        ${mini('profile','子项目设置','settings',data(s.id))}</div>`;
+        <span class="actions">${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结子项目',done?'back':'check',data(s.id))}
+          ${mini('profile','子项目设置','settings',data(s.id))}</span></div>`;
     }).join('')}`;
 }
 function projectList() {
@@ -112,23 +117,28 @@ function projectList() {
   const needle=query.trim().toLowerCase();
   const matches = p => [p.project,p.release,p.stack].join(' ').toLowerCase().includes(needle);
   const hit = p => matches(p) || subProjects(p.id).some(matches);
-  const projects=mainProjects().filter(hit);
+  const active=mainProjects().filter(p=>p.status!=='archived').filter(hit);
+  const archived=mainProjects().filter(p=>p.status==='archived').filter(hit);
   const unbound=[...unmatched.values()].filter(t => [t.project].join(' ').toLowerCase().includes(needle));
-  const empty=projects.length?'':blank(query?'未找到项目':'建立第一个主项目',
+  const empty=active.length?'':blank(query?'未找到项目':'建立第一个主项目',
     '主项目对应本地的大项目（如 Gridview、SACP、Fabricview），子项目挂在主项目下，可绑定各自的禅道版本。',
     button('profile','新建主项目','plus','primary'),'dev');
-  $('#project-list').innerHTML=`<div class="cards">${projects.map(p=>{
+  const group = p => {
     const subs=subProjects(p.id).filter(matches);
     const all=subProjects(p.id), open=!collapsed.has(p.id);
     return `<div class="project-group" data-project="${h(p.id)}">${projectCard(p)}
       ${all.length?`<div class="sub-projects" ${open?'':'hidden'}>${timelineMarkup(p,subs)}
         <div class="between sub-foot">${button('profile-sub','＋ 新建子项目','plus','text',data(p.id))}
-          <small>${all.length} 个子项目${subs.length!==all.length?' · 显示 '+subs.length:''}</small></div></div>
+          <small>${all.length} 个子项目${subs.length!==all.length?' · 显示 '+subs.length:''}${all.filter(s=>s.status==='done').length?' · 已完结 '+all.filter(s=>s.status==='done').length:''}</small></div></div>
       ${button('group-toggle',open?'收起子项目':'展开子项目 · '+all.length,'chevron','text toggle',data(p.id))}`:''}
     </div>`;
-  }).join('')}</div>
+  };
+  $('#project-list').innerHTML=`<div class="cards">${active.map(group).join('')}</div>
     ${unbound.length?`<section class="settings stack"><h2>待关联项目</h2>${unbound.map(t=>`<div class="between">
       <span>${h(t.project)} ${t.project_id?' · 禅道 #'+h(t.project_id):''}</span>${button('project-bind','建立项目','plus','',data(t.key))}</div>`).join('')}</section>`:''}
+    ${archived.length?`<details class="settings stack archived-projects"><summary>已归档 · ${archived.length}</summary>
+      <p class="hint">一段时间没有相关任务的主项目可以归档，不再占用项目列表；恢复后立即可用。</p>
+      <div class="cards">${archived.map(group).join('')}</div></details>`:''}
     ${empty}`;
 }
 function showProject(id) {
@@ -137,16 +147,25 @@ function showProject(id) {
   openedProject=id;
   const cfg=inherited(p);
   const parent=projectById(p.parent_id);
+  const status=p.status || '';
+  const statusAction=status==='archived' ? button('profile-reopen','恢复项目','back','',data(id))
+    : status==='done' ? button('profile-reopen','重新开启','back','',data(id))
+    : parent ? button('profile-finish','完结子项目','check','',data(id))
+    : button('profile-archive','归档项目','archive','',data(id));
   $('.page-head h1').textContent=parent?`${parent.project} · 子项目`:'项目';
   $('.page-head .actions').innerHTML=button('project-list','全部项目','back','quiet')+
     button('profile','项目设置','settings','',data(id))+
-    (parent?'':button('profile-sub','新建子项目','plus','',data(id)))+
-    button('project-task','新建任务','plus','primary');
+    (parent || status==='archived'?'':button('profile-sub','新建子项目','plus','',data(id)))+
+    statusAction+
+    (status==='archived'?'':button('project-task','新建任务','plus','primary'));
   const rows=projectTasks(p);
   const stories=p.stories || [];
   const weeks=[...new Set(rows.flatMap(t=>t.weeks || [taskWeek(t)]).filter(Boolean))].sort().reverse();
   const remote=[...new Set(rows.filter(t=>t.week && !t.story_id && t.story).map(t=>t.story))];
+  const banner={archived:'该项目已归档，不再出现在项目列表中。恢复后可继续新建任务。',
+    done:'该子项目已完结。重新开启后可继续新建任务。'}[status];
   $('#content').innerHTML=`<div class="page project-page">
+    ${banner?`<p class="status-banner">${icon(status==='done'?'check':'archive')}${h(banner)}</p>`:''}
     <section class="settings stack small-gap"><div class="between"><h2>${h(projectLabel(p))}</h2>
       <small>${h(p.start || p.end ? projectPeriod(p) : '')}</small></div>
       ${parent?`<p class="parent-line">${icon('folder')}所属主项目
@@ -255,6 +274,61 @@ async function projectAction(action,id) {
   if (action==='project-bind') return editProfile('',state.tasks.find(t=>t.key===id));
   if (action==='profile') return editProfile(id);
   if (action==='profile-sub') return editProfile('',{parent_id:id});
+  if (action==='profile-finish' || action==='profile-archive' || action==='profile-reopen') {
+    const p=projectById(id);
+    if (!p) return;
+    const label=projectLabel(p);
+    const prompt={ 'profile-finish':`完结「${label}」？完结后不再出现在进行中的子项目里，可随时重新开启。`,
+      'profile-archive':`归档「${label}」？一段时间没有相关任务的主项目可以归档，不再占用项目列表；可随时恢复。`,
+      'profile-reopen':(p.status==='archived'?'恢复':'重新开启')+`「${label}」？`}[action];
+    if (!confirm(prompt)) return;
+    try {
+      await post(action,{id,revision:p.revision});
+    } catch (error) {
+      // Blocked by unfinished bound tasks: the backend lists them.
+      pop('无法' + (action==='profile-finish'?'完结':'归档'), `<p>${h(error.message)}</p>
+        <p class="hint">请先在相关任务里推进到「完成」，或打开任务把「所属项目」改为其他项目后再试。</p>`,
+        button('close','知道了','check','primary'),'blocked');
+      return;
+    }
+    state=await load();
+    query='';
+    showProject(id);
+    return notice({ 'profile-finish':'子项目已完结。','profile-archive':'项目已归档。','profile-reopen':'项目已恢复。' }[action]);
+  }
+  if (action==='task-create' || action==='zentao-create') {
+    const form=$('#dialog-body');
+    const values=formData(form);
+    if (!values.name.trim()) throw new Error('请填写任务名称。');
+    if (values.estimate && !(Number(values.estimate) >= 0)) throw new Error('请检查预计工时。');
+    if (values.estStarted && values.deadline && values.estStarted > values.deadline) throw new Error('截止日期不能早于开始日期。');
+    const profileId=id || openedProject;
+    if (action==='zentao-create') {
+      const result=await post('zentao-create',{...values,project:id,day:state.week});
+      closeModal(true);
+      state=await load();
+      await navigate('tasks','',true);
+      // The imported task is bound to this sub project through its ZenTao project id.
+      await openTask('zt-'+result.id);
+      return notice(result.message || '已在禅道创建任务。');
+    }
+    // Local task: ZenTao-only fields are folded into the description so nothing is lost.
+    const notes=[
+      values.type && values.type!=='devel' ? `类型：${ZENTAO_TYPES[values.type]}` : '',
+      values.pri ? `优先级：${values.pri}` : '',
+      values.estimate ? `预计工时：${values.estimate} 小时` : '',
+      values.deadline ? `截止日期：${values.deadline}` : '',
+    ].filter(Boolean).join('\n');
+    const body={name:values.name,profile_id:profileId,story_id:values.story_id || '',
+      requirement:[notes,values.desc || ''].filter(Boolean).join('\n\n'),acceptance:values.acceptance || '',
+      task_week:values.estStarted || state.week,inherit_skills:true,selected:[],resources:[],cases:[],routes:''};
+    const result=await post('save',body);
+    closeModal(true);
+    await navigate('tasks','',true);
+    task=result.task;
+    acceptTask(result);
+    return notice('任务已在本机创建。');
+  }
   if (action==='story') return editStory(id);
   if (action==='remote-story') {
     const source=projectTasks(projectById(openedProject)).find(t=>t.week && t.story===id);
@@ -264,8 +338,8 @@ async function projectAction(action,id) {
   if (action==='project-task' || action==='project-detail') {
     const profileId=openedProject;
     if (action==='project-detail') return navigate('tasks',id);
-    await navigate('tasks','',true);
-    return openTask('',profileId,id);
+    // Story pre-selected: still offer the ZenTao-style form, the story is passed along for local creation.
+    return newTaskDialog(profileId,id);
   }
   const story=action.startsWith('story-');
   const p=projectById(story?openedProject:id);
@@ -281,6 +355,55 @@ async function projectAction(action,id) {
 }
 
 
+/* New task: a ZenTao-style form. Same fields work for both targets —
+   "仅本机创建" saves a local task, "在禅道创建" posts to ZenTao then imports it. */
+const ZENTAO_TYPES = {devel:'开发',test:'测试',design:'设计',study:'研究',discuss:'讨论',affair:'事务',misc:'管理',story:'需求',install:'实施'};
+async function newTaskDialog(profileId, storyId='') {
+  const p=projectById(profileId);
+  const stories=p?.stories || [];
+  const story=stories.find(s=>s.id===storyId);
+  const zt=p?.zentao_id;
+  const canZentao=Boolean(zt && state.connections.zentao_ready);
+  const today=state.today || '';
+  const defaultStart=today, defaultEnd=shiftDay(today,7);
+  const storyChoices={'':'不关联',...choiceMap(stories,s=>s.title)};
+  pop('新建任务' + (p?` · ${projectLabel(p)}`:''),
+    `<div class="grid">${input('name','任务名称',story?.title || '','本周要完成什么？','maxlength="500"')}
+      ${select('type','任务类型',ZENTAO_TYPES,'devel')}</div>
+    <div class="grid">${select('pri','优先级',{1:'1 · 最高',2:'2 · 较高',3:'3 · 普通',4:'4 · 较低'},3)}
+      ${input('estimate','预计工时（小时）','','如 8 或 0.5','inputmode="decimal"')}
+      ${canZentao?select('module','所属模块',{'0':'正在读取模块…'} , '0'):''}
+      ${select('story_id','关联需求',storyChoices,story?.id || '')}</div>
+    <div class="grid">${input('estStarted','开始日期',defaultStart,'','type="date"')}
+      ${input('deadline','截止日期',defaultEnd,'','type="date"')}
+      ${canZentao?input('assignedTo','指派给',state.connections.zentao_account || '','留空则指派给自己','maxlength="100"'):''}</div>
+    ${canZentao?'':'<p class="hint">该子项目未绑定禅道项目或禅道尚未连接，只能在本机创建任务。绑定后即可直接在禅道创建。</p>'}
+    ${area('desc','任务描述',story?.requirement || '','目标、范围和注意事项',5,20000)}
+    ${area('acceptance','验收条件',story?.acceptance || '','怎样算完成',3,8000)}
+    <p class="hint">本机创建：工时、开始日期会记入任务，截止日期写入任务说明。禅道创建：所有字段按禅道任务提交，创建后自动导入本周清单。</p>`,
+    button('close','取消')+
+    button('task-create','仅本机创建','check','',data(profileId||''))+
+    (canZentao?button('zentao-create','在禅道创建','external','primary',`${data(zt)} disabled`):''),'task-create',true);
+  $('[name=name]')?.focus();
+  if (canZentao) {
+    const sel=$('#dialog-body [name=module]');
+    loadModules(zt,sel,$('[data-action=zentao-create]',modal),$('#dialog-body'));
+  }
+}
+/* Module options come from ZenTao's create form; runs in the background so the dialog is usable at once. */
+async function loadModules(zt, sel, submit, dialog) {
+  try {
+    const {modules={}}=await post('zentao-form',{project:zt});
+    if (!document.contains(dialog)) return;
+    sel.innerHTML=options({'0':'/',...modules},sel.value);
+  } catch (error) {
+    if (!document.contains(dialog)) return;
+    sel.closest('label').hidden=true;
+    // Without the module list ZenTao still accepts the root module (0), so allow submitting.
+    $('.warning',modal).textContent=`未能读取禅道模块列表，将按根模块创建。${error.message}`;
+  }
+  if (submit) submit.disabled=false;
+}
 function taskIdentity(t) {
   const project=projectById(t.profile_id);
   const loose=t.profile_id?'':t.project || '';

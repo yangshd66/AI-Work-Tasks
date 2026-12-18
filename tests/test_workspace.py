@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
 from ai_work_tasks.runtime import now
@@ -45,8 +46,14 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.posts.append(self.path)
-        self.rfile.read(int(self.headers['Content-Length']))
-        self.reply({'result': 'success' if self.path == '/user-login.html' else 'fail'})
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        if self.path == '/user-login.html':
+            return self.reply({'result': 'success'})
+        if self.path == '/task-create-831-0-0.html':
+            fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
+            self.server.created.append(fields)
+            return self.reply({'result': 'success', 'id': 62720, 'locate': '/task-view-62720.html'})
+        self.reply({'result': 'fail'})
 
     def do_GET(self):
         task = dict(id=18, name=self.server.title, assignedTo='alice', status='doing',
@@ -54,6 +61,10 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                                       '<a href="javascript:alert(1)">跳过</a>')
         if self.path == '/user-login.html':
             return self.reply('<input name="verifyRand" value="abc">')
+        if self.path == '/task-create-831-0-0.html':
+            return self.reply("<form id='dataform' method='post'>"
+                              "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
+                              "<input name='name'><select name='type'></select></form>")
         if self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
@@ -86,6 +97,9 @@ class WorkspaceTests(unittest.TestCase):
 
     def create(self, **params):
         return self.call('save', name='本机任务', requirement='展示用户', acceptance='输入可以清空', **params)['task']
+
+    def profile_action(self, action, ident):
+        return self.call(action, id=ident, revision=self.ws.read()['profiles'][ident]['revision'])
 
     def switch(self, role):
         self.role = role
@@ -286,6 +300,54 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
                 self.call('connections-save', **{field: value})
         self.assertFalse((self.root / 'local.json').exists())
+
+    def test_project_finish_archive_and_task_delete(self):
+        main = self.call('profile-save', project='SACP', stack='Vue')['id']
+        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main)['id']
+        task = self.create(profile_id=sub)
+        # Sub project cannot finish while a bound task is open.
+        with self.assertRaisesRegex(ValueError, '请先完结相关绑定任务'):
+            self.profile_action('profile-finish', sub)
+        # Main project archives only when its sub projects' tasks are done too.
+        with self.assertRaisesRegex(ValueError, '请先完结相关绑定任务'):
+            self.profile_action('profile-archive', main)
+        with self.assertRaisesRegex(ValueError, '归档只用于主项目'):
+            self.profile_action('profile-archive', sub)
+        with self.assertRaisesRegex(ValueError, '子项目才需要完结'):
+            self.profile_action('profile-finish', main)
+        # Detach the task, then both operations succeed.
+        self.call('task-delete', task)
+        self.assertEqual(self.profile_action('profile-finish', sub)['status'], 'done')
+        self.assertEqual(self.profile_action('profile-archive', main)['status'], 'archived')
+        self.assertEqual(self.profile_action('profile-reopen', sub)['status'], '')
+        # Editing a project keeps its status.
+        saved = self.call('profile-save', **dict(self.ws.read()['profiles'][sub], stack='React'))
+        self.assertEqual(self.ws.read()['profiles'][saved['id']]['status'], '')
+        # The local task is gone from the active list but kept recoverable.
+        self.assertNotIn(task['key'], self.ws.read()['tasks'])
+        self.assertIn(task['key'], self.ws.read()['removed_tasks'])
+
+    def test_create_task_in_zentao(self):
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.posts = []
+            fixture.title = '上游标题'
+            fixture.created = []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            form = self.call('zentao-form', project='831')
+            self.assertEqual(form['modules']['4135'], '/统一监控')
+            with self.assertRaisesRegex(ValueError, '请先为子项目绑定禅道项目'):
+                self.call('zentao-create', project='', name='x')
+            with self.assertRaisesRegex(ValueError, '请填写任务名称'):
+                self.call('zentao-create', project='831', name='')
+            result = self.call('zentao-create', project='831', name='新建的禅道任务', type='devel', pri=2,
+                               module='4135', estimate=8, estStarted='2026-12-14', deadline='2026-12-20')
+            self.assertEqual((result['id'], result['url']), ('62720', '/task-view-62720.html'))
+            sent = fixture.created[0]
+            self.assertEqual((sent['name'], sent['type'], sent['pri'], sent['module'], sent['estimate']),
+                             ('新建的禅道任务', 'devel', '2', '4135', '8'))
+            self.assertEqual(sent['assignedTo[]'], 'alice')
 
     def test_loopback_sync_preserves_configuration_and_does_not_write_upstream(self):
         with serving(ThreadingHTTPServer(('127.0.0.1',0),ZenTaoFixture)) as fixture, \

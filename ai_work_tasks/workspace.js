@@ -685,7 +685,7 @@ function renderTask(keepPosition=false) {
     <div class="between title">
       <div><div class="byline">${t.week ? (external(t.url,'禅道 #' + t.id) || '禅道 #'+h(t.id)) : '本机任务'}<span>·</span>${h(t.project || '未分配项目')} ${h(t.release)}</div>
       <h2>${h(t.name || '新建任务')}${t.profile_id ? button('goto-project','查看项目','folder','text',data(t.profile_id)):''}</h2></div>
-      <div class="actions">${buttons}${t.key && !t.archived ? mini('archive','归档任务','archive'):''}</div></div>
+      <div class="actions">${buttons}${t.key && !t.archived ? mini('archive','归档任务','archive')+mini('task-delete','删除任务','trash'):''}</div></div>
     <div class="tabs">${Object.entries(tabs).map(([key,name])=>button('tab',name,'',tab===key?'current':'',data(key))).join('')}</div>
     </div>
     <form id="task-form" class="form-scroll">
@@ -1120,6 +1120,21 @@ async function taskAction(action,id,b) {
       state=await load();
       await navigate(action==='restore'?'tasks':page,action==='restore'?task.key:'');
       break;
+    case 'task-delete': {
+      // Local tasks are removed from the workbench (attachments recycled, record kept for recovery);
+      // ZenTao tasks are only detached here, the upstream task is untouched.
+      const prompt=task.week
+        ? `从本机清单移出「${task.name}」？\n\n禅道里的任务不受影响，之后同步时也不会再自动导入。`
+        : `删除本机任务「${task.name}」？\n\n任务及其附件会从工作台移出，并保留在本机清理记录中以便找回。`;
+      if (!leave() || !confirm(prompt)) return;
+      const remote=!!task.week;
+      await post('task-delete',ref());
+      state=await load();
+      task=null;
+      await navigate('tasks');
+      notice(remote?'已从本机清单移出。':'任务已删除。');
+      break;
+    }
     case 'switch-stage':
       if (leave()) await chooseRole(task.stage==='release'?'qa':task.stage);
       break;
@@ -1231,6 +1246,8 @@ async function dispatch(b) {
     case 'defaults-save':
     case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
+    case 'profile-finish': case 'profile-archive': case 'profile-reopen':
+    case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
       await projectAction(action,id); break;

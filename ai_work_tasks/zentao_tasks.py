@@ -3,7 +3,9 @@ import hashlib
 import http.cookiejar
 import json
 import os
+import random
 import re
+import time
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
@@ -309,3 +311,44 @@ class ZenTao:
         result = self.request(form, payload, referer=form, ajax=True)
         if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
             raise Rejected('禅道拒绝了完成请求，请核对耗时、完成时间和交付物。')
+
+    # ---- create task -------------------------------------------------------------
+    CREATE_TYPES = {'devel': '开发', 'test': '测试', 'design': '设计', 'study': '研究',
+                    'discuss': '讨论', 'affair': '事务', 'misc': '管理', 'story': '需求', 'install': '实施'}
+
+    def create_form(self, project):
+        """GET the create page to learn the execution's modules and confirm the form is available."""
+        path = f'/task-create-{project}-0-0.html'
+        form = self.request(path, referer='/my-task-assignedTo.html')
+        if not re.search(r'<form[^>]*id=[\'"]dataform[\'"]', form) or 'name=\'name\'' not in form:
+            raise Rejected(f'禅道项目 #{project} 的建任务表单不可用，请确认项目编号和权限。')
+        modules = {}
+        for value, label in re.findall(r'<option[^>]*value=[\'"](\d+)[\'"][^>]*>([^<]*)</option>',
+                                       (re.search(r'<select[^>]*name=[\'"]module[\'"][^>]*>(.*?)</select>', form, re.S) or ['', ''])[1]):
+            modules[value] = label.strip()
+        return path, modules
+
+    def create_task(self, project, row):
+        """POST a new task. ``row`` carries name/type/pri/module/story/estimate/estStarted/deadline/assignedTo/desc."""
+        path, modules = self.create_form(project)
+        if row.get('module') and row['module'] not in modules and row['module'] != '0':
+            raise Rejected('所属模块不在该项目的可选范围内，请重新选择。')
+        payload = {
+            'project': project, 'module': row.get('module') or '0', 'type': row.get('type') or 'devel',
+            'pri': str(row.get('pri') or 3), 'story': row.get('story') or '0',
+            'assignedTo[]': row.get('assignedTo') or self.account, 'estimate': work_hours_text(row['estimate']),
+            'estStarted': row.get('estStarted') or '', 'deadline': row.get('deadline') or '',
+            'name': row['name'], 'desc': row.get('desc') or '', 'status': 'wait', 'multiple': '0',
+            'uid': f'{int(time.time() * 1000)}{random.randint(1000, 9999)}',
+        }
+        result = self.request(path, payload, referer=path, ajax=True)
+        try:
+            reply = self.json(result)
+        except ZenTaoError:
+            reply = {}
+        if reply.get('result') != 'success':
+            raise Rejected(reply.get('message') or '禅道拒绝了新建任务，请核对必填项和权限。')
+        ident = re.search(r'task-view-(\d+)', json.dumps(reply, ensure_ascii=False))
+        if not ident:
+            raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
+        return ident.group(1)

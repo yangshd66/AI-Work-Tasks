@@ -471,7 +471,8 @@ class Workspace:
                 values['local_path'] = str(local_project(values['local_path'])[0])
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
-                                   start=start, end=end, stories=old.get('stories', []), revision=serial())
+                                   start=start, end=end, stories=old.get('stories', []), revision=serial(),
+                                   status=old.get('status', ''))
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':
@@ -480,6 +481,28 @@ class Workspace:
             if any(resolve(local, t)['profile_id'] == ident for _, t in self.records(local, self.store.read()).values()):
                 raise ValueError('项目仍有关联任务，请先调整所属项目。')
             local.setdefault('removed_profiles', []).append(profiles.pop(ident))
+        elif name in ('profile-finish', 'profile-archive', 'profile-reopen'):
+            # Sub projects finish (all bound tasks must be done or unbound); main projects archive.
+            parent = old.get('parent_id')
+            if name == 'profile-finish' and not parent:
+                raise ValueError('主项目请使用归档，子项目才需要完结。')
+            if name == 'profile-archive' and parent:
+                raise ValueError('子项目请使用完结，归档只用于主项目。')
+            if name != 'profile-reopen':
+                open_rows = [t for _, t in self.records(local, self.store.read()).values()
+                             if resolve(local, t)['profile_id'] == ident and t['workspace'].get('stage') != 'done']
+                if name == 'profile-archive':
+                    open_rows = [t for _, t in self.records(local, self.store.read()).values()
+                                 if resolve(local, t)['profile_id'] in ({ident} | {k for k, p in profiles.items() if p.get('parent_id') == ident})
+                                 and t['workspace'].get('stage') != 'done']
+                if open_rows:
+                    raise ValueError(
+                        '请先完结相关绑定任务，或解除任务与该项目的关联后再关闭：'
+                        + '、'.join(t.get('name', '')[:30] for t in open_rows[:5])
+                        + ('…' if len(open_rows) > 5 else ''))
+            profiles[ident] = dict(old, status='' if name == 'profile-reopen' else ('done' if name == 'profile-finish' else 'archived'),
+                                   revision=serial())
+            return {'id': ident, 'status': profiles[ident]['status']}
         else:
             stories = list(old.get('stories', []))
             sid = field(body, 'story_id', 64)
@@ -506,7 +529,7 @@ class Workspace:
         return {'id': ident}
 
     def action(self, name, body, *, staged=None):
-        if name in ('connections-save', 'connections-test', 'sync'):
+        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form'):
             return connections.action(self.root, name, body)
         if name == 'stop':
             self.runs.cancel(field(body, 'id', 40))
@@ -533,6 +556,12 @@ class Workspace:
             if not local['role'] or body.get('role') != local['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             return {'task': self.view(local, data, key, *self.record(local, data, key))}
+        if name == 'zentao-create':
+            # Writes to the upstream system. Role check first, and outside the store lock because
+            # the import step takes that lock itself.
+            if not self.read()['role'] or body.get('role') != self.read()['role']:
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            return connections.action(self.root, name, body)
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
         if name.startswith(('skill-', 'skills-')):
@@ -546,7 +575,8 @@ class Workspace:
             role = local['role']
             if role not in ROLES or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
-            if name in ('defaults-save', 'profile-save', 'profile-delete', 'story-save', 'story-delete'):
+            if name in ('defaults-save', 'profile-save', 'profile-delete', 'story-save', 'story-delete',
+                        'profile-finish', 'profile-archive', 'profile-reopen'):
                 before = {**local, 'profiles': dict(local['profiles'])}
                 result = self.profile_action(local, name, body)
                 self.check_pending_sources(before, local)
@@ -571,7 +601,7 @@ class Workspace:
                 work.pop('inspection', None)
             if name == 'preview':
                 return self.run(name, work, item, role, body)
-            if name in ('transition', 'archive', 'launch') and any(
+            if name in ('transition', 'archive', 'launch', 'task-delete') and any(
                     job['task'] == key and job['state'] == 'running' for job in self.runs.state(summary=True)):
                 raise ValueError('当前任务的 AI 仍在运行，请等待结束或先停止运行。')
 
@@ -585,6 +615,22 @@ class Workspace:
             if name in ('archive', 'restore'):
                 work['archived'] = name == 'archive'
                 history(work, role, '归档到本机' if work['archived'] else '恢复任务')
+            elif name == 'task-delete':
+                # Local tasks are removed for good (kept in removed_tasks). ZenTao tasks are only
+                # detached from this machine: the upstream task itself is never touched.
+                if week:
+                    task['active'] = False
+                    history(work, role, '从本机移出清单')
+                else:
+                    local.setdefault('removed_tasks', {})[key] = task
+                    local['tasks'].pop(key, None)
+                    persist()
+                    if item['attachments']:
+                        directory = self.store.materials.task_directory(task['id'])
+                        with self.store.materials.recycle([(directory, f"开发资料/{task['id']}")],
+                                                          {'task_id': task['id'], 'attachments': item['attachments']}):
+                            pass
+                    return {'removed': key}
             elif item['archived']:
                 raise ValueError('请先恢复已归档的任务。')
             elif name == 'save':

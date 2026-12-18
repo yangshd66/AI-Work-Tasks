@@ -188,6 +188,39 @@ def relevant(task, day):
 def action(root, name, body):
     if name == 'connections-save':
         return save_settings(root, body)
+    if name == 'zentao-form':
+        # Read-only: the create form's selectable modules for a ZenTao project.
+        project = str(body.get('project') or '')
+        if not project.isdigit():
+            raise ValueError('请先为子项目绑定禅道项目。')
+        _, modules = ZenTao(root).create_form(project)
+        return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
+    if name == 'zentao-create':
+        # Create a real task in ZenTao, then import it into this week's list like a normal sync.
+        row = {
+            'name': clean(body.get('name', ''), 500, '请填写任务名称。'),
+            'type': body.get('type') or 'devel', 'pri': int(body.get('pri') or 3),
+            'module': str(body.get('module') or '0'), 'story': str(body.get('story') or '0'),
+            'assignedTo': body.get('assignedTo') or '', 'estimate': float(body.get('estimate') or 0),
+            'estStarted': clean(body.get('estStarted', ''), 10, '请检查开始日期。'),
+            'deadline': clean(body.get('deadline', ''), 10, '请检查截止日期。'),
+            'desc': clean(body.get('desc', ''), 20000, '任务描述过长。'),
+        }
+        if not row['name']:
+            raise ValueError('请填写任务名称。')
+        if row['type'] not in ZenTao.CREATE_TYPES:
+            raise ValueError('请选择有效的任务类型。')
+        if row['pri'] not in (1, 2, 3, 4):
+            raise ValueError('请选择 1 到 4 的优先级。')
+        if not 0 <= row['estimate'] <= 1000:
+            raise ValueError('请检查预计工时。')
+        project = str(body.get('project') or '')
+        if not project.isdigit():
+            raise ValueError('请先为子项目绑定禅道项目。')
+        ident = ZenTao(root).create_task(project, row)
+        result = sync(root, workday(body.get('day')), ident)
+        result.update(id=ident, url=f'/task-view-{ident}.html')
+        return result
     if name == 'connections-test':
         service = body.get('service')
         if service == 'zentao':

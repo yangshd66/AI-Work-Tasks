@@ -617,6 +617,8 @@ dialog footer .actions { margin-left:auto }
 
 /* ========== 主项目 / 子项目 ========== */
 .project-group { display:flex; flex-direction:column; gap:8px; min-width:0 }
+/* Project groups carry a timeline and sub-project rows: give them room and stretch single cards. */
+#project-list .cards { grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr)) }
 .project-group .project-tile { height:100% }
 .sub-projects { display:flex; flex-direction:column; gap:4px; padding:8px 10px 6px 16px; margin-left:18px; border-left:1.5px solid var(--line-strong);
   border-radius:var(--r-md); background:color-mix(in srgb,var(--canvas) 60%, transparent) }
@@ -636,6 +638,12 @@ dialog footer .actions { margin-left:auto }
 .sub-project .tl-bar { position:absolute; top:0; height:100%; border-radius:3px; background:linear-gradient(90deg,var(--accent),var(--accent-2)); opacity:.9 }
 .sub-project .tl-bar.unset { background:var(--line-strong); opacity:.6 }
 .sub-project .mini { position:relative; z-index:1 }
+.sub-project .actions { display:flex; align-items:center; gap:2px; position:relative; z-index:1 }
+/* Finished sub project: muted, check icon, bar fades to the line colour. */
+.sub-project.done { opacity:.72 }
+.sub-project.done .sub-body strong { text-decoration:line-through; text-decoration-color:var(--faint); text-decoration-thickness:1px }
+.sub-project.done i { color:var(--green); background:color-mix(in srgb,var(--green) 12%, transparent) }
+.sub-project.done .tl-bar { background:var(--line-strong); opacity:.7 }
 .sub-foot { padding:2px 4px 0 }
 .sub-foot small { color:var(--faint); font-size:var(--fs-caption) }
 .toggle { align-self:flex-start; margin-left:4px; color:var(--muted); padding:4px 8px; min-height:26px; font-size:var(--fs-caption) }
@@ -647,6 +655,15 @@ dialog footer .actions { margin-left:auto }
 .parent-line .icon { width:15px; height:15px }
 button.link { border:0; background:none; padding:0; color:var(--green); font:inherit; font-weight:600; text-decoration:underline; text-underline-offset:3px; cursor:pointer }
 button.link:hover { color:var(--ink) }
+/* Project status: archived main projects and the status banner on a project page. */
+.project-tile.archived { opacity:.78; border-style:dashed }
+.project-tile.archived .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
+.project-tile .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
+.status-banner { display:flex; align-items:center; gap:8px; margin:0; padding:10px 14px; border-radius:var(--r-md);
+  background:color-mix(in srgb,var(--canvas) 70%, transparent); color:var(--muted); font-size:var(--fs-sub) }
+.status-banner .icon { width:16px; height:16px; flex:none; color:var(--tone) }
+details.archived-projects > summary { color:var(--muted); font-weight:600; cursor:pointer; padding:4px 0 }
+details.archived-projects .cards { margin-top:10px }
 /* 个人配置：代码目录列表 + AI 工具优先级 */
 .root-line { padding:8px 10px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
 .root-line .path-text { display:flex; align-items:center; gap:8px; min-width:0; font-size:var(--fs-sub); overflow-wrap:anywhere }
