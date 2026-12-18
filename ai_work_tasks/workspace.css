@@ -43,7 +43,7 @@
   --fs-body: 14px; --fs-sub: 13px; --fs-caption: 12px;
   /* 主题令牌 · 薄荷（默认）。切换主题只覆盖这一组与上方色板，组件规则一律引用变量 */
   --accent: #11694f; --accent-2: #2a9d74; --accent-ink: #ffffff;
-  --shadow-accent: 0 1px 2px #092e1d12;
+  --shadow-accent: 0 1px 2px #092e1d12; --shadow-accent-hover: 0 6px 16px #11694f40;
   --brand-ink: #17392e; --row-ink: #24322d;
   --bg: #fafbfa; --side: #f5f8f6; --side-hover: #eaf0ec; --side-active: #def0e6; --side-active-ink: #106344;
   --hover: #f4f7f5; --quiet-hover: #eef3f0; --chip: #f1f4f2;
@@ -73,15 +73,17 @@ button, input, select, textarea { font:inherit; color:inherit; outline:none; bac
 button, .nav {
   display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid var(--line-strong);
   border-radius:var(--r-md); min-height:35px; padding:7px 14px; line-height:1.4; font-size:var(--fs-sub); font-weight:500;
-  white-space:nowrap; cursor:pointer; flex-shrink:0; transition:background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  white-space:nowrap; cursor:pointer; flex-shrink:0; transition:background var(--t-fast), color var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
 }
-button:hover, .nav:hover { background:var(--hover); text-decoration:none; border-color:var(--line-strong) }
+/* Hover states stay in the theme hue: neutral grey is reserved for disabled, never for interaction. */
+button:hover, .nav:hover { background:var(--tint); color:var(--accent); border-color:var(--accent); text-decoration:none }
 button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible { outline:3px solid var(--focus-ring); outline-offset:2px }
 button:disabled { cursor:default; opacity:.52 }
 button.primary,.ai-button { color:var(--accent-ink); background:linear-gradient(135deg,var(--accent) 0%,var(--accent-2) 100%); border-color:transparent; box-shadow:var(--shadow-accent) }
-button.primary:hover,.ai-button:hover { filter:saturate(1.15) brightness(.95) }
+button.primary:hover,.ai-button:hover { background:linear-gradient(135deg,var(--accent) 0%,var(--accent-2) 100%); color:var(--accent-ink); border-color:transparent; box-shadow:var(--shadow-accent-hover); transform:translateY(-1px) }
+button.primary:active,.ai-button:active { transform:translateY(0); box-shadow:var(--shadow-accent) }
 button.quiet, button.mini, button.text,.nav { border-color:transparent; background:transparent; color:var(--ink-2) }
-button.quiet:hover,button.mini:hover,button.text:hover { background:var(--quiet-hover); color:var(--green) }
+button.quiet:hover,button.mini:hover,button.text:hover { background:var(--tint); color:var(--accent); border-color:transparent }
 button.text { color:var(--green); padding:4px 6px; min-height:28px; align-self:center }
 button.mini { width:30px; min-height:30px; padding:5px; color:var(--muted); vertical-align:middle }
 button.mini[data-action*=delete]:hover,button.mini[data-action^=remove]:hover { color:var(--danger); background:var(--danger-surface) }
@@ -357,7 +359,7 @@ dialog footer .actions { margin-left:auto }
 /* ========== 主题层：只改变量，不写组件规则 ========== */
 :root[data-theme="violet"] {
   --green: #5b4de0; --green-hover: #4a3dcb;
-  --accent: #6a5cf5; --accent-2: #b45cf0; --shadow-accent: 0 1px 2px #3b2aa01a;
+  --accent: #6a5cf5; --accent-2: #b45cf0; --shadow-accent: 0 1px 2px #3b2aa01a; --shadow-accent-hover: 0 6px 16px #6a5cf540;
   --brand-ink: #2a1f6e;
   --tint: #eeebff; --soft: #d9d2ff; --canvas: #f7f6fd;
   --bg: #fbfaff; --side: #f4f2fd; --side-hover: #ebe8fb; --side-active: #e3ddff; --side-active-ink: #4a3ac2;
@@ -369,7 +371,7 @@ dialog footer .actions { margin-left:auto }
 :root[data-theme="aurora"] {
   color-scheme: dark;
   --green: #2fe0a8; --green-hover: #25c492;
-  --accent: #2fe0a8; --accent-2: #38bdf8; --accent-ink: #04231a; --shadow-accent: 0 1px 2px #00000066;
+  --accent: #2fe0a8; --accent-2: #38bdf8; --accent-ink: #04231a; --shadow-accent: 0 1px 2px #00000066; --shadow-accent-hover: 0 6px 18px #2fe0a84d;
   --ink: #e9f1ee; --ink-2: #bccbc5; --muted: #8fa39c; --faint: #768a83;
   --line: #24323a; --line-strong: #33454e; --tint: #12352c; --soft: #1d5a47; --canvas: #192329; --card: #121a1f;
   --danger: #ff8a76; --danger-surface: #3a1f1b; --warn: #f5bf6b; --warn-surface: #3a2a14;
@@ -392,7 +394,7 @@ dialog footer .actions { margin-left:auto }
 .theme-picker { display:flex; gap:6px; padding:0 8px 6px }
 .install-app[hidden] { display:none }
 .install-app { display:inline-flex; align-items:center; justify-content:center; margin:0 8px 6px; width:calc(100% - 16px); padding:6px 8px; border:1px dashed var(--line-strong); border-radius:8px; background:transparent; color:var(--ink-2); font-size:12px; cursor:pointer }
-.install-app:hover { border-color:var(--mint); color:var(--mint) }
+.install-app:hover { border-color:var(--accent); color:var(--accent); background:var(--tint) }
 .theme-dot { width:28px; height:28px; min-height:28px; padding:0; border-radius:50%; border:2px solid var(--card); background:transparent; box-shadow:inset 0 0 0 1px var(--line-strong) }
 .theme-dot:hover { background:transparent; border-color:var(--card) }
 .theme-dot i { display:block; width:18px; height:18px; border-radius:50% }
@@ -552,7 +554,7 @@ dialog footer .actions { margin-left:auto }
 .pw-field input { padding-right:40px; font-variant-numeric:tabular-nums; letter-spacing:.02em }
 .pw-field input[type=text] { letter-spacing:0 }
 .pw-eye { position:absolute; right:6px; top:50%; transform:translateY(-50%); display:inline-flex; width:28px; height:28px; align-items:center; justify-content:center; border-radius:var(--r-sm); color:var(--muted); cursor:pointer; user-select:none }
-.pw-eye:hover, .pw-eye:focus-visible { color:var(--green); background:var(--line); outline:none }
+.pw-eye:hover, .pw-eye:focus-visible { color:var(--accent); background:var(--tint); outline:none }
 .pw-eye svg { width:18px; height:18px }
 .pw-change { margin-top:6px }
 .pw-change form { max-width:520px }
