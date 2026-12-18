@@ -563,7 +563,7 @@ class Workspace:
         return {'id': ident}
 
     def action(self, name, body, *, staged=None):
-        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form'):
+        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores'):
             return connections.action(self.root, name, body)
         if name == 'stop':
             self.runs.cancel(field(body, 'id', 40))

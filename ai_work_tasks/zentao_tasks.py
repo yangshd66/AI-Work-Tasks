@@ -6,13 +6,15 @@ import os
 import random
 import re
 import time
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
-from .runtime import configuration, local_path, service_hosts, service_url
+from .runtime import TZ, configuration, local_path, service_hosts, service_url
 
 
 class ZenTaoError(RuntimeError):
@@ -158,13 +160,13 @@ class ZenTao:
         if self.json(reply).get('result') != 'success':
             raise ZenTaoError('禅道登录失败，请核对本机登录配置。')
 
-    def request(self, path, data=None, *, referer='/user-login.html', ajax=False):
+    def request(self, path, data=None, *, referer='/user-login.html', ajax=False, timeout=20):
         headers = {'User-Agent': 'Mozilla/5.0', 'Referer': self.base + referer}
         if ajax:
             headers['X-Requested-With'] = 'XMLHttpRequest'
         request = Request(self.base + path, data=None if data is None else urlencode(data).encode(), headers=headers)
         try:
-            with self.opener.open(request, timeout=20) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 return response.read().decode('utf-8', 'replace')
         except (OSError, ValueError) as error:
             raise ZenTaoError('无法连接禅道，请检查网络后重试。') from error
@@ -352,3 +354,95 @@ class ZenTao:
         if not ident:
             raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
         return ident.group(1)
+
+    # ---- competence score -------------------------------------------------------
+    # Same request the team dashboard sends. Period ids follow the site's own
+    # convention: 2026-Q01 / 2026-M03 / 2026-H01 / 2026-A01, dates as YYYYMMDD.
+    SCORE_FIELDS = ('TaskCompletionPerUnitTime', 'TaskCompletionGrowthRate', 'TaskOnTimeCompletionRate',
+                    'TaskReworkRate', 'CodingDefectRate', 'BugNonOneTimeResolutionRate', 'AIAssistedTaskRate')
+
+    def scores(self, role='Development', period='quarter'):
+        """Read-only competence score for the current account from the team dashboard endpoint.
+
+        ZenTao publishes a period only after it closes, so an empty period falls
+        back to the most recent one that has data (Q4 → Q3 → Q2 → Q1 → last year).
+        """
+        today = datetime.now(TZ).date()
+        candidates = []
+        if period == 'month':
+            year, month = today.year, today.month
+            for _ in range(13):
+                last = date(year, month, monthrange(year, month)[1])
+                candidates.append(('Month', date(year, month, 1), min(last, today)))
+                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+        elif period == 'quarter':
+            first = (today.month - 1) // 3 * 3 + 1
+            year, month = today.year, first
+            for _ in range(6):
+                end_month = month + 2
+                last = date(year, end_month, monthrange(year, end_month)[1])
+                candidates.append(('Quarter', date(year, month, 1), min(last, today)))
+                year, month = (year - 1, 10) if month == 1 else (year, month - 3)
+        elif period == 'year':
+            candidates = [('Annual', date(today.year - i, 1, 1), today if i == 0 else date(today.year - i, 12, 31))
+                          for i in range(3)]
+        else:
+            raise ZenTaoError('统计周期无效。')
+        for period_type, start, end in candidates:
+            result = self._score_period(role, period_type, start, end)
+            if result:
+                return result
+        raise ZenTaoError('禅道尚未生成近期周期的能力评分，请稍后再试。')
+
+    def _score_period(self, role, period_type, start, end):
+        pid = {'Quarter': f'{start.year}-Q0{(start.month - 1) // 3 + 1}',
+               'Month': f'{start.year}-M{start.month:02d}', 'Annual': f'{start.year}-A01'}[period_type]
+        payload = {
+            'dateRange[periodType]': period_type, 'dateRange[periodId]': pid,
+            'dateRange[startDate]': start.strftime('%Y%m%d'), 'dateRange[endDate]': end.strftime('%Y%m%d'),
+            'project[level]': 'none', 'type': 'role', 'role': role,
+        }
+        raw = self.request('/dashboard-ajaxGetMetricData-overallperformancescoreget.html', payload,
+                           referer='/dashboard-team.html', ajax=True, timeout=90)
+        data = self.json(raw).get('data') or {}
+        users = data.get('usersWithProjects') or []
+        me = next((u for u in users if u.get('userName') == self.account), None)
+        if not me:
+            return None
+        ranked = sorted(users, key=lambda u: -(u.get('score') or 0))
+        config = ((data.get('roleWithUsers') or {}).get(role) or {}).get('config') or {}
+        metrics = []
+        for key in self.SCORE_FIELDS:
+            item = (me.get('metricsData') or {}).get(key) or {}
+            spec = config.get(key) or {}
+            process = plain_text(item.get('scoreCalculateProcess')).replace('{ScoreFormulaDescriptionPositive}', '').replace('{ScoreFormulaDescriptionNegative}', '').replace('{ScoreSpecialRulesDescription}', '')
+            mu = re.search(r'均值\(μ\)：\s*(-?[\d.]+)', process)
+            sigma = re.search(r'标准差\(σ\)：\s*(-?[\d.]+)', process)
+            z = re.search(r'=\s*\(\s*\(?-?[\d.]+\)?\s*-\s*\(?-?[\d.]+\)?\s*\)\s*/\s*-?[\d.]+\s*=\s*(-?[\d.]+)', process)
+            metrics.append({
+                'field': key, 'name': str(spec.get('DisplayName') or item.get('name') or key),
+                'dimension': str(spec.get('Dimension') or ''), 'value': item.get('value'),
+                'score': item.get('score'), 'weight': spec.get('Weight', 0),
+                'status': item.get('scoreStatus'), 'direction': str(spec.get('Direction') or ''),
+                'formula': plain_text(spec.get('Spec') or spec.get('FormulaDesc') or ''),
+                'mu': float(mu[1]) if mu else None, 'sigma': float(sigma[1]) if sigma else None,
+                'z': float(z[1]) if z else None, 'process': process[:1200],
+            })
+        # Others who share a project with me, for the project-level comparison.
+        mine = {str(p.get('projectId')) for p in me.get('projects') or []}
+        peers = [{'name': u.get('realName'), 'score': u.get('score')} for u in users
+                 if u is not me and mine & {str(p.get('projectId')) for p in u.get('projects') or []}]
+        peers.sort(key=lambda p: -(p['score'] or 0))
+        rank = ranked.index(me) + 1
+        # Rank among peers strictly by score, so ties resolve the same way as the global list.
+        peer_rank = (sum(1 for p in peers if (p['score'] or 0) > (me.get('score') or 0)) + 1) if peers else None
+        return {
+            'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
+            'score': me.get('score'), 'rank': rank, 'total': len(users),
+            'metrics': metrics, 'peers': peers[:20],
+            'peer_rank': peer_rank,
+            'peer_total': len(peers), 'role': role, 'account': self.account,
+            'name': str(me.get('realName') or ''),
+            'projects': [str(p.get('projectName') or '') for p in me.get('projects') or []],
+            'total_process': plain_text(me.get('totalScoreProcess'))[:1500],
+        }

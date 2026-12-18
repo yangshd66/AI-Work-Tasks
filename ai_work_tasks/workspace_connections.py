@@ -231,6 +231,13 @@ def action(root, name, body):
         else:
             raise ValueError('请选择要测试的连接。')
         return {'message': '连接正常，已核对登录信息。'}
+    if name == 'zentao-scores':
+        # Read-only: the account's competence score from the ZenTao team dashboard.
+        role = {'product': 'Product', 'dev': 'Development', 'qa': 'Test'}.get(str(body.get('role') or 'dev'), 'Development')
+        period = str(body.get('period') or 'quarter')
+        if period not in ('month', 'quarter', 'year'):
+            raise ValueError('统计周期无效。')
+        return ZenTao(root).scores(role=role, period=period)
     if name != 'sync':
         raise ValueError('未知连接操作。')
     return sync(root, workday(body.get('date')), body.get('links'))

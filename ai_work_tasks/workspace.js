@@ -32,7 +32,7 @@ function knownPaths() {
   const roots = state.connections?.git_roots || (state.connections?.git_root ? [state.connections.git_root] : []);
   return roots;
 }
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置'};
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置', score:'能力评分'};
 const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
@@ -101,7 +101,7 @@ const search = placeholder => `<label class="search">${icon('search')}<input typ
 let state, task, library, selectedRole, preview, page='home', tab='', query='', filter='', project='', scope='';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
 let rowLimit=80, searchTimer;
-let board = null, overview = null;
+let board = null, overview = null, scores = null, scorePeriod = 'quarter', scoreLoading = false;
 const currentRole = () => state.role;
 const isAdmin = () => currentRole() === 'admin';
 const isList = () => ['tasks','archive'].includes(page);
@@ -128,6 +128,116 @@ async function loadBoard() {
 async function loadOverview() {
   overview = await post('admin-overview');
   return overview;
+}
+async function loadScores(period = scorePeriod) {
+  if (!state.connections.zentao_ready) return null;
+  scoreLoading = true;
+  try {
+    scores = await post('zentao-scores', {period});
+    scorePeriod = period;
+  } finally {
+    scoreLoading = false;
+  }
+  return scores;
+}
+const scoreLevels = [[85, '优秀', 'excellent'], [75, '良好', 'good'], [60, '一般', 'average'], [0, '待提升', 'poor']];
+const scoreLevel = value => scoreLevels.find(([min]) => value >= min) || scoreLevels[3];
+function scoreLabel(period) {
+  const names = {Quarter: '季度', Month: '月度', Annual: '年度'};
+  const id = period.id, type = names[period.type] || period.type;
+  if (period.type === 'Quarter') return `${id.slice(0, 4)} 年第 ${Number(id.slice(-1))} 季度`;
+  if (period.type === 'Month') return `${id.slice(0, 4)} 年 ${Number(id.slice(-2))} 月`;
+  return `${id.slice(0, 4)} 年度`;
+}
+// Fifth metric card on the home page. Three states: loading, nothing found (retry), loaded (click through).
+function scoreMetric() {
+  const base = '<span class="chip-icon">' + icon('check') + '</span>';
+  if (!state.connections.zentao_ready) {
+    return `<div class="metric score empty">${base}<div><small>能力评分</small><strong>—</strong>
+      <p>${button('nav','去连接禅道','link','text',data('settings'))}</p></div></div>`;
+  }
+  if (scoreLoading || !scores) {
+    return `<div class="metric score loading">${base}<div><small>能力评分</small><strong class="skeleton-text">—</strong>
+      <p><span class="spinner"></span>正在读取…</p></div></div>`;
+  }
+  if (scores.error) {
+    return `<div class="metric score empty">${base}<div><small>能力评分</small><strong>—</strong>
+      <p>暂未查到评分</p>${button('score-refresh','再次查看','sync','text')}</div></div>`;
+  }
+  const value = scores.score ?? 0, level = scoreLevel(value);
+  return `<button type="button" class="metric score ${level[2]}" data-action="nav" ${data('score')}
+    title="${h(scoreLabel(scores.period))} · 点击查看指标明细">
+    ${base}<div><small>能力评分 · ${h(scoreLevel(value)[1])}</small><strong>${value.toFixed(1)}</strong>
+    <p>${h(scoreLabel(scores.period))} · 全公司 ${scores.rank}/${scores.total}</p></div></button>`;
+}
+function scorePeerList(scores, value) {
+  const peers = (scores.peers || []).slice(0, 10);
+  const rows = peers.map((p, i) => `<li class="${(p.score || 0) > value ? 'ahead' : ''}">
+      <span class="rank">${i + 1 < (scores.peer_rank ?? 0) ? i + 1 : i + 2}</span><span class="clip">${h(p.name || '')}</span><b>${(p.score ?? 0).toFixed(1)}</b></li>`);
+  rows.splice(Math.min(Math.max(0, (scores.peer_rank ?? 1) - 1), rows.length), 0,
+    `<li class="me"><span class="rank">${scores.peer_rank ?? '-'}</span><span class="clip">我</span><b>${value.toFixed(1)}</b></li>`);
+  return `<ol>${rows.join('')}</ol>${scores.peer_total > peers.length + 1 ? `<small class="more">共 ${scores.peer_total} 人</small>` : ''}`;
+}
+function scoreBreadcrumbs() {
+  return `<nav class="crumbs" aria-label="面包屑"><button type="button" data-action="nav" ${data('home')}>${icon('home')}工作台</button>
+    <span class="sep">/</span><span class="current">能力评分</span></nav>`;
+}
+function showScore() {
+  const tabs = `<div class="scopes score-tabs">${[['quarter','季度'],['month','月度'],['year','年度']].map(([id, label]) =>
+    button('score-period', label, '', id === scorePeriod ? 'current' : '', data(id))).join('')}</div>`;
+  const head = `${scoreBreadcrumbs()}<div class="between score-page-head"><div><p class="eyebrow">${h(scores && !scores.error ? scoreLabel(scores.period) : '能力评分')}</p>
+    <h2>能力评分明细</h2></div><div class="inline">${tabs}${button('score-refresh', scoreLoading ? '读取中…' : '刷新', 'sync', 'quiet', scoreLoading ? 'disabled' : '')}</div></div>`;
+  if (!state.connections.zentao_ready) {
+    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">尚未连接禅道。${button('nav','去连接','link','text',data('settings'))}</p></section></div>`;
+    return;
+  }
+  if (scoreLoading || !scores) {
+    $('#content').innerHTML = `<div class="page score-page">${head}<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div></div>`;
+    return;
+  }
+  if (scores.error) {
+    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">${h(scores.error)}</p>
+      <div class="actions">${button('score-refresh','再次查看','sync','primary')}</div></section></div>`;
+    return;
+  }
+  const value = scores.score ?? 0, level = scoreLevel(value);
+  const valid = scores.metrics.filter(m => m.weight > 0 && typeof m.score === 'number' && m.score > 0);
+  const weakest = valid.length ? valid.reduce((low, m) => (100 - m.score) * m.weight > (100 - low.score) * low.weight ? m : low, valid[0]) : null;
+  const metricCards = scores.metrics.filter(m => m.weight > 0).map(m => {
+    const s = typeof m.score === 'number' && m.score > 0 ? m.score : null;
+    const lvl = s === null ? null : scoreLevel(s);
+    const z = m.z, mu = m.mu, sigma = m.sigma;
+    const zText = z !== null && z !== undefined ? (z > 0 ? '+' : '') + z.toFixed(2) + 'σ' : '—';
+    const steps = (m.process || '').split(/(?=\d\.\s)/).filter(x => x.trim()).slice(0, 5).map(x => `<li>${h(x.trim())}</li>`).join('');
+    return `<section class="tile score-detail ${lvl ? lvl[2] : 'na'}" id="m-${h(m.field)}">
+      <div class="between"><div><small>${h(m.dimension)} · 权重 ${Math.round(m.weight * 100)}%</small><h3>${h(m.name.replace(/（.*$/, ''))}</h3></div>
+        <div class="score-detail-value"><strong>${s === null ? '—' : s.toFixed(1)}</strong><small>${lvl ? lvl[1] : '未计分'}</small></div></div>
+      <div class="score-track">${lvl ? `<i class="${lvl[2]}" style="width:${Math.max(s, 3)}%"></i>` : ''}</div>
+      <dl class="score-facts">
+        <div><dt>指标值</dt><dd>${h(String(m.value ?? '—'))}</dd></div>
+        <div><dt>基线 μ / σ</dt><dd>${mu ?? '—'} / ${sigma ?? '—'}</dd></div>
+        <div><dt>标准化 Z</dt><dd>${zText}</dd></div>
+        <div><dt>方向</dt><dd>${m.direction === 'Negative' ? '越低越好' : m.direction === 'Positive' ? '越高越好' : '—'}</dd></div>
+      </dl>
+      <details><summary>计算规则</summary><p>${h(m.formula)}</p></details>
+      ${steps ? `<details><summary>本次计算过程</summary><ol class="score-steps">${steps}</ol></details>` : ''}
+    </section>`;
+  }).join('');
+  $('#content').innerHTML = `<div class="page score-page">${head}
+    <div class="score-hero">
+      <div class="score-ring ${level[2]}" style="--pct:${value}%"><div><strong>${value.toFixed(1)}</strong><small>${level[1]}</small></div></div>
+      <div class="score-meta">
+        <p class="who">${h(scores.name || '')} · ${h(scoreLabel(scores.period))}</p>
+        <p>全公司开发工程师 <b>${scores.rank}</b> / ${scores.total}</p>
+        <p>同项目同事 <b>${scores.peer_rank ?? '-'}</b> / ${scores.peer_total}</p>
+        ${weakest ? `<p class="hint">最大拉分项：${h(weakest.name.replace(/（.*$/, ''))}，拉低总分 ${((100 - weakest.score) * weakest.weight).toFixed(1)} 分</p>` : ''}
+        ${scores.projects && scores.projects.length ? `<p class="hint">参与项目：${h(scores.projects.join('、'))}</p>` : ''}
+      </div>
+      <div class="score-peers"><div class="between"><small>同项目同事</small><small>总分</small></div>${scorePeerList(scores, value)}</div>
+    </div>
+    <div class="score-grid">${metricCards}</div>
+    <section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(scores.total_process || '')}</p></details></section>
+  </div>`;
 }
 async function request(url, payload) {
   const config = payload === undefined ? {} : {
@@ -283,10 +393,27 @@ async function navigate(next, key='', creating=false) {
     if (page === 'overview') return navigate('home');
     $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
     try { await loadBoard(); } catch (error) { notice(error.message, true); }
-    if (page === 'home') showHome();
+    if (page === 'home') {
+      // Paint the dashboard first so the score card shows its own loading state; the score request can take up to ~90s.
+      showHome();
+      if (!scoreLoading && !scores) {
+        try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+        if (page === 'home') showHome();
+      }
+    }
     return;
   }
   if (page === 'company') return showCompany();
+  if (page === 'score') {
+    if (!state.connections.zentao_ready) return showScore();
+    if (scoreLoading || !scores || scores.error) {
+      showScore();
+      try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+      if (page === 'score') showScore();
+      return;
+    }
+    return showScore();
+  }
   if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return showProfiles();
   if (page === 'settings') return showSettings();
@@ -379,13 +506,14 @@ function showHome() {
     ['wait','待发布', rows.filter(r => r.stage === 'release').length, `${rows.filter(r => r.stage === 'qa').length} 项在测试`, 'box'],
     ['done','已完成', rows.filter(r => r.status === 'done' || r.stage === 'done').length, `累计 ${rows.length} 项任务`, 'check'],
   ];
+  const homeMetrics = [...metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
+      <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join(''), scoreMetric()];
   $('#content').innerHTML = `<div class="page home-page">
     <section class="hero"><div><p class="eyebrow">${dateLabel(state.today)} · 研发视角</p>
       <h2>${greeting()}，今天有 ${mine.length} 项任务等你推进</h2>
       <p>${missing.length ? `还有 ${missing.length} 项核心配置未完成：${missing.join('、')}。完成后可以同步禅道、归集 Git 工时。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'}</p></div>
     </section>
-    <section class="metrics-grid">${metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
-      <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join('')}</section>
+    <section class="metrics-grid">${homeMetrics.join('')}</section>
     <div class="home-grid">
       <section class="tile"><div class="between"><h3>工时趋势 · 近 7 天</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
       <section class="tile"><div class="between"><h3>我的任务阶段分布</h3><small>${rows.length} 项任务</small></div>${stageDonut(rows)}</section>
@@ -1196,6 +1324,19 @@ async function dispatch(b) {
     case 'admin-refresh':
       board = overview = null;
       await navigate(isAdmin() ? 'overview' : 'home');
+      break;
+    case 'score-period':
+      if (id === scorePeriod || scoreLoading) break;
+      scorePeriod = id;
+      try { await loadScores(id); } catch (error) { scores = {error: error.message}; }
+      if (page === 'home') showHome(); else if (page === 'score') showScore();
+      break;
+    case 'score-refresh':
+      if (scoreLoading) break;
+      scores = null;
+      if (page === 'home') showHome(); else if (page === 'score') showScore();
+      try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+      if (page === 'home') showHome(); else if (page === 'score') showScore();
       break;
     case 'flow-open':
       if (leave()) await navigate('tasks', id);
