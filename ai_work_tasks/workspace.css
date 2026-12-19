@@ -496,6 +496,25 @@ button.metric.score { cursor:pointer; justify-content:stretch; align-content:cen
 .score-page-head .eyebrow { margin:0 }
 .score-page-head h2 { font-size:var(--fs-h1); letter-spacing:-.3px }
 .score-page-head .inline { align-items:center; flex-wrap:wrap; gap:10px }
+/* 筛选条：人员 + 周期 + 自定义日期 */
+.score-filters { display:flex; align-items:flex-end; flex-wrap:wrap; gap:10px 14px; margin:0 0 14px; padding:12px 14px; border-radius:var(--r-lg); background:var(--card); border:1px solid var(--line) }
+.score-filters label { display:grid; gap:3px; min-width:0 }
+.score-filters label small { font-size:11px; color:var(--muted); font-weight:500 }
+.score-filters .people input { min-width:260px }
+.score-filters .people input:disabled { opacity:.6 }
+.score-filters input[type="date"] { min-width:140px }
+.score-filters .score-tabs { margin:0 }
+.score-filters .date-sep { align-self:center; margin-top:14px; color:var(--muted); font-size:var(--fs-sub) }
+.score-filters .range-hint { align-self:center; margin-top:14px; color:var(--faint); font-size:11px }
+.score-filters button:disabled, .score-filters select:disabled, .score-filters input:disabled { opacity:.6; cursor:not-allowed }
+.applied-query { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 12px; padding:9px 14px; border-radius:var(--r-md); background:var(--tint); color:var(--ink-2); font-size:var(--fs-sub) }
+.applied-query b { color:var(--ink) }
+.applied-query .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex:none }
+.score-loading { display:flex; align-items:center; gap:10px; margin:0 0 14px; padding:12px 14px; border-radius:var(--r-md); background:var(--canvas); border:1px solid var(--line); color:var(--ink-2); font-size:var(--fs-sub) }
+.score-page.is-refreshing .score-hero, .score-page.is-refreshing .score-grid, .score-page.is-refreshing .score-total { opacity:.45; transition:opacity var(--t-view) }
+.custom-note { margin:0 0 14px; padding:10px 14px; border-radius:var(--r-md); background:var(--warn-surface); border:1px solid color-mix(in srgb,var(--warn) 35%,transparent); color:var(--warn); font-size:var(--fs-sub); line-height:1.6 }
+.custom-note b { color:inherit }
+.score-meta .tag { display:inline-block; margin-left:6px; padding:1px 7px; border-radius:999px; background:var(--canvas); border:1px solid var(--line); font-size:11px; color:var(--muted); font-weight:500; vertical-align:1px }
 .score-page .empty-line { display:flex; align-items:center; justify-content:center; gap:10px; flex-wrap:wrap; font-size:var(--fs-body); color:var(--ink-2) }
 .score-hero {
   display:grid; grid-template-columns:auto minmax(0,1fr) minmax(220px,.9fr); gap:26px; align-items:center;

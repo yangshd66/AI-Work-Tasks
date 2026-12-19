@@ -232,12 +232,20 @@ def action(root, name, body):
             raise ValueError('请选择要测试的连接。')
         return {'message': '连接正常，已核对登录信息。'}
     if name == 'zentao-scores':
-        # Read-only: the account's competence score from the ZenTao team dashboard.
+        # Read-only: competence score from the ZenTao team dashboard. ``account`` defaults to
+        # the signed-in user; ``start``/``end`` (YYYY-MM-DD) switch to a custom date range.
         role = {'product': 'Product', 'dev': 'Development', 'qa': 'Test'}.get(str(body.get('role') or 'dev'), 'Development')
         period = str(body.get('period') or 'quarter')
-        if period not in ('month', 'quarter', 'year'):
+        if period not in ('month', 'quarter', 'year', 'custom'):
             raise ValueError('统计周期无效。')
-        return ZenTao(root).scores(role=role, period=period)
+        account = str(body.get('account') or '').strip()
+        if account and not re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', account):
+            raise ValueError('人员账号格式无效。')
+        start = str(body.get('start') or '').strip() or None
+        end = str(body.get('end') or '').strip() or None
+        if period == 'custom' and not (start and end):
+            raise ValueError('请选择开始和结束日期。')
+        return ZenTao(root).scores(role=role, period=period, account=account or None, start=start, end=end)
     if name != 'sync':
         raise ValueError('未知连接操作。')
     return sync(root, workday(body.get('date')), body.get('links'))

@@ -72,6 +72,7 @@
           </div>
           <div class="actions">
             <button id="back-to-today" type="button" hidden>回到当前周</button>
+            <button id="finish-all" class="primary" type="button" hidden>全部完成</button>
             <button id="refresh" type="button">刷新禅道</button>
           </div>
         </header>
@@ -286,6 +287,47 @@
         <button id="development-continue" class="primary" type="button" hidden>继续开发</button>
         <button id="development-start" class="primary" type="button">新建 Codex 聊天</button>
       </footer>
+    </dialog>
+    <dialog id="finish-dialog" class="finish-dialog" aria-labelledby="finish-title">
+      <header class="finish-header">
+        <div>
+          <h2 id="finish-title">完成任务</h2>
+          <p id="finish-task"></p>
+        </div>
+        <button id="finish-close" class="drawer-close" type="button" aria-label="关闭完成对话框" autofocus>×</button>
+      </header>
+      <div id="finish-loading" class="finish-loading" hidden>
+        <span class="spinner" aria-hidden="true"></span>
+        <p>正在读取交付物和工时…</p>
+      </div>
+      <form id="finish-form" hidden>
+        <div class="finish-body">
+          <dl class="finish-facts">
+            <div><dt>之前消耗</dt><dd><strong id="finish-consumed">0</strong> 工时</dd></div>
+            <div><dt>实际完成</dt><dd><input id="finish-finished-at" type="datetime-local" required></dd></div>
+          </dl>
+          <label class="finish-hours">
+            <span>本次消耗</span>
+            <span class="hours-input"><input id="finish-hours" type="number" min="0" max="24" step="1" required value="0">
+              <small>小时</small><i aria-hidden="true">*</i></span>
+          </label>
+          <p class="finish-total">总计消耗 <strong id="finish-total">0</strong> 工时</p>
+          <label for="finish-delivery">交付物链接 <i aria-hidden="true">*</i></label>
+          <select id="finish-delivery" required></select>
+          <label for="finish-ai">AI 辅助完成</label>
+          <div id="finish-ai" class="finish-ai" role="radiogroup" aria-label="AI 辅助完成">
+            <label><input type="radio" name="finish-ai" value="70"> 70%</label>
+            <label><input type="radio" name="finish-ai" value="80" checked> 80%</label>
+          </div>
+          <label for="finish-work">备注</label>
+          <textarea id="finish-work" rows="3" maxlength="600" placeholder="有就填，没有可直接完成"></textarea>
+        </div>
+        <p id="finish-feedback" class="message" role="status" aria-live="polite" hidden></p>
+        <footer class="actions finish-footer">
+          <button id="finish-cancel" type="button">取消</button>
+          <button id="finish-submit" class="primary" type="submit">完成</button>
+        </footer>
+      </form>
     </dialog>
   </main>
 </div>

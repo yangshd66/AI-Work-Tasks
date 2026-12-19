@@ -102,6 +102,8 @@ let state, task, library, selectedRole, preview, page='home', tab='', query='', 
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
 let rowLimit=80, searchTimer;
 let board = null, overview = null, scores = null, scorePeriod = 'quarter', scoreLoading = false;
+// Detail-page filters: whose score, and which custom range. Empty account = me.
+let scoreAccount = '', scoreRange = {start: '', end: ''}, scoreDraft = null;
 const currentRole = () => state.role;
 const isAdmin = () => currentRole() === 'admin';
 const isList = () => ['tasks','archive'].includes(page);
@@ -129,12 +131,17 @@ async function loadOverview() {
   overview = await post('admin-overview');
   return overview;
 }
-async function loadScores(period = scorePeriod) {
+async function loadScores(period = scorePeriod, account = scoreAccount, range = scoreRange) {
   if (!state.connections.zentao_ready) return null;
   scoreLoading = true;
   try {
-    scores = await post('zentao-scores', {period});
-    scorePeriod = period;
+    const body = {period};
+    if (account && account !== state.connections.zentao_user) body.account = account;
+    if (period === 'custom') Object.assign(body, range);
+    scores = await post('zentao-scores', body);
+    scorePeriod = period; scoreAccount = account || ''; scoreRange = {...scoreRange, ...range};
+    // Keep the newest non-empty roster; custom-range responses reuse the cached one.
+    if (scores && !scores.error && scores.roster && scores.roster.length) scoreRoster = scores.roster;
   } finally {
     scoreLoading = false;
   }
@@ -143,11 +150,12 @@ async function loadScores(period = scorePeriod) {
 const scoreLevels = [[85, '优秀', 'excellent'], [75, '良好', 'good'], [60, '一般', 'average'], [0, '待提升', 'poor']];
 const scoreLevel = value => scoreLevels.find(([min]) => value >= min) || scoreLevels[3];
 function scoreLabel(period) {
-  const names = {Quarter: '季度', Month: '月度', Annual: '年度'};
-  const id = period.id, type = names[period.type] || period.type;
+  const id = period.id || '';
+  if (period.type === 'Custom') return `${period.start || id.split('~')[0]} ~ ${period.end || id.split('~')[1]}`;
   if (period.type === 'Quarter') return `${id.slice(0, 4)} 年第 ${Number(id.slice(-1))} 季度`;
   if (period.type === 'Month') return `${id.slice(0, 4)} 年 ${Number(id.slice(-2))} 月`;
-  return `${id.slice(0, 4)} 年度`;
+  if (period.type === 'Annual') return `${id.slice(0, 4)} 年度`;
+  return id;
 }
 // Fifth metric card on the home page. Three states: loading, nothing found (retry), loaded (click through).
 function scoreMetric() {
@@ -182,22 +190,73 @@ function scoreBreadcrumbs() {
   return `<nav class="crumbs" aria-label="面包屑"><button type="button" data-action="nav" ${data('home')}>${icon('home')}工作台</button>
     <span class="sep">/</span><span class="current">能力评分</span></nav>`;
 }
+// People picker + period picker + custom range.
+// The form always shows the *draft* (what the user is editing); the result panel shows the
+// *applied* query (what the numbers below actually are). Keeping both explicit avoids the
+// "which range am I looking at?" confusion after a query.
+let scoreRoster = [];   // cached roster from the scoring endpoint, survives custom-range queries
+function scoreFilters() {
+  const me = state.connections.zentao_user || '';
+  const applied = scores && !scores.error ? scores : null;
+  const current = scoreAccount || (applied && applied.account) || me;
+  const currentName = (scoreRoster.find(p => p.account === current) || {}).name || (applied && applied.name) || (current === me ? '我' : current);
+  const draft = scoreDraft || scoreRange;
+  const periods = [['quarter','季度'],['month','月度'],['year','年度'],['custom','自定义']];
+  const min = '2025-12-01', today = new Date().toISOString().slice(0, 10);
+  return `<form class="score-filters" data-form="score-query" autocomplete="off">
+    <label class="people"><small>人员</small>
+      <input name="people" list="score-roster" value="${h(currentName)}" placeholder="输入姓名或账号搜索" ${scoreLoading ? 'disabled' : ''}>
+      <datalist id="score-roster">${scoreRoster.map(p => `<option value="${h(p.name)} · ${h(p.account)}">${p.score != null ? p.score : ''}</option>`).join('')}</datalist>
+      <input type="hidden" name="account" value="${h(current)}"></label>
+    <div class="scopes score-tabs" role="tablist">${periods.map(([id, label]) =>
+      button('score-period', label, '', id === scorePeriod ? 'current' : '', data(id) + (scoreLoading ? ' disabled' : ''))).join('')}</div>
+    ${scorePeriod === 'custom' ? `<label><small>开始</small><input type="date" name="start" value="${h(draft.start || '')}" min="${min}" max="${h(draft.end || today)}" ${scoreLoading ? 'disabled' : ''}></label>
+      <span class="date-sep">至</span>
+      <label><small>结束</small><input type="date" name="end" value="${h(draft.end || '')}" min="${h(draft.start || min)}" max="${today}" ${scoreLoading ? 'disabled' : ''}></label>` : ''}
+    ${button('score-query', scoreLoading ? '查询中…' : '查询', 'search', 'primary', scoreLoading ? 'disabled' : '')}
+    ${scorePeriod === 'custom' ? `<small class="range-hint">可查范围 ${min} ~ 今天</small>` : ''}
+  </form>`;
+}
+// Resolve what the user typed in the people box to an account. Accepts a name, an account,
+// or the "name · account" string the datalist inserts.
+function resolveAccount(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return {account: '', error: ''};
+  const me = state.connections.zentao_user || '';
+  if (raw === '我' && me) return {account: me, error: ''};
+  const lower = raw.toLowerCase();
+  const hit = scoreRoster.find(p => p.account.toLowerCase() === lower)
+    || scoreRoster.find(p => (p.name || '').toLowerCase() === lower)
+    || scoreRoster.find(p => `${p.name} · ${p.account}`.toLowerCase() === lower);
+  if (hit) return {account: hit.account, error: ''};
+  const fuzzy = scoreRoster.filter(p => p.account.toLowerCase().includes(lower) || (p.name || '').toLowerCase().includes(lower));
+  if (fuzzy.length === 1) return {account: fuzzy[0].account, error: ''};
+  if (fuzzy.length > 1) return {account: '', error: `「${raw}」匹配到 ${fuzzy.length} 个人，请输入更完整的姓名或账号。`};
+  // Roster not loaded yet (or a name we have never seen): let the backend decide and report back.
+  if (!scoreRoster.length || /^[A-Za-z0-9_.@-]{1,64}$/.test(raw)) return {account: raw, error: ''};
+  return {account: '', error: `没有找到「${raw}」，请从列表中选择或输入完整账号。`};
+}
 function showScore() {
-  const tabs = `<div class="scopes score-tabs">${[['quarter','季度'],['month','月度'],['year','年度']].map(([id, label]) =>
-    button('score-period', label, '', id === scorePeriod ? 'current' : '', data(id))).join('')}</div>`;
-  const head = `${scoreBreadcrumbs()}<div class="between score-page-head"><div><p class="eyebrow">${h(scores && !scores.error ? scoreLabel(scores.period) : '能力评分')}</p>
-    <h2>能力评分明细</h2></div><div class="inline">${tabs}${button('score-refresh', scoreLoading ? '读取中…' : '刷新', 'sync', 'quiet', scoreLoading ? 'disabled' : '')}</div></div>`;
+  const applied = scores && !scores.error ? scores : null;
+  const custom = applied && applied.custom;
+  const loadingRow = scoreLoading ? `<div class="score-loading"><span class="spinner"></span><span>正在读取${scorePeriod === 'custom' ? '自定义时间段' : ''}数据，禅道算分可能需要一分钟…</span></div>` : '';
+  const head = `${scoreBreadcrumbs()}<div class="between score-page-head"><div><p class="eyebrow">${h(applied ? scoreLabel(applied.period) : '能力评分')}</p>
+    <h2>能力评分明细</h2></div></div>${scoreFilters()}`;
+  // The applied-query line sits right above the numbers so it is always obvious what they describe.
+  const appliedLine = applied ? `<div class="applied-query"><span class="dot"></span>当前显示：<b>${h(applied.name || '')}</b>${applied.account && applied.account !== state.connections.zentao_user ? ` <span class="tag">${h(applied.account)}</span>` : ''} · <b>${h(scoreLabel(applied.period))}</b>${custom ? ' · 参考分' : ''}</div>` : '';
+  const banner = custom ? `<div class="notice custom-note"><b>自定义时间段</b> · 禅道只对月 / 季 / 年打分，这段区间的分数是按最近季度基线（μ/σ）用同一公式估算的<b>参考分</b>，没有全公司排名。</div>` : '';
   if (!state.connections.zentao_ready) {
     $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">尚未连接禅道。${button('nav','去连接','link','text',data('settings'))}</p></section></div>`;
     return;
   }
-  if (scoreLoading || !scores) {
-    $('#content').innerHTML = `<div class="page score-page">${head}<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div></div>`;
+  // Nothing loaded yet → skeleton under the (still visible) filter bar.
+  if (scoreLoading && !applied) {
+    $('#content').innerHTML = `<div class="page score-page">${head}${loadingRow}<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div></div>`;
     return;
   }
-  if (scores.error) {
-    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">${h(scores.error)}</p>
-      <div class="actions">${button('score-refresh','再次查看','sync','primary')}</div></section></div>`;
+  if (!applied) {
+    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">${h(scores && scores.error || '暂未查到评分')}</p>
+      <div class="actions">${button('score-query','再次查看','sync','primary')}</div></section></div>`;
     return;
   }
   const value = scores.score ?? 0, level = scoreLevel(value);
@@ -208,7 +267,10 @@ function showScore() {
     const lvl = s === null ? null : scoreLevel(s);
     const z = m.z, mu = m.mu, sigma = m.sigma;
     const zText = z !== null && z !== undefined ? (z > 0 ? '+' : '') + z.toFixed(2) + 'σ' : '—';
-    const steps = (m.process || '').split(/(?=\d\.\s)/).filter(x => x.trim()).slice(0, 5).map(x => `<li>${h(x.trim())}</li>`).join('');
+    // Standard periods carry ZenTao's own prose; custom ranges carry structured steps instead.
+    const steps = m.steps && m.steps.length
+      ? m.steps.filter(x => x.value !== undefined && x.value !== null && x.value !== '').map(x => `<li>${h(String(x.value))} · ${h(x.desc || '')}</li>`).join('')
+      : (m.process || '').split(/(?=\d\.\s)/).filter(x => x.trim()).slice(0, 5).map(x => `<li>${h(x.trim())}</li>`).join('');
     return `<section class="tile score-detail ${lvl ? lvl[2] : 'na'}" id="m-${h(m.field)}">
       <div class="between"><div><small>${h(m.dimension)} · 权重 ${Math.round(m.weight * 100)}%</small><h3>${h(m.name.replace(/（.*$/, ''))}</h3></div>
         <div class="score-detail-value"><strong>${s === null ? '—' : s.toFixed(1)}</strong><small>${lvl ? lvl[1] : '未计分'}</small></div></div>
@@ -223,20 +285,22 @@ function showScore() {
       ${steps ? `<details><summary>本次计算过程</summary><ol class="score-steps">${steps}</ol></details>` : ''}
     </section>`;
   }).join('');
-  $('#content').innerHTML = `<div class="page score-page">${head}
+  const ranking = custom ? `<p class="hint">参考分 · 不参与全公司排名</p>`
+    : `<p>全公司开发工程师 <b>${scores.rank}</b> / ${scores.total}</p>
+       <p>同项目同事 <b>${scores.peer_rank ?? '-'}</b> / ${scores.peer_total}</p>`;
+  $('#content').innerHTML = `<div class="page score-page${scoreLoading ? ' is-refreshing' : ''}">${head}${appliedLine}${scoreLoading ? loadingRow : ''}${banner}
     <div class="score-hero">
-      <div class="score-ring ${level[2]}" style="--pct:${value}%"><div><strong>${value.toFixed(1)}</strong><small>${level[1]}</small></div></div>
+      <div class="score-ring ${level[2]}" style="--pct:${value}%"><div><strong>${value.toFixed(1)}</strong><small>${custom ? '参考' : level[1]}</small></div></div>
       <div class="score-meta">
-        <p class="who">${h(scores.name || '')} · ${h(scoreLabel(scores.period))}</p>
-        <p>全公司开发工程师 <b>${scores.rank}</b> / ${scores.total}</p>
-        <p>同项目同事 <b>${scores.peer_rank ?? '-'}</b> / ${scores.peer_total}</p>
+        <p class="who">${h(scores.name || '')}${scores.account && scores.account !== state.connections.zentao_user ? ` <span class="tag">${h(scores.account)}</span>` : ''} · ${h(scoreLabel(scores.period))}</p>
+        ${ranking}
         ${weakest ? `<p class="hint">最大拉分项：${h(weakest.name.replace(/（.*$/, ''))}，拉低总分 ${((100 - weakest.score) * weakest.weight).toFixed(1)} 分</p>` : ''}
         ${scores.projects && scores.projects.length ? `<p class="hint">参与项目：${h(scores.projects.join('、'))}</p>` : ''}
       </div>
-      <div class="score-peers"><div class="between"><small>同项目同事</small><small>总分</small></div>${scorePeerList(scores, value)}</div>
+      ${custom ? '' : `<div class="score-peers"><div class="between"><small>同项目同事</small><small>总分</small></div>${scorePeerList(scores, value)}</div>`}
     </div>
     <div class="score-grid">${metricCards}</div>
-    <section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(scores.total_process || '')}</p></details></section>
+    ${scores.total_process ? `<section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(scores.total_process)}</p></details></section>` : ''}
   </div>`;
 }
 async function request(url, payload) {
@@ -375,6 +439,7 @@ function resetFilters() {
 async function navigate(next, key='', creating=false) {
   clearTimeout(searchTimer);
   generation++;
+  const previous = page;
   if (page !== next) resetFilters();
   page = next;
   task = null;
@@ -406,7 +471,12 @@ async function navigate(next, key='', creating=false) {
   if (page === 'company') return showCompany();
   if (page === 'score') {
     if (!state.connections.zentao_ready) return showScore();
-    if (scoreLoading || !scores || scores.error) {
+    // Coming from another page (the home card) means "my score"; drop any filter kept from a previous visit.
+    const fresh = previous !== 'score';
+    if (fresh) { scoreAccount = ''; scorePeriod = 'quarter'; }
+    // The home card already holds my quarterly score, so reuse it instead of asking ZenTao again.
+    const cached = scores && !scores.error && scores.account === (state.connections.zentao_user || '') && !scores.custom;
+    if (!cached && (fresh || scoreLoading || !scores || scores.error)) {
       showScore();
       try { await loadScores(); } catch (error) { scores = {error: error.message}; }
       if (page === 'score') showScore();
@@ -1326,11 +1396,31 @@ async function dispatch(b) {
       await navigate(isAdmin() ? 'overview' : 'home');
       break;
     case 'score-period':
+      // Switching a period only edits the draft; the user presses 查询 to apply it. This keeps the
+      // filter bar and the numbers below from ever disagreeing about which range is shown.
       if (id === scorePeriod || scoreLoading) break;
       scorePeriod = id;
-      try { await loadScores(id); } catch (error) { scores = {error: error.message}; }
-      if (page === 'home') showHome(); else if (page === 'score') showScore();
+      if (id !== 'custom') scoreDraft = {start: '', end: ''};
+      if (page === 'score') showScore();
       break;
+    case 'score-query': {
+      if (scoreLoading) break;
+      const form = $('form[data-form="score-query"]');
+      if (!form) break;
+      const values = formData(form);
+      const start = (values.start || '').trim(), end = (values.end || '').trim();
+      const who = resolveAccount(values.people);
+      if (who.error) { notice(who.error, true); break; }
+      if (scorePeriod === 'custom') {
+        if (!start || !end) { notice('请选择开始和结束日期。', true); break; }
+        if (start < '2025-12-01') { notice('禅道的度量数据从 2025-12-01 开始留存，开始日期不能更早。', true); break; }
+        if (start > end) { notice('开始日期不能晚于结束日期。', true); break; }
+      }
+      scoreDraft = scorePeriod === 'custom' ? {start, end} : {start: '', end: ''};
+      try { await loadScores(scorePeriod, who.account, scoreDraft); } catch (error) { scores = {error: error.message}; }
+      if (page === 'score') showScore();
+      break;
+    }
     case 'score-refresh':
       if (scoreLoading) break;
       scores = null;
@@ -1484,7 +1574,11 @@ document.addEventListener('click',event=>{
   }
   guarded(()=>dispatch(b), b);
 });
-document.addEventListener('submit',e=>e.preventDefault());
+document.addEventListener('submit',e=>{
+  e.preventDefault();
+  // Enter inside the score filter form behaves like pressing 查询.
+  if (e.target.matches && e.target.matches('form[data-form="score-query"]')) dispatch({action:'score-query', id:''});
+});
 document.addEventListener('input',event=>{
   const el=event.target;
   if (el.id==='search') {
