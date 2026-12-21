@@ -10,7 +10,8 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <script src="/theme.js"></script>
-  <title>每日工时 · AI Work</title>
+  <script src="/task-scope.js"></script>
+  <title>工时明细 · AI Work</title>
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/daily/tasks/style.css">
   <script src="/pwa.js" defer></script>
@@ -30,9 +31,9 @@
     <nav aria-label="工作台">
       <small>工作台</small>
       <a class="nav" href="/workspace#home" title="工作台"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10"/></svg>工作台</a>
-      <a class="nav" id="workspace-back" href="/workspace#tasks" title="我的任务"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h12q2 0 2 2v14q0 2-2 2H6q-2 0-2-2ZM7 9l1.5 1.5L11 7m2 2h4M7 15h10"/></svg>我的任务<b id="active-task-count"></b></a>
+      <a class="nav" id="workspace-back" href="/workspace#tasks" title="本周任务"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h12q2 0 2 2v14q0 2-2 2H6q-2 0-2-2ZM7 9l1.5 1.5L11 7m2 2h4M7 15h10"/></svg>本周任务<b id="active-task-count"></b></a>
       <a class="nav" href="/workspace#profiles" title="项目"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5q0-1 1-1h5l2 3h9q1 0 1 1v10q0 2-2 2H5q-2 0-2-2ZM3 10h18"/></svg>项目</a>
-      <span class="nav active" aria-current="page" title="每日工时"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2"/></svg>每日工时</span>
+      <span class="nav active" aria-current="page" title="工时明细"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2"/></svg>工时明细</span>
       <a class="nav" href="/workspace#archive" title="已归档"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v10q0 1 1 1h12q1 0 1-1V9m-9 4h4"/></svg>已归档</a>
       <small>工作空间</small>
       <a class="nav" href="/workspace#defaults" title="个人配置"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18"/></svg>个人配置</a>
@@ -53,16 +54,16 @@
   </aside>
   <main>
     <header class="page-head">
-      <h1>每日工时</h1>
+      <h1>工时明细</h1>
       <p id="week-range"></p>
     </header>
     <div class="scroll">
     <div class="hours-page">
-    <div class="tabs" role="tablist" aria-label="每日工时">
+    <div class="tabs" role="tablist" aria-label="工时明细">
       <button id="week-tab" role="tab" type="button" aria-selected="true" aria-controls="week-panel">工时填报</button>
       <button id="stats-tab" role="tab" type="button" aria-selected="false" aria-controls="stats-panel" tabindex="-1">每周统计</button>
     </div>
-    <p id="message" class="message" role="status" aria-live="polite">正在读取每日工时…</p>
+    <p id="message" class="message" role="status" aria-live="polite">正在读取工时明细…</p>
     <div id="week-panel" role="tabpanel" aria-labelledby="week-tab" hidden>
       <section class="panel" aria-labelledby="tasks-title">
         <header class="panel-header">
@@ -84,7 +85,7 @@
           </div>
         </form>
         <p id="generation-blockers" class="message" data-tone="warning" hidden></p>
-        <p id="tasks-empty" class="empty" hidden>本周暂无任务。可在「我的任务」同步禅道，或在上方粘贴任务链接导入。</p>
+        <p id="tasks-empty" class="empty" hidden>本周暂无任务。可在「本周任务」同步禅道，或在上方粘贴任务链接导入。</p>
         <div id="tasks-table" class="table-wrap" hidden>
           <table aria-label="本周禅道任务">
             <thead><tr><th>ID</th><th>任务 / 所属项目</th><th>页面路由</th><th>GitLab 仓库 / 版本</th><th>创建 / 指派</th><th>开始 / 截止</th><th>暂定完结</th><th class="numeric">预计</th><th class="numeric">消耗</th><th class="numeric">剩余</th><th>状态</th><th>操作</th></tr></thead>
@@ -156,7 +157,7 @@
         <div><span>待写入草稿</span><strong id="week-drafted">0</strong> 小时</div>
       </div>
       <div class="table-wrap">
-        <table aria-label="每日工时明细">
+        <table aria-label="工时明细表">
           <thead><tr><th>日期</th><th>合计</th><th>已写入</th><th>待写入</th><th>操作</th></tr></thead>
           <tbody id="stats-body"></tbody>
         </table>

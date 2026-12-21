@@ -89,6 +89,64 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual(client.record.call_count, 1)
         self.assertEqual([r['status'] for r in draft['rows']], ['sending', 'draft', 'draft'])
 
+    # ---- task page (本周工时): per-task week view, per-task save and submit ----
+    def test_task_week_and_task_save_keep_other_tasks(self):
+        other = dict(self.task, id='777', name='另一任务')
+        self.week['tasks']['777'] = other
+        # A draft row for another task already exists on the same day; it must survive.
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='777', hours=2, work='其他任务的工作', mode='log')]))
+        before = self.store.draft(self.week, self.day)
+        result = self.store.task_week(self.day, dict(task_id='12345'), self.data)
+        self.assertEqual(result['days'], [])            # nothing yet for this task
+        self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                       version=before['version'],
+                                                       rows=[dict(task_id='12345', hours=3, work='联调', mode='log')]))
+        after = self.store.draft(self.week, self.day)
+        self.assertEqual(sorted(r['task_id'] for r in after['rows']), ['12345', '777'])
+        self.assertEqual(after['rows'][0]['work'], '其他任务的工作')
+        # Re-save with the real id replaces only this task's row; the other task's row keeps its id.
+        mine = next(r for r in after['rows'] if r['task_id'] == '12345')
+        self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                       version=after['version'],
+                                                       rows=[dict(id=mine['id'], task_id='12345', hours=4, work='联调+自测', mode='log')]))
+        final = self.store.draft(self.week, self.day)
+        self.assertEqual([(r['task_id'], r['hours']) for r in final['rows']], [('777', 2), ('12345', 4)])
+        view = self.store.task_week(self.day, dict(task_id='12345'), self.data)
+        self.assertEqual([d['day'] for d in view['days']], [self.day.isoformat()])
+        self.assertEqual(view['days'][0]['rows'][0]['work'], '联调+自测')
+        # Stale version is rejected.
+        with self.assertRaises(FileExistsError):
+            self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                           version='stale', rows=[]))
+        # A row claiming another task is rejected.
+        with self.assertRaises(ValueError):
+            self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                           version=final['version'],
+                                                           rows=[dict(task_id='777', hours=1, work='x', mode='log')]))
+
+    def test_task_submit_writes_only_this_task(self):
+        other = dict(self.task, id='777', name='另一任务')
+        self.week['tasks']['777'] = other
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='777', hours=1, work='别人的', mode='log'),
+            dict(task_id='12345', hours=2, work='我的', mode='log')]))
+        draft = self.store.draft(self.week, self.day)
+        client = Mock()
+        self.store.connect = lambda root: client
+        logs = []
+        client.details.side_effect = lambda key: dict(self.week['tasks'][key], remaining=self.week['tasks'][key]['remaining'])
+        client.worklog.side_effect = lambda key: [log for log in logs if log['task_id'] == key]
+        client.record.side_effect = lambda form, key, day, row: logs.append(
+            dict(id=str(len(logs)), task_id=key, date=day, consumed=row['hours'], left=row['remaining'], work=row['work']))
+        with self.assertRaises(ValueError):
+            self.store.task_submit(self.data, self.week, self.day, dict(task_id='12345'))
+        warnings = self.store.task_submit(self.data, self.week, self.day, dict(task_id='12345', confirmed=True))
+        self.assertEqual(warnings, [])
+        rows = self.store.draft(self.week, self.day)['rows']
+        self.assertEqual([(r['task_id'], r['status']) for r in rows], [('777', 'draft'), ('12345', 'written')])
+        self.assertEqual(client.record.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

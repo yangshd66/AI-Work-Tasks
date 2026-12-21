@@ -21,6 +21,7 @@ ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
           '/workspace.css': ('workspace.css', 'text/css'),
           '/theme.js': ('theme.js', 'text/javascript'),
+          '/task-scope.js': ('task-scope.js', 'text/javascript'),
           '/pwa.js': ('pwa.js', 'text/javascript'),
           '/sw.js': ('sw.js', 'text/javascript'),
           '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json'),
@@ -128,6 +129,8 @@ class Workspace:
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
                     status=task.get('status', ''), stage=work.get('stage', 'dev'),
+                    estimate=task.get('estimate') or 0, consumed=task.get('consumed') or 0,
+                    remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
 
@@ -187,6 +190,8 @@ class Workspace:
             rows.append({'key': key, 'name': task.get('name', '') or work.get('name', ''),
                          'stage': work.get('stage', 'dev'), 'week': week,
                          'status': task.get('status', ''), 'updated': work.get('updated', '')[:10],
+                         'estimate': task.get('estimate') or 0, 'consumed': task.get('consumed') or 0,
+                         'remaining': task.get('remaining') or 0,
                          'project': config.get('project', task.get('project', '')),
                          'deadline': task.get('deadline', '')})
         hours = {}

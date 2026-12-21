@@ -82,7 +82,7 @@ function projectCard(p) {
     <div class="between"><i>${icon(archived?'archive':'folder')}</i><small>${h(p.release)}${archived?' · 已归档':''}</small></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
     <div class="path">${icon('code')}${h(config.stack || '未指定技术栈')} · ${h(tools[config.tool])}</div>
-    <div class="between"><small>${rows.length} 项任务 · 本周 ${rows.filter(t=>taskWeek(t)===state.week).length} 项</small>
+    <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
         ? button('profile-reopen','恢复项目','back','',data(p.id))
         : button('profile-archive','归档','archive','quiet',data(p.id))+button('project-open','进入项目','chevron','text',data(p.id))}</span></div></article>`;
@@ -145,6 +145,9 @@ function showProject(id) {
   const p=projectById(id);
   if (!p) return showProfiles();
   openedProject=id;
+  projectRowFilter = 'current';
+  projectOpenPeriods = [];
+  projectPeriodsTouched = false;
   const cfg=inherited(p);
   const parent=projectById(p.parent_id);
   const status=p.status || '';
@@ -172,7 +175,7 @@ function showProject(id) {
         <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button></p>`:''}
       <p>${h([cfg.stack,tools[cfg.tool],cfg.model,cfg.branch,cfg.local_path].filter(Boolean).join(' · '))}</p></section>
     <section class="settings stack small-gap"><div class="between"><h2>任务 · ${rows.length}</h2>
-       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="week-filter" aria-label="按周查看任务"><option value="">全部周次</option>${weeks.map(w=>`<option value="${h(w)}">${w===state.week?'本周 · ':''}${h(w)} 起</option>`).join('')}</select></div></div>
+       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
        <div id="project-rows"></div></section>
     ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length}${remote.length?'（含禅道关联）':''}</summary>
       <div class="between"><h2>需求</h2>${button('story','新建需求','plus','text')}</div>
@@ -182,12 +185,53 @@ function showProject(id) {
       ${remote.map(title=>`<div class="between project-line"><span>${h(title)}</span>${button('remote-story','查看关联任务','chevron','text',data(title))}</div>`).join('')}</details>`:''}</div>`;
   projectRows();
 }
-function projectRows(week='',story='') {
-  const rows=projectTasks(projectById(openedProject)).filter(t=>(!week || taskWeek(t)===week || t.weeks?.includes(week)) && (!story || t.story===story));
-  $('#project-rows').innerHTML=rows.sort((a,b)=>taskWeek(b).localeCompare(taskWeek(a))).map(t=>
-    `<button type="button" class="project-row" data-action="project-detail" ${data(t.key)}>
-      <small>${h(week || taskWeek(t) || '未设周次')}</small><span>${h(t.name)}<small>${h(t.story || (t.week?'禅道 #'+t.id:'本机任务'))}</small></span>
-      ${stageTag(t.stage)}${icon('chevron')}</button>`).join('') || '<p>暂无任务。点击「新建任务」，或在「我的任务」里同步禅道后把任务关联到本项目。</p>';
+/* Project task list, grouped by period (a Monday..Sunday week). Each group can be collapsed;
+   the group of the current week is open by default, earlier/later weeks start collapsed. */
+let projectRowFilter = 'current';
+let projectOpenPeriods = [];
+let projectPeriodsTouched = false;
+function projectRows(week, story='') {
+  const all = projectTasks(projectById(openedProject)).filter(t => (!story || t.story === story));
+  // week === undefined → use the dropdown; '' (全部周期) must not fall back to the stored filter.
+  const scope = week === undefined ? projectRowFilter : week;
+  const periodOf = t => taskWeek(t);
+  const rows = scope === 'current'
+    ? all.filter(t => periodOf(t) === state.week || TaskScope.scopeOf(t) === 'open')
+    : scope ? all.filter(t => periodOf(t) === scope || t.weeks?.includes(scope)) : all;
+  // A task listed in several weeks appears once per period it touched.
+  const expanded = new Set(projectOpenPeriods);
+  const periods = [...new Set(rows.flatMap(t => t.weeks?.length ? t.weeks : [periodOf(t)]))].sort().reverse();
+  if (!rows.length) {
+    $('#project-rows').innerHTML = '<p class="empty-line">这个周期没有任务。切换到「全部周期」可查看历史任务。</p>';
+    return;
+  }
+  const inPeriod = (t, w) => t.weeks?.length ? t.weeks.includes(w) : periodOf(t) === w;
+  const group = w => {
+    const items = rows.filter(t => inPeriod(t, w));
+    // Until the user folds anything, the current week (or the only group) is open; afterwards only the explicit set is.
+    const open = projectPeriodsTouched ? expanded.has(w) : (w === state.week || periods.length === 1);
+    const done = items.filter(t => TaskScope.scopeOf(t) === 'done').length;
+    return `<section class="period" data-period="${h(w)}">
+      <button type="button" class="period-head" data-action="period-toggle" ${data(w)} aria-expanded="${open}">
+        ${icon('chevron')}<strong>${h(weekLabel(w))}</strong>
+        <small>${w === state.week ? '当前周期 · ' : ''}${items.length} 项${done ? ` · 已完成 ${done}` : ''}</small>
+      </button>
+      <div class="period-body" ${open ? '' : 'hidden'}>${items.map(taskRowHTML).join('')}</div></section>`;
+  };
+  $('#project-rows').innerHTML = periods.map(group).join('');
+}
+function taskRowHTML(t) {
+  const s = TaskScope.scopeOf(t);
+  const label = {open: statusNames[t.status] || '进行中', done: '已完成', removed: '已删除'}[s];
+  const period = weekLabel(taskWeek(t));
+  const deadline = t.deadline && !t.deadline.startsWith('0000') ? t.deadline.slice(5) : '';
+  const late = deadline && t.deadline < state.today && s === 'open';
+  return `<button type="button" class="project-row ${h(t.status)}${s === 'done' ? ' finished' : ''}" data-action="project-detail" ${data(t.key)}>
+    <span class="status ${h(t.status)}">${h(label)}</span>
+    <span class="project-row-main">${h(t.name)}<small>${h(t.story || (t.week ? '禅道 #' + t.id : '本机任务'))}</small></span>
+    <span class="project-row-time"><small>${h(period.split(' · ')[1] || period)}</small>
+      ${deadline ? `<small class="${late ? 'late' : ''}">${h(deadline)} 截止${late ? ' · 已逾期' : ''}</small>` : ''}</span>
+    ${hoursCell(t)}${icon('chevron')}</button>`;
 }
 const mainProjects = () => state.profiles.filter(p => !p.parent_id);
 const subProjects = parent => state.profiles.filter(p => p.parent_id === parent);
@@ -220,6 +264,17 @@ function editStory(id) {
     button('close','取消')+button('story-save','保存需求','check','primary',data(id||'')),'story',true);
 }
 async function projectAction(action,id) {
+  if (action === 'period-toggle') {
+    // First interaction materialises the currently-open set, then flips the clicked one.
+    if (!projectPeriodsTouched) {
+      projectOpenPeriods = $$('.period').filter(node => !$('.period-body', node)?.hidden).map(node => node.dataset.period);
+      projectPeriodsTouched = true;
+    }
+    projectOpenPeriods = projectOpenPeriods.includes(id)
+      ? projectOpenPeriods.filter(w => w !== id) : [...projectOpenPeriods, id];
+    projectRows();
+    return;
+  }
   if (action==='defaults-save') {
     const form=$('#defaults'), body=formData(form);
     if (!library.error) body.selected=new FormData(form).getAll('selected');

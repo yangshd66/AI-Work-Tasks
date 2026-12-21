@@ -1,12 +1,13 @@
 // AI Work service worker: network-first for pages and API, cache as offline fallback.
 // Static assets are stale-while-revalidate so updates arrive on the next load.
-const VERSION = 'aiwork-v1';
+const VERSION = 'aiwork-v3';
 const SHELL = [
   '/workspace',
   '/workspace.js',
   '/workspace-projects.js',
   '/workspace.css',
   '/theme.js',
+  '/task-scope.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png'
@@ -68,7 +69,7 @@ async function staleWhileRevalidate(request) {
 function offlinePage(url) {
   const daily = url.pathname.startsWith('/daily');
   const html = daily
-    ? '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">连接服务器后即可继续填写每日工时。</p></div></body></html>'
+    ? '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">连接服务器后即可继续填写工时。</p></div></body></html>'
     : '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">请检查网络连接，连接恢复后刷新页面即可继续工作。</p></div></body></html>';
   return new Response(html, {status: 200, headers: {'Content-Type': 'text/html; charset=utf-8'}});
 }

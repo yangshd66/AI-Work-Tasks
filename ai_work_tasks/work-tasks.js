@@ -35,13 +35,14 @@ async function loadSidebar() {
   try {
     const response = await fetch('/api/workspace?summary=1');
     if (!response.ok) return;
-    const {role, tasks} = await response.json();
+    const {role, tasks, week} = await response.json();
     if (role === 'admin') {
       // 管理员没有工时视角，统一回管理总览，避免出现半残缺的每日工时页。
       location.replace('/workspace#overview');
       return;
     }
-    byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
+    // Same rule as the workspace sidebar (task-scope.js), so the two badges never disagree.
+    byId('active-task-count').textContent = TaskScope.openCount(tasks, week) || '';
     if (!Object.hasOwn(roles, role)) return;
     const [title, symbol] = roles[role];
     byId('role-link').classList.add(role);
@@ -1373,6 +1374,14 @@ window.addEventListener('beforeunload', event => {
 });
 
 loadSidebar();
+// Deep links from the workspace task page: ?finish=<id> opens the finish dialog, ?develop=<id> the
+// Codex drawer. ?from=workspace returns to the task page when the dialog closes.
+const deepLink = {finish: params.get('finish'), develop: params.get('develop'), from: params.get('from')};
+function backToWorkspace() {
+  if (deepLink.from !== 'workspace') return;
+  deepLink.from = '';
+  location.href = '/workspace#tasks';
+}
 load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(loaded => {
   if (!loaded || params.get('generate') !== '1') return;
   const url = new URL(location.href);
@@ -1380,4 +1389,21 @@ load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(
   history.replaceState(null, '', url);
   byId('draft-section').scrollIntoView({block: 'start'});
   return mutate('generate', {version: state.draft.version}, '', 'draft-feedback');
+}).then(() => {
+  if (!state) return;
+  const target = deepLink.finish || deepLink.develop;
+  const task = tasksInWeek().find(item => item.id === target);
+  if (!task) return;
+  const url = new URL(location.href);
+  url.searchParams.delete('finish');
+  url.searchParams.delete('develop');
+  history.replaceState(null, '', url);
+  if (deepLink.finish) openFinish(task, byId('finish-all'));
+  else if (deepLink.develop) {
+    byId('development-drawer').addEventListener('close', backToWorkspace, {once: true});
+    openDevelopment(task, byId('finish-all'));
+  }
+});
+byId('finish-dialog').addEventListener('close', () => {
+  if (deepLink.from === 'workspace' && !finishQueue.length) backToWorkspace();
 });

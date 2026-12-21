@@ -510,7 +510,7 @@ class TaskStore:
         if body.get('version') != draft['version']:
             raise FileExistsError('草稿已更新。请保留你的输入，刷新页面后核对最新版本。')
 
-    def save_draft(self, week, day, body, *, scheduled=False, append=False, finish_any_day=False):
+    def save_draft(self, week, day, body, *, scheduled=False, append=False, finish_any_day=False, replace_task=None):
         old = self.draft(week, day)
         self.check_version(old, body)
         if scheduled and (old['version'] or not any(task['active'] for task in week['tasks'].values())):
@@ -519,7 +519,9 @@ class TaskStore:
         if not isinstance(incoming, list) or len(incoming) > MAX_DRAFT_ROWS:
             raise ValueError(f'单日最多保存 {MAX_DRAFT_ROWS} 条工时草稿。')
         old_rows = {row['id']: row for row in old['rows']}
-        rows = [row for row in old['rows'] if append or row['status'] in ('written', 'sending')]
+        # replace_task: keep every other task's draft rows, replace only this task's (task page).
+        rows = [row for row in old['rows'] if append or row['status'] in ('written', 'sending')
+                or (replace_task is not None and row['task_id'] != replace_task)]
         row_ids = {row['id'] for row in rows}
         if sum(row['status'] == 'draft' for row in rows) + len(incoming) > MAX_DRAFT_ROWS:
             raise ValueError(f'单日最多保存 {MAX_DRAFT_ROWS} 条工时草稿。')
@@ -630,14 +632,82 @@ class TaskStore:
                 return log
         return None
 
-    def submit(self, data, week, day, body, *, recheck, only=None):
+    def task_week(self, day, body, data=None):
+        """Read-only: this week's draft rows and written logs for one task, grouped by day.
+
+        Used by the task page's "本周工时" panel. No network, no writes.
+        """
+        key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        data = self.read() if data is None else data
+        week = self.week(data, day)
+        if key not in week['tasks']:
+            raise ValueError('该任务不在本周清单中。')
+        start = monday(day)
+        days = []
+        for offset in range(7):
+            current = start + timedelta(days=offset)
+            draft = self.draft(week, current)
+            rows = [dict(row, day=current.isoformat()) for row in draft['rows'] if row['task_id'] == key]
+            logs = sorted((log for log in week['logs'].values()
+                           if log['task_id'] == key and log['date'] == current.isoformat()),
+                          key=lambda log: log['id'])
+            if rows or logs:
+                days.append({'day': current.isoformat(), 'version': draft['version'], 'rows': rows, 'logs': logs})
+        task = week['tasks'][key]
+        return {'task_id': key, 'status': task.get('status', ''), 'consumed': number(task.get('consumed') or 0),
+                'remaining': number(task.get('remaining') or 0), 'days': days}
+
+    def task_save(self, week, day, body):
+        """Replace only this task's draft rows for one day; other tasks' rows stay untouched.
+
+        body: {task_id, day, version, rows:[...]} — rows without an id are new; rows with an id
+        must already belong to this task on that day.
+        """
+        key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        target = workday(body.get('day'))
+        if monday(target) != monday(day):
+            raise ValueError('只能记录本周的工时。')
+        incoming = body.get('rows')
+        if not isinstance(incoming, list) or len(incoming) > MAX_DRAFT_ROWS:
+            raise ValueError(f'单日最多保存 {MAX_DRAFT_ROWS} 条工时草稿。')
+        current = self.draft(week, target)
+        allowed = {row['id'] for row in current['rows'] if row['task_id'] == key and row['status'] == 'draft'}
+        rows = []
+        for item in incoming:
+            if not isinstance(item, dict) or task_id(item.get('task_id'), self.root) != key:
+                raise ValueError('草稿任务与当前任务不一致。')
+            ident = item.get('id') or ''
+            if ident and ident not in allowed:
+                raise ValueError('草稿已变化，请刷新后重试。')
+            rows.append(dict(item, id=ident or None))
+        self.save_draft(week, target, {'version': body.get('version', ''), 'rows': rows, 'note': current['note']},
+                        replace_task=key)
+
+    def task_submit(self, data, week, day, body):
+        """Write every draft row of one task (any day this week) to ZenTao, one day at a time."""
+        key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        if body.get('confirmed') is not True:
+            raise ValueError('请先核对并确认要写入禅道的草稿。')
+        start = monday(day)
+        warnings = []
+        for offset in range(7):
+            current = start + timedelta(days=offset)
+            draft = self.draft(week, current)
+            if not any(row['task_id'] == key and row['status'] == 'draft' for row in draft['rows']):
+                continue
+            warnings += self.submit(data, week, current, {'version': draft['version'], 'confirmed': True},
+                                    recheck=False, task=key)
+        return warnings
+
+    def submit(self, data, week, day, body, *, recheck, only=None, task=None):
         draft = self.draft(week, day)
         self.check_version(draft, body)
         status = 'sending' if recheck else 'draft'
         reset_id = body.get('row_id') if recheck and body.get('confirmed_missing') is True else None
         rows = [row for row in draft['rows']
                 if row['status'] == status and (reset_id is None or row['id'] == reset_id)
-                and (only is None or row['id'] == only)]
+                and (only is None or row['id'] == only)
+                and (task is None or row['task_id'] == task)]
         if not rows:
             return []
         if not recheck and body.get('confirmed') is not True:
@@ -993,6 +1063,22 @@ class TaskStore:
             return self.finish(day, body)
         if action == 'finish-preview':
             return self.finish_preview(day, body)
+        if action == 'task-week':
+            return self.task_week(day, body)
+        if action in ('task-save', 'task-submit'):
+            # Lock-free network rule: save is disk-only; submit talks to ZenTao while holding the
+            # lock only between rows (submit() writes after each row and does its own IO outside).
+            with disk_lock(self.root, 'work-tasks.lock'):
+                data = self.read()
+                week = self.week(data, day)
+                key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+                if action == 'task-save':
+                    self.task_save(week, day, body)
+                    self.write(data)
+                    return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data))
+                warnings = self.task_submit(data, week, day, body)
+                self.write(data)
+                return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data), warnings=warnings)
         with disk_lock(self.root, 'work-tasks.lock'):
             data = self.read()
             week = self.week(data, day)

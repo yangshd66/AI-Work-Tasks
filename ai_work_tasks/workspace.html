@@ -7,6 +7,7 @@
   <title>AI Work · 协作工作台</title>
   <link rel="stylesheet" href="/workspace.css">
   <script src="/theme.js"></script>
+  <script src="/task-scope.js"></script>
   <script src="/workspace-projects.js" defer></script>
   <script src="/workspace.js" defer></script>
 </head>
@@ -79,6 +80,24 @@
   </svg>
   <div id="app"><div class="blank">正在打开工作台…</div></div>
   <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+  <dialog id="task-drawer" class="task-drawer" aria-labelledby="drawer-title">
+    <header class="drawer-header">
+      <div>
+        <h2 id="drawer-title">配置与资料</h2>
+        <p id="drawer-subtitle"></p>
+      </div>
+      <button id="drawer-close" class="drawer-close" type="button" data-action="drawer-close" aria-label="关闭" autofocus>×</button>
+    </header>
+    <div id="drawer-body" class="drawer-body"></div>
+    <p class="warning drawer-warning" role="alert"></p>
+    <footer class="drawer-footer">
+      <small id="drawer-state">配置保存在本机</small>
+      <div class="actions">
+        <button type="button" class="quiet" data-action="drawer-close">关闭</button>
+        <button type="button" class="primary" data-action="drawer-save">保存配置</button>
+      </div>
+    </footer>
+  </dialog>
   <div id="notice" role="status" aria-live="polite" hidden></div>
 </body>
 </html>
