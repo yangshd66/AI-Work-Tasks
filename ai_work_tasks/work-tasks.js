@@ -30,11 +30,17 @@ async function loadSidebar() {
     ui: ['UI', 'm4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4'],
     dev: ['研发', 'm7 7-5 5 5 5m10-10 5 5-5 5m-3-14-4 18'],
     qa: ['测试', 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6'],
+    admin: ['管理员', 'M12 3a9 9 0 1 0 9 9h-9V3Zm3-1v6h6A6 6 0 0 0 15 2Z'],
   };
   try {
     const response = await fetch('/api/workspace?summary=1');
     if (!response.ok) return;
     const {role, tasks} = await response.json();
+    if (role === 'admin') {
+      // 管理员没有工时视角，统一回管理总览，避免出现半残缺的每日工时页。
+      location.replace('/workspace#overview');
+      return;
+    }
     byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
     if (!Object.hasOwn(roles, role)) return;
     const [title, symbol] = roles[role];
@@ -75,6 +81,10 @@ async function request(action, payload, day) {
     body: JSON.stringify(payload),
   } : {};
   const reply = await fetch('/api/work-tasks' + suffix, options);
+  if (reply.status === 401) {
+    location.href = '/workspace';
+    await new Promise(() => {});
+  }
   const data = await reply.json();
   if (!reply.ok) throw new Error(data.error || '操作失败，请稍后重试。');
   if (data.token) token = data.token;
@@ -216,7 +226,7 @@ async function loadVersions(selected = '') {
   input.value = selected;
   input.disabled = !validRepo;
   branchPicker.setItems([]);
-  setMappingHelp(canRead ? '正在读取分支…' : '');
+  setMappingHelp(canRead ? '正在读取分支。' : '');
   if (!canRead) return;
   try {
     const data = await repositoryData(repo, localPath);
@@ -441,7 +451,7 @@ async function editConfiguration() {
   byId('mapping-version').disabled = true;
   byId('routes-input').value = config.routes.join('\n');
   byId('config-local-path').value = config.local_path;
-  setMappingHelp('正在读取本机仓库…');
+  setMappingHelp('正在读取本机仓库。');
   const rows = orderedResources(config.resources).map(item => resourceEditor(item, item.preset));
   byId('config-resources').replaceChildren(...rows);
   byId('config-view').hidden = true;
@@ -552,6 +562,163 @@ function openDevelopment(task, opener) {
   develop('inspect');
 }
 
+// ---- one-click finish ----
+let finishTask;
+let finishOpener;
+let finishEpoch = 0;
+let finishQueue = [];
+
+function finishBusy(value) {
+  byId('finish-dialog').querySelectorAll('button, input, select, textarea')
+    .forEach(item => { item.disabled = value; });
+}
+
+function finishFeedback(text = '', warning = false) {
+  const line = byId('finish-feedback');
+  line.textContent = text;
+  line.dataset.tone = warning ? 'warning' : '';
+  line.hidden = !text;
+}
+
+function localMoment(value) {
+  // 'YYYY-MM-DD HH:MM' -> 'YYYY-MM-DDTHH:MM' for datetime-local inputs.
+  return (value || '').replace(' ', 'T').slice(0, 16);
+}
+
+function finishTotals() {
+  const before = Number(byId('finish-consumed').textContent) || 0;
+  const hours = Number(byId('finish-hours').value) || 0;
+  byId('finish-total').textContent = hourFormat.format(before + hours);
+}
+
+function showFinishForm(data) {
+  byId('finish-loading').hidden = true;
+  byId('finish-form').hidden = false;
+  byId('finish-task').textContent = '#' + data.task_id + ' ' + data.name;
+  byId('finish-consumed').textContent = hourFormat.format(data.consumed);
+  byId('finish-finished-at').value = localMoment(data.finished_at);
+  byId('finish-hours').value = data.hours;
+  const select = byId('finish-delivery');
+  select.replaceChildren();
+  if (data.delivery) {
+    select.append(new Option(data.delivery.url + '  (标识 ' + data.delivery.id + ')', data.delivery.url));
+  } else {
+    select.append(new Option('未找到本人合并请求，请粘贴交付物链接', ''));
+  }
+  select.append(new Option('手动填写交付物链接…', '__manual__'));
+  select.value = data.delivery ? data.delivery.url : '';
+  byId('finish-work').value = '';
+  document.querySelector('input[name="finish-ai"][value="80"]').checked = true;
+  finishTotals();
+  finishFeedback(data.warning || '', !data.delivery);
+  finishBusy(false);
+  byId('finish-hours').focus();
+  byId('finish-hours').select();
+}
+
+async function openFinish(task, opener, queue = []) {
+  finishTask = task;
+  finishOpener = opener;
+  finishQueue = queue;
+  byId('finish-loading').hidden = false;
+  byId('finish-form').hidden = true;
+  finishFeedback();
+  byId('finish-dialog').showModal();
+  // Bump the epoch only after showModal(): the previous dialog's asynchronous
+  // 'close' event must not invalidate the request we are about to start.
+  finishBusy(true);
+  finishEpoch++;
+  const epoch = finishEpoch;
+  try {
+    const data = await request('finish-preview', {task_id: task.id, date: state.date});
+    if (epoch !== finishEpoch) return;
+    showFinishForm(data);
+  } catch (error) {
+    if (epoch !== finishEpoch) return;
+    byId('finish-dialog').close();
+    notify(error.message, true);
+  }
+}
+
+function nextFinish() {
+  // Skip tasks completed in the meantime; re-read status from the freshly rendered state.
+  let task;
+  while ((task = finishQueue.shift())) {
+    const latest = tasksInWeek().find(item => item.id === task.id);
+    if (latest && !['done', 'closed', 'cancel'].includes(latest.status)) {
+      task = latest;
+      break;
+    }
+    task = null;
+  }
+  if (!task) return;
+  openFinish(task, finishOpener, finishQueue);
+}
+
+byId('finish-close').addEventListener('click', () => {
+  if (!busy) byId('finish-dialog').close();
+});
+byId('finish-cancel').addEventListener('click', () => byId('finish-dialog').close());
+byId('finish-dialog').addEventListener('close', () => {
+  // Invalidate any in-flight preview request for the dialog that just closed.
+  // The close event fires asynchronously, so bump the epoch only when the dialog
+  // is actually still closed (a reopen for the next queued task keeps its own epoch).
+  if (!byId('finish-dialog').open) finishEpoch++;
+  finishOpener?.focus();
+});
+byId('finish-dialog').addEventListener('cancel', event => {
+  if (busy) event.preventDefault();
+});
+byId('finish-hours').addEventListener('input', finishTotals);
+byId('finish-delivery').addEventListener('change', event => {
+  if (event.target.value === '__manual__') {
+    const value = prompt('粘贴 GitLab 合并请求链接：');
+    if (value) {
+      event.target.selectedOptions[0].textContent = value;
+      event.target.selectedOptions[0].value = value;
+    } else {
+      event.target.value = '';
+    }
+  }
+});
+byId('finish-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (busy) return;
+  finishFeedback();
+  finishBusy(true);
+  try {
+    const result = await request('finish', {
+      task_id: finishTask.id, date: state.date,
+      hours: byId('finish-hours').value,
+      finished_at: byId('finish-finished-at').value,
+      review_url: byId('finish-delivery').value,
+      ai: document.querySelector('input[name="finish-ai"]:checked')?.value || '80',
+      work: byId('finish-work').value,
+    });
+    state = result;
+    render();
+    finishBusy(false);
+    const warning = (result.warnings || []).join('\n');
+    byId('finish-dialog').close();
+    notify(warning || '已完成 #' + finishTask.id + '「' + (result.finished || finishTask.name) + '」，本次 '
+      + hourFormat.format(result.hours) + ' 小时。', Boolean(warning));
+    nextFinish();
+  } catch (error) {
+    finishBusy(false);
+    finishFeedback(error.message, true);
+  }
+});
+byId('finish-all').addEventListener('click', () => {
+  const queue = tasksInWeek().filter(task => !['done', 'closed', 'cancel'].includes(task.status));
+  if (!queue.length) return;
+  if (queue.length === 1) {
+    openFinish(queue[0], byId('finish-all'));
+    return;
+  }
+  if (!confirm('将按顺序完成 ' + queue.length + ' 个任务，每个任务单独核对后提交。继续吗？')) return;
+  openFinish(queue[0], byId('finish-all'), queue.slice(1));
+});
+
 function renderTasks() {
   const tasks = tasksInWeek();
   byId('task-count').textContent = tasks.length + ' 项任务';
@@ -589,7 +756,15 @@ function renderTasks() {
     const development = button('开发', () => openDevelopment(task, development));
     development.setAttribute('aria-label', '#' + task.id + ' 开发');
     development.setAttribute('aria-haspopup', 'dialog');
-    actions.append(development, button('移出', () => {
+    actions.append(development);
+    if (task.status !== 'done' && task.status !== 'closed' && task.status !== 'cancel') {
+      const complete = button('完成', () => openFinish(task, complete));
+      complete.className = 'finish-trigger';
+      complete.setAttribute('aria-label', '#' + task.id + ' 完成');
+      complete.setAttribute('aria-haspopup', 'dialog');
+      actions.append(complete);
+    }
+    actions.append(button('移出', () => {
       if (confirm('将 #' + task.id + ' 移出本周清单？已记录工时仍可查询。')) {
         mutate('remove', {task_id: task.id}, '已移出本周清单。');
       }
@@ -609,6 +784,10 @@ function renderTasks() {
     byId('tasks-body').append(tr);
   }
   const removed = state.tasks.filter(task => !task.active);
+  const finishable = tasks.filter(task => !['done', 'closed', 'cancel'].includes(task.status));
+  byId('finish-all').hidden = !finishable.length;
+  byId('finish-all').disabled = busy || !finishable.length;
+  byId('finish-all').textContent = finishable.length > 1 ? '全部完成 (' + finishable.length + ')' : '全部完成';
   byId('removed-tasks').hidden = !removed.length;
   byId('removed-task-list').replaceChildren(...removed.map(task => {
     const row = el('li');
@@ -813,18 +992,21 @@ function renderStats() {
   select.replaceChildren(...state.weeks.map(week => new Option(week.start + ' 至 ' + week.end, week.start)));
   select.value = statsWeek;
   const week = state.weeks.find(item => item.start === select.value);
-  byId('week-hours').textContent = hourFormat.format(week.hours);
-  byId('week-days').textContent = week.logged_days;
-  byId('week-pending').textContent = week.pending;
+  const hours = value => value ? hourFormat.format(value) : '0';
+  byId('week-hours').textContent = hours(week.hours);
+  byId('week-logged').textContent = hours(week.logged_hours);
+  byId('week-drafted').textContent = hours(week.draft_hours);
   byId('stats-body').replaceChildren(...weekdays.map((label, index) => {
     const day = dateAt(week.start, index);
     const summary = week.days[day];
     const tr = el('tr');
     const action = el('td', day > state.today ? '—' : '');
     if (day <= state.today) action.append(button('查看', () => openDay(day)));
+    const total = summary ? (summary.hours || 0) + (summary.draft_hours || 0) : 0;
     tr.append(el('td', day + ' · ' + label),
-      el('td', summary?.hours ? hourFormat.format(summary.hours) + ' 小时' : '—'),
-      el('td', summary?.pending ? summary.pending + ' 条' : '—'), action);
+      el('td', total ? hourFormat.format(total) + ' 小时' : '—'),
+      el('td', summary?.hours ? hourFormat.format(summary.hours) : '—'),
+      el('td', summary?.draft_hours ? hourFormat.format(summary.draft_hours) : '—'), action);
     return tr;
   }));
 }
@@ -854,6 +1036,8 @@ function setBusy(value) {
   for (const id of ['refresh', 'work-date', 'reload-day', 'back-to-today', 'generate-draft']) {
     byId(id).disabled = value;
   }
+  byId('finish-all').disabled = value || !state ||
+    !tasksInWeek().some(task => !['done', 'closed', 'cancel'].includes(task.status));
   for (const id of ['attachment-choose', 'cleanup-scope', 'cleanup-preview', 'cleanup-confirm',
     'config-edit', 'config-cancel']) byId(id).disabled = value;
   byId('attachment-list').querySelectorAll('button').forEach(item => { item.disabled = value; });

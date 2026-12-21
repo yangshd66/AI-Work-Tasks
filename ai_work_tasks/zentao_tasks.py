@@ -3,18 +3,26 @@ import hashlib
 import http.cookiejar
 import json
 import os
+import random
 import re
+import time
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
-from .runtime import configuration, local_path, service_hosts, service_url
+from .runtime import TZ, configuration, local_path, service_hosts, service_url
 
 
 class ZenTaoError(RuntimeError):
     pass
+
+
+# ZenTao started keeping per-user metrics on this date; the custom-range endpoint rejects anything earlier.
+METRICS_SINCE = date(2025, 12, 1)
 
 
 class Rejected(ZenTaoError):
@@ -156,13 +164,13 @@ class ZenTao:
         if self.json(reply).get('result') != 'success':
             raise ZenTaoError('禅道登录失败，请核对本机登录配置。')
 
-    def request(self, path, data=None, *, referer='/user-login.html', ajax=False):
+    def request(self, path, data=None, *, referer='/user-login.html', ajax=False, timeout=20):
         headers = {'User-Agent': 'Mozilla/5.0', 'Referer': self.base + referer}
         if ajax:
             headers['X-Requested-With'] = 'XMLHttpRequest'
         request = Request(self.base + path, data=None if data is None else urlencode(data).encode(), headers=headers)
         try:
-            with self.opener.open(request, timeout=20) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 return response.read().decode('utf-8', 'replace')
         except (OSError, ValueError) as error:
             raise ZenTaoError('无法连接禅道，请检查网络后重试。') from error
@@ -309,3 +317,298 @@ class ZenTao:
         result = self.request(form, payload, referer=form, ajax=True)
         if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
             raise Rejected('禅道拒绝了完成请求，请核对耗时、完成时间和交付物。')
+
+    # ---- create task -------------------------------------------------------------
+    CREATE_TYPES = {'devel': '开发', 'test': '测试', 'design': '设计', 'study': '研究',
+                    'discuss': '讨论', 'affair': '事务', 'misc': '管理', 'story': '需求', 'install': '实施'}
+
+    def create_form(self, project):
+        """GET the create page to learn the execution's modules and confirm the form is available."""
+        path = f'/task-create-{project}-0-0.html'
+        form = self.request(path, referer='/my-task-assignedTo.html')
+        if not re.search(r'<form[^>]*id=[\'"]dataform[\'"]', form) or 'name=\'name\'' not in form:
+            raise Rejected(f'禅道项目 #{project} 的建任务表单不可用，请确认项目编号和权限。')
+        modules = {}
+        for value, label in re.findall(r'<option[^>]*value=[\'"](\d+)[\'"][^>]*>([^<]*)</option>',
+                                       (re.search(r'<select[^>]*name=[\'"]module[\'"][^>]*>(.*?)</select>', form, re.S) or ['', ''])[1]):
+            modules[value] = label.strip()
+        return path, modules
+
+    def create_task(self, project, row):
+        """POST a new task. ``row`` carries name/type/pri/module/story/estimate/estStarted/deadline/assignedTo/desc."""
+        path, modules = self.create_form(project)
+        if row.get('module') and row['module'] not in modules and row['module'] != '0':
+            raise Rejected('所属模块不在该项目的可选范围内，请重新选择。')
+        payload = {
+            'project': project, 'module': row.get('module') or '0', 'type': row.get('type') or 'devel',
+            'pri': str(row.get('pri') or 3), 'story': row.get('story') or '0',
+            'assignedTo[]': row.get('assignedTo') or self.account, 'estimate': work_hours_text(row['estimate']),
+            'estStarted': row.get('estStarted') or '', 'deadline': row.get('deadline') or '',
+            'name': row['name'], 'desc': row.get('desc') or '', 'status': 'wait', 'multiple': '0',
+            'uid': f'{int(time.time() * 1000)}{random.randint(1000, 9999)}',
+        }
+        result = self.request(path, payload, referer=path, ajax=True)
+        try:
+            reply = self.json(result)
+        except ZenTaoError:
+            reply = {}
+        if reply.get('result') != 'success':
+            raise Rejected(reply.get('message') or '禅道拒绝了新建任务，请核对必填项和权限。')
+        ident = re.search(r'task-view-(\d+)', json.dumps(reply, ensure_ascii=False))
+        if not ident:
+            raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
+        return ident.group(1)
+
+    # ---- competence score -------------------------------------------------------
+    # Same request the team dashboard sends. Period ids follow the site's own
+    # convention: 2026-Q01 / 2026-M03 / 2026-H01 / 2026-A01, dates as YYYYMMDD.
+    SCORE_FIELDS = ('TaskCompletionPerUnitTime', 'TaskCompletionGrowthRate', 'TaskOnTimeCompletionRate',
+                    'TaskReworkRate', 'CodingDefectRate', 'BugNonOneTimeResolutionRate', 'AIAssistedTaskRate')
+
+    def scores(self, role='Development', period='quarter', account=None, start=None, end=None):
+        """Read-only competence score for one account from the team dashboard endpoint.
+
+        ``account`` defaults to the signed-in user. Standard periods (month /
+        quarter / year) go through the scoring endpoint, which publishes a period
+        only after it closes, so an empty period falls back to the most recent one
+        with data (Q4 → Q3 → Q2 → Q1 → last year). A custom ``start``/``end``
+        range is not scored by ZenTao, so it is read from the per-user metrics
+        endpoint and scored locally against the role baseline.
+        """
+        account = account or self.account
+        today = datetime.now(TZ).date()
+        if start or end:
+            if not (start and end):
+                raise ZenTaoError('自定义时间段需要同时填写开始和结束日期。')
+            try:
+                first, last = date.fromisoformat(start), date.fromisoformat(end)
+            except ValueError as error:
+                raise ZenTaoError('日期格式应为 YYYY-MM-DD。') from error
+            if first > last:
+                raise ZenTaoError('开始日期不能晚于结束日期。')
+            if first < METRICS_SINCE:
+                raise ZenTaoError(f'禅道的度量数据从 {METRICS_SINCE.isoformat()} 开始留存，开始日期不能更早。')
+            if last < METRICS_SINCE:
+                raise ZenTaoError(f'结束日期需不早于 {METRICS_SINCE.isoformat()}。')
+            return self._score_custom(role, account, first, last)
+        candidates = []
+        if period == 'month':
+            year, month = today.year, today.month
+            for _ in range(13):
+                last = date(year, month, monthrange(year, month)[1])
+                candidates.append(('Month', date(year, month, 1), min(last, today)))
+                year, month = (year - 1, 12) if month == 1 else (year, month - 1)
+        elif period == 'quarter':
+            first = (today.month - 1) // 3 * 3 + 1
+            year, month = today.year, first
+            for _ in range(6):
+                end_month = month + 2
+                last = date(year, end_month, monthrange(year, end_month)[1])
+                candidates.append(('Quarter', date(year, month, 1), min(last, today)))
+                year, month = (year - 1, 10) if month == 1 else (year, month - 3)
+        elif period == 'year':
+            candidates = [('Annual', date(today.year - i, 1, 1), today if i == 0 else date(today.year - i, 12, 31))
+                          for i in range(3)]
+        else:
+            raise ZenTaoError('统计周期无效。')
+        last_error = None
+        for period_type, begin, finish in candidates:
+            try:
+                result = self._score_period(role, period_type, begin, finish, account)
+            except ZenTaoError as error:
+                last_error = error
+                continue
+            if result:
+                return result
+        raise ZenTaoError(f'禅道中没有 {account} 在近期周期的能力评分。' if last_error is None
+                          else f'查询 {account} 的评分失败：{last_error}')
+
+    def _score_period(self, role, period_type, start, end, account=None):
+        """Score one closed period for ``account`` (default: self) and return the roster too."""
+        account = account or self.account
+        pid = {'Quarter': f'{start.year}-Q0{(start.month - 1) // 3 + 1}',
+               'Month': f'{start.year}-M{start.month:02d}', 'Annual': f'{start.year}-A01'}[period_type]
+        payload = {
+            'dateRange[periodType]': period_type, 'dateRange[periodId]': pid,
+            'dateRange[startDate]': start.strftime('%Y%m%d'), 'dateRange[endDate]': end.strftime('%Y%m%d'),
+            'project[level]': 'none', 'type': 'role', 'role': role,
+        }
+        raw = self.request('/dashboard-ajaxGetMetricData-overallperformancescoreget.html', payload,
+                           referer='/dashboard-team.html', ajax=True, timeout=90)
+        data = self.json(raw).get('data') or {}
+        users = data.get('usersWithProjects') or []
+        if not users:
+            return None
+        me = next((u for u in users if u.get('userName') == account), None)
+        if not me:
+            return None
+        ranked = sorted(users, key=lambda u: -(u.get('score') or 0))
+        config = ((data.get('roleWithUsers') or {}).get(role) or {}).get('config') or {}
+        metrics = []
+        for key in self.SCORE_FIELDS:
+            item = (me.get('metricsData') or {}).get(key) or {}
+            spec = config.get(key) or {}
+            process = plain_text(item.get('scoreCalculateProcess')).replace('{ScoreFormulaDescriptionPositive}', '').replace('{ScoreFormulaDescriptionNegative}', '').replace('{ScoreSpecialRulesDescription}', '')
+            mu = re.search(r'均值\(μ\)：\s*(-?[\d.]+)', process)
+            sigma = re.search(r'标准差\(σ\)：\s*(-?[\d.]+)', process)
+            z = re.search(r'=\s*\(\s*\(?-?[\d.]+\)?\s*-\s*\(?-?[\d.]+\)?\s*\)\s*/\s*-?[\d.]+\s*=\s*(-?[\d.]+)', process)
+            metrics.append({
+                'field': key, 'name': str(spec.get('DisplayName') or item.get('name') or key),
+                'dimension': str(spec.get('Dimension') or ''), 'value': item.get('value'),
+                'score': item.get('score'), 'weight': spec.get('Weight', 0),
+                'status': item.get('scoreStatus'), 'direction': str(spec.get('Direction') or ''),
+                'formula': plain_text(spec.get('Spec') or spec.get('FormulaDesc') or ''),
+                'mu': float(mu[1]) if mu else None, 'sigma': float(sigma[1]) if sigma else None,
+                'z': float(z[1]) if z else None, 'process': process[:1200],
+            })
+        # Others who share a project with the target, for the project-level comparison.
+        mine = {str(p.get('projectId')) for p in me.get('projects') or []}
+        peers = [{'name': u.get('realName'), 'score': u.get('score')} for u in users
+                 if u is not me and mine & {str(p.get('projectId')) for p in u.get('projects') or []}]
+        peers.sort(key=lambda p: -(p['score'] or 0))
+        rank = ranked.index(me) + 1
+        # Rank among peers strictly by score, so ties resolve the same way as the global list.
+        peer_rank = (sum(1 for p in peers if (p['score'] or 0) > (me.get('score') or 0)) + 1) if peers else None
+        roster = sorted([{'account': u.get('userName'), 'name': u.get('realName') or u.get('userName'),
+                          'score': u.get('score')} for u in users], key=lambda p: -(p['score'] or 0))
+        # Keep the roster so a later custom-range query can still offer the full people picker.
+        self.__dict__.setdefault('_roster_cache', {})[role] = roster
+        return {
+            'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
+            'score': me.get('score'), 'rank': rank, 'total': len(users),
+            'metrics': metrics, 'peers': peers[:20],
+            'peer_rank': peer_rank,
+            'peer_total': len(peers), 'role': role, 'account': account,
+            'name': str(me.get('realName') or ''),
+            'projects': [str(p.get('projectName') or '') for p in me.get('projects') or []],
+            'total_process': plain_text(me.get('totalScoreProcess'))[:1500],
+            # Full roster so the UI can offer a people picker without another round trip.
+            'roster': roster,
+            'baselines': {k: {'mu': m['mu'], 'sigma': m['sigma']} for k, m in zip(self.SCORE_FIELDS, metrics)},
+        }
+
+    def _score_custom(self, role, account, start, end):
+        """Metrics for an arbitrary date range. ZenTao does not score custom ranges, so the
+        numbers are read from the per-user endpoint and scored locally with the role baseline
+        taken from the most recent scored quarter. The UI labels this as a reference score."""
+        raw = self.request('/report-ajaxcompetencebuild-userperformance.html',
+                           {'account': account, 'timep[period]': 'Custom',
+                            'timep[startDate]': start.isoformat(), 'timep[endDate]': end.isoformat()},
+                           referer='/report-competence.html', ajax=True, timeout=60)
+        result = self.json(raw)
+        if result.get('result') != 'success':
+            raise ZenTaoError(f'禅道没有返回 {account} 在该时间段的度量数据。')
+        current = ((result.get('data') or {}).get('current') or {})
+        info = current.get('UserInfo') or {}
+        data = {m.get('field'): m for m in current.get('MetricsData') or [] if isinstance(m, dict)}
+        if not data:
+            raise ZenTaoError(f'{info.get("RealName") or account} 在该时间段没有度量数据。')
+        spec = {m.get('FieldName'): m for m in current.get('MetricsConfig') or [] if isinstance(m, dict)}
+        # Baseline μ/σ comes from the scoring endpoint; it is identical for every member of the role.
+        baseline = self._score_baseline(role)
+        metrics = []
+        for key in self.SCORE_FIELDS:
+            item = data.get(key) or {}
+            cfg = spec.get(key) or {}
+            base = baseline.get(key) or {}
+            value = item.get('value')
+            number = self._number(value)
+            score = None
+            z = None
+            mu, sigma = base.get('mu'), base.get('sigma')
+            if number is not None and mu is not None and sigma:
+                score = self.zscore(number, mu, sigma, str(cfg.get('Direction') or 'Positive') == 'Negative')
+                z = round((number - mu) / sigma, 4)
+                if str(cfg.get('Direction') or 'Positive') == 'Negative':
+                    z = -z
+            metrics.append({
+                'field': key, 'name': str(cfg.get('DisplayName') or key),
+                'dimension': str(cfg.get('Dimension') or ''), 'value': value,
+                'score': round(score, 2) if score is not None else None, 'weight': cfg.get('Weight', 0),
+                'status': None, 'direction': str(cfg.get('Direction') or ''),
+                'formula': plain_text(cfg.get('Spec') or cfg.get('FormulaDesc') or ''),
+                'mu': mu, 'sigma': sigma, 'z': z, 'process': '',
+                'steps': [{'value': s.get('value'), 'desc': s.get('desc')} for s in item.get('steps') or []],
+            })
+        total = sum(m['score'] * m['weight'] for m in metrics
+                    if isinstance(m['score'], (int, float)) and m['weight']) or None
+        projects = []
+        for p in (result.get('data') or {}).get('projects') or []:
+            eff = p.get('ProjectEffective')
+            name = (eff.get('zt_project_name') if isinstance(eff, dict) else None) or ''
+            if name and name not in projects:
+                projects.append(name)
+        return {
+            'period': {'type': 'Custom', 'id': f'{start.isoformat()}~{end.isoformat()}',
+                       'start': start.isoformat(), 'end': end.isoformat()},
+            'score': round(total, 2) if total is not None else None,
+            'rank': None, 'total': None, 'metrics': metrics, 'peers': [],
+            'peer_rank': None, 'peer_total': 0, 'role': role, 'account': account,
+            'name': str(info.get('RealName') or account), 'projects': projects,
+            'total_process': '', 'custom': True,
+            # Custom ranges are not ranked, but the picker still needs the roster so it does not
+            # collapse to a single option after a query. Reuse the cached one from the scoring endpoint.
+            'roster': self.__dict__.get('_roster_cache', {}).get(role, []),
+        }
+
+    def _score_baseline(self, role):
+        """μ/σ per metric for ``role`` from the most recent scored quarter (cached per instance)."""
+        cache = self.__dict__.setdefault('_baseline_cache', {})
+        if role in cache:
+            return cache[role]
+        today = datetime.now(TZ).date()
+        month = (today.month - 1) // 3 * 3 + 1
+        year = today.year
+        for _ in range(6):
+            end_month = month + 2
+            last = date(year, end_month, monthrange(year, end_month)[1])
+            try:
+                raw = self.request('/dashboard-ajaxGetMetricData-overallperformancescoreget.html', {
+                    'dateRange[periodType]': 'Quarter', 'dateRange[periodId]': f'{year}-Q0{(month - 1) // 3 + 1}',
+                    'dateRange[startDate]': f'{year}{month:02d}01', 'dateRange[endDate]': last.strftime('%Y%m%d'),
+                    'project[level]': 'none', 'type': 'role', 'role': role,
+                }, referer='/dashboard-team.html', ajax=True, timeout=90)
+            except ZenTaoError:
+                year, month = (year - 1, 10) if month == 1 else (year, month - 3)
+                continue
+            users = (self.json(raw).get('data') or {}).get('usersWithProjects') or []
+            if users:
+                sample = users[0].get('metricsData') or {}
+                baseline = {}
+                for key in self.SCORE_FIELDS:
+                    process = plain_text((sample.get(key) or {}).get('scoreCalculateProcess'))
+                    mu = re.search(r'均值\(μ\)：\s*(-?[\d.]+)', process)
+                    sigma = re.search(r'标准差\(σ\)：\s*(-?[\d.]+)', process)
+                    baseline[key] = {'mu': float(mu[1]) if mu else None, 'sigma': float(sigma[1]) if sigma else None}
+                cache[role] = baseline
+                # Same response carries everyone's score; keep it for the people picker.
+                self.__dict__.setdefault('_roster_cache', {})[role] = sorted(
+                    [{'account': u.get('userName'), 'name': u.get('realName') or u.get('userName'), 'score': u.get('score')}
+                     for u in users], key=lambda p: -(p['score'] or 0))
+                return baseline
+            year, month = (year - 1, 10) if month == 1 else (year, month - 3)
+        cache[role] = {}
+        return {}
+
+    @staticmethod
+    def _number(value):
+        """Parse metric values like ``3.4``, ``90.48%`` or ``/`` into a float when possible."""
+        if isinstance(value, (int, float)):
+            return float(value)
+        match = re.match(r'^\s*(-?[\d.]+)\s*%?\s*$', str(value or ''))
+        return float(match[1]) if match else None
+
+    @staticmethod
+    def zscore(value, mu, sigma, negative=False):
+        """ZenTao's piecewise mapping from a Z-score to 0-100 (negative metrics are inverted)."""
+        if not sigma:
+            return None
+        z = (value - mu) / sigma
+        if negative:
+            z = -z
+        z = max(-3.0, min(3.0, z))
+        if z < -2: return 60 + (z + 3) * 10
+        if z < -1: return 70 + (z + 2) * 10
+        if z < 1: return 80 + (z + 1) * 5
+        if z < 2: return 90 + (z - 1) * 5
+        return 95 + (z - 2) * 5

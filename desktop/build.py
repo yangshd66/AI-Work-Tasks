@@ -26,9 +26,12 @@ def build(output):
         icon = HERE / ('app.icns' if mac else 'app.ico')
         if icon.exists():
             args.extend(['--icon', str(icon)])
-        for ext in ['*.html', '*.css', '*.js']:
+        for ext in ['*.html', '*.css', '*.js', '*.webmanifest']:
             for asset in sorted((ROOT / 'ai_work_tasks').glob(ext)):
                 args += ['--add-data', str(asset) + os.pathsep + 'ai_work_tasks']
+        # PWA icons live in a subfolder; PyInstaller keeps the relative path only if we pass it.
+        for icon_asset in sorted((ROOT / 'ai_work_tasks' / 'icons').glob('*.png')):
+            args += ['--add-data', str(icon_asset) + os.pathsep + os.path.join('ai_work_tasks', 'icons')]
         if mac:
             args += ['--osx-bundle-identifier', 'com.aiwork.tasks', '--hidden-import', 'webview.platforms.cocoa']
         else:

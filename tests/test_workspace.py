@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
 from ai_work_tasks.runtime import now
@@ -45,8 +46,14 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.posts.append(self.path)
-        self.rfile.read(int(self.headers['Content-Length']))
-        self.reply({'result': 'success' if self.path == '/user-login.html' else 'fail'})
+        body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+        if self.path == '/user-login.html':
+            return self.reply({'result': 'success'})
+        if self.path == '/task-create-831-0-0.html':
+            fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
+            self.server.created.append(fields)
+            return self.reply({'result': 'success', 'id': 62720, 'locate': '/task-view-62720.html'})
+        self.reply({'result': 'fail'})
 
     def do_GET(self):
         task = dict(id=18, name=self.server.title, assignedTo='alice', status='doing',
@@ -54,6 +61,10 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                                       '<a href="javascript:alert(1)">跳过</a>')
         if self.path == '/user-login.html':
             return self.reply('<input name="verifyRand" value="abc">')
+        if self.path == '/task-create-831-0-0.html':
+            return self.reply("<form id='dataform' method='post'>"
+                              "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
+                              "<input name='name'><select name='type'></select></form>")
         if self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
@@ -86,6 +97,9 @@ class WorkspaceTests(unittest.TestCase):
 
     def create(self, **params):
         return self.call('save', name='本机任务', requirement='展示用户', acceptance='输入可以清空', **params)['task']
+
+    def profile_action(self, action, ident):
+        return self.call(action, id=ident, revision=self.ws.read()['profiles'][ident]['revision'])
 
     def switch(self, role):
         self.role = role
@@ -193,6 +207,44 @@ class WorkspaceTests(unittest.TestCase):
         self.call('profile-delete', **self.ws.state(summary=True)['profiles'][0])
         self.assertFalse(self.ws.state(summary=True)['profiles'])
 
+    def test_main_and_sub_projects(self):
+        main = self.call('profile-save', project='SACP', stack='Vue', branch='dev')['id']
+        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main, zentao_id='7')['id']
+        profiles = self.ws.read()['profiles']
+        self.assertEqual((profiles[sub]['parent_id'], profiles[main].get('parent_id', '')), (main, ''))
+        # No third level, no self parent, no unknown parent.
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='三级', parent_id=sub)
+        with self.assertRaises(ValueError):
+            self.call('profile-save', **dict(profiles[main], parent_id=main))
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='孤儿', parent_id='missing')
+        # Same name is fine under a different parent.
+        self.call('profile-save', project='智算一体化', release='2.3', parent_id='')
+        # A main project with children cannot be removed; the sub project can.
+        with self.assertRaises(ValueError):
+            self.call('profile-delete', **profiles[main])
+        self.call('profile-delete', **profiles[sub])
+        # Sub project inherits unset fields from the main project.
+        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7')['id']
+        task = self.call('save', name='子项目任务', profile_id=sub)['task']
+        self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
+        # A pasted ZenTao project link is reduced to its numeric id.
+        linked = self.call('profile-save', project='链接子项', parent_id=main,
+                           zentao_id='http://hpczentao.sugon.com/project-task-831-unclosed.html')
+        self.assertEqual(self.ws.read()['profiles'][linked['id']]['zentao_id'], '831')
+        with self.assertRaises(ValueError):
+            self.call('profile-save', project='坏链接', parent_id=main, zentao_id='not-a-project')
+        # Multiple code roots and the AI tool preference are device-level settings.
+        roots = self.call('connections-save', git_roots=[str(self.root), str(self.root.parent)],
+                          tool_order=['cursor', 'codex'])['settings']
+        self.assertEqual((roots['git_roots'], roots['git_root'], roots['tool_order']),
+                         ([str(self.root), str(self.root.parent)], str(self.root), ['cursor', 'codex']))
+        with self.assertRaises(ValueError):
+            self.call('connections-save', git_roots=['/definitely/not/here'])
+        with self.assertRaises(ValueError):
+            self.call('connections-save', tool_order=['nonsense'])
+
     def test_project_inheritance_and_weekly_hours(self):
         with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
             self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor')
@@ -248,6 +300,91 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
                 self.call('connections-save', **{field: value})
         self.assertFalse((self.root / 'local.json').exists())
+
+    def test_project_finish_archive_and_task_delete(self):
+        main = self.call('profile-save', project='SACP', stack='Vue')['id']
+        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main)['id']
+        task = self.create(profile_id=sub)
+        # Sub project cannot finish while a bound task is open.
+        with self.assertRaisesRegex(ValueError, '请先完结相关绑定任务'):
+            self.profile_action('profile-finish', sub)
+        # Main project archives only when its sub projects' tasks are done too.
+        with self.assertRaisesRegex(ValueError, '请先完结相关绑定任务'):
+            self.profile_action('profile-archive', main)
+        with self.assertRaisesRegex(ValueError, '归档只用于主项目'):
+            self.profile_action('profile-archive', sub)
+        with self.assertRaisesRegex(ValueError, '子项目才需要完结'):
+            self.profile_action('profile-finish', main)
+        # Detach the task, then both operations succeed.
+        self.call('task-delete', task)
+        self.assertEqual(self.profile_action('profile-finish', sub)['status'], 'done')
+        self.assertEqual(self.profile_action('profile-archive', main)['status'], 'archived')
+        self.assertEqual(self.profile_action('profile-reopen', sub)['status'], '')
+        # Editing a project keeps its status.
+        saved = self.call('profile-save', **dict(self.ws.read()['profiles'][sub], stack='React'))
+        self.assertEqual(self.ws.read()['profiles'][saved['id']]['status'], '')
+        # A hard delete leaves nothing behind: not in the active list and not in a recovery store.
+        self.assertNotIn(task['key'], self.ws.read()['tasks'])
+        self.assertNotIn('removed_tasks', self.ws.read())
+        with self.assertRaisesRegex(ValueError, '任务已移出工作台'):
+            self.call('task-delete', task)
+
+    def test_create_task_in_zentao(self):
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.posts = []
+            fixture.title = '上游标题'
+            fixture.created = []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            form = self.call('zentao-form', project='831')
+            self.assertEqual(form['modules']['4135'], '/统一监控')
+            with self.assertRaisesRegex(ValueError, '请先为子项目绑定禅道项目'):
+                self.call('zentao-create', project='', name='x')
+            with self.assertRaisesRegex(ValueError, '请填写任务名称'):
+                self.call('zentao-create', project='831', name='')
+            result = self.call('zentao-create', project='831', name='新建的禅道任务', type='devel', pri=2,
+                               module='4135', estimate=8, estStarted='2026-12-14', deadline='2026-12-20')
+            self.assertEqual((result['id'], result['url']), ('62720', '/task-view-62720.html'))
+            sent = fixture.created[0]
+            self.assertEqual((sent['name'], sent['type'], sent['pri'], sent['module'], sent['estimate']),
+                             ('新建的禅道任务', 'devel', '2', '4135', '8'))
+            self.assertEqual(sent['assignedTo[]'], 'alice')
+
+    def test_delete_zentao_task_purges_every_local_trace(self):
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            remote = client.return_value
+            remote.assigned.return_value = [dict(id='42')]
+            remote.details.return_value = dict(id='42', name='删除我', project='项目')
+            remote.worklog.return_value = []
+            self.call('sync')
+            task = self.call('detail', key='zt-42')['task']
+            self.call('save', task, requirement='本机补充')
+        # Leave traces in a weekly bucket: a draft hour row, an hour log and the task copy.
+        data = self.ws.store.read()
+        week = next(iter(data))
+        data[week]['days'][week] = {'rows': [dict(id='r1', task_id='42', hours=100, status='draft', mode='finish', work='x')], 'note': '', 'version': 'approved'}
+        data[week]['logs']['l1'] = dict(id='l1', task_id='42', date='2026-12-15', hours=2, work='x', status='written')
+        self.ws.store.write(data)
+        materials = self.ws.store.materials.task_directory('42')
+        materials.mkdir(parents=True)
+        (materials / '任务资料.md').write_text('# 42')
+        self.call('task-delete', self.call('detail', key='zt-42')['task'])
+        data = self.ws.store.read()
+        self.assertNotIn('42', data[week]['tasks'])
+        self.assertNotIn('l1', data[week]['logs'])
+        self.assertEqual(data[week]['days'][next(iter(data[week]['days']))]['rows'], [])
+        self.assertEqual(data[week]['days'][next(iter(data[week]['days']))]['version'], '')
+        self.assertFalse(materials.exists())
+        self.assertNotIn('zt-42', self.ws.read()['tasks'])
+        # Only the id is remembered, so an automatic sync does not resurrect the deleted task.
+        self.assertEqual(self.ws.read().get('dismissed'), ['42'])
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            remote = client.return_value
+            remote.assigned.return_value = [dict(id='42', name='删除我', project='项目')]
+            result = self.call('sync')
+        self.assertEqual(result['keys'], [])
+        self.assertNotIn('zt-42', {t['key'] for t in self.ws.state()['tasks']})
 
     def test_loopback_sync_preserves_configuration_and_does_not_write_upstream(self):
         with serving(ThreadingHTTPServer(('127.0.0.1',0),ZenTaoFixture)) as fixture, \

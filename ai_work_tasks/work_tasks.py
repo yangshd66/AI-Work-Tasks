@@ -22,12 +22,13 @@ from .project_settings import code_task, read_workspace
 from .work_task_plan import (
     FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
     hour_units, normalize_mapping, project_activity, proposals, repo_catalog, supplemental_proposals, versions_for,
-    work_content,
+    work_content, connect_gitlab, gitlab_project, latest_delivery,
 )
 
 # Keep the page and its API on the same version for the lifetime of this service.
 _TASK_ASSETS = {
-    route: (Path(__file__).with_name(filename).read_bytes(), mime + '; charset=utf-8')
+    route: (Path(__file__).with_name(filename).read_bytes(),
+            mime + ('' if mime.startswith('image/') else '; charset=utf-8'))
     for route, filename, mime in (
         ('/daily/tasks', 'work-tasks.html', 'text/html'),
         ('/daily/tasks/app.js', 'work-tasks.js', 'text/javascript'),
@@ -329,17 +330,27 @@ class TaskStore:
 
     @staticmethod
     def task_summary(week, start):
+        """Per-day and per-week totals. Hours include drafts that are saved but not
+        yet written to ZenTao, so the week view reflects today's work in real time."""
         totals = {}
         for log in week['logs'].values():
-            day = totals.setdefault(log['date'], {'hours': 0, 'pending': 0})
+            day = totals.setdefault(log['date'], {'hours': 0, 'pending': 0, 'draft_hours': 0})
             day['hours'] = round(day['hours'] + log['hours'], 2)
         for key, draft in week['days'].items():
-            day = totals.setdefault(key, {'hours': 0, 'pending': 0})
-            day['pending'] = sum(row['status'] != 'written' for row in draft['rows'])
+            day = totals.setdefault(key, {'hours': 0, 'pending': 0, 'draft_hours': 0})
+            for row in draft['rows']:
+                if row['status'] != 'written':
+                    day['pending'] += 1
+                    day['draft_hours'] = round(day['draft_hours'] + row.get('hours', 0) / 100, 2)
+        logged = sum(day['hours'] for day in totals.values())
+        drafted = sum(day['draft_hours'] for day in totals.values())
         return {
             'start': start, 'end': (date.fromisoformat(start) + timedelta(days=6)).isoformat(),
-            'hours': round(sum(day['hours'] for day in totals.values()), 2),
-            'logged_days': sum(day['hours'] > 0 for day in totals.values()),
+            # Total = already written to ZenTao + saved drafts pending write.
+            'hours': round(logged + drafted, 2),
+            'logged_hours': round(logged, 2),
+            'draft_hours': round(drafted, 2),
+            'logged_days': sum(day['hours'] > 0 or day['draft_hours'] > 0 for day in totals.values()),
             'pending': sum(day['pending'] for day in totals.values()),
             'days': totals,
         }
@@ -499,7 +510,7 @@ class TaskStore:
         if body.get('version') != draft['version']:
             raise FileExistsError('草稿已更新。请保留你的输入，刷新页面后核对最新版本。')
 
-    def save_draft(self, week, day, body, *, scheduled=False, append=False):
+    def save_draft(self, week, day, body, *, scheduled=False, append=False, finish_any_day=False):
         old = self.draft(week, day)
         self.check_version(old, body)
         if scheduled and (old['version'] or not any(task['active'] for task in week['tasks'].values())):
@@ -559,7 +570,7 @@ class TaskStore:
             if supplemental and (append or previous.get('task_id') == key and previous['hours'] == hours):
                 row['supplement_hours'] = supplemental
             if mode == 'finish':
-                self.add_finish_fields(day, task, row, item, previous, append)
+                self.add_finish_fields(day, task, row, item, previous, append, any_day=finish_any_day)
             rows.append(row)
         week['days'][day.isoformat()] = {
             'rows': rows, 'version': serial(),
@@ -568,9 +579,10 @@ class TaskStore:
         if 'base_note' in old:
             week['days'][day.isoformat()]['base_note'] = old['base_note']
 
-    def add_finish_fields(self, day, task, row, item, previous, generated):
+    def add_finish_fields(self, day, task, row, item, previous, generated, *, any_day=False):
         task = code_task(read_workspace(self.root), task)
-        if not has_code_source(task) or finish_date(task) != day or task.get('status') not in FINISHABLE:
+        if not has_code_source(task) or (not any_day and finish_date(task) != day) \
+                or task.get('status') not in FINISHABLE:
             raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
         link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
         gitlab = service_url(configuration(self.root).get('gitlab_url'))
@@ -618,13 +630,14 @@ class TaskStore:
                 return log
         return None
 
-    def submit(self, data, week, day, body, *, recheck):
+    def submit(self, data, week, day, body, *, recheck, only=None):
         draft = self.draft(week, day)
         self.check_version(draft, body)
         status = 'sending' if recheck else 'draft'
         reset_id = body.get('row_id') if recheck and body.get('confirmed_missing') is True else None
         rows = [row for row in draft['rows']
-                if row['status'] == status and (reset_id is None or row['id'] == reset_id)]
+                if row['status'] == status and (reset_id is None or row['id'] == reset_id)
+                and (only is None or row['id'] == only)]
         if not rows:
             return []
         if not recheck and body.get('confirmed') is not True:
@@ -692,6 +705,174 @@ class TaskStore:
                 raise
         else:
             self.sync(client, week, day, key)
+
+    def finish_preview(self, day, body):
+        """Prefill the finish dialog: latest consumed, suggested hours and the delivery merge request.
+
+        Network IO (ZenTao + GitLab) runs outside the disk lock so the single-threaded server stays responsive.
+        """
+        day_id = day.isoformat()
+        key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        with self.lock():
+            data = self.read()
+            week = self.week(data, day)
+            task = self.task_for(data, day, key)
+            if not task['active']:
+                raise ValueError('该任务不在本周清单中。')
+            if task.get('status') not in FINISHABLE:
+                raise ValueError('该任务已完成或已取消，请刷新任务后核对。')
+        client = self.connect(self.root)
+        try:
+            detail = client.details(key)
+            entries = client.worklog(key)
+        except ZenTaoError as error:
+            raise ValueError(f'无法读取禅道任务，请稍后重试：{error}') from error
+        with self.lock():
+            data = self.read()
+            week = self.week(data, day)
+            self.merge_remote(week, day, key, detail, entries, data=data)
+            self.write(data)
+            task = self.task_for(data, day, key)
+            draft = self.draft(week, day)
+            hours = self.finish_hours(task, day, draft['rows'], week)
+            snapshot = dict(task)
+        delivery = self.delivery_for(snapshot, day)
+        return {
+            'task_id': key, 'name': snapshot['name'],
+            'consumed': number(snapshot['consumed'] or 0),
+            'remaining': number(snapshot['remaining'] or 0),
+            'hours': hours,
+            'delivery': delivery,
+            'finished_at': now().strftime('%Y-%m-%d %H:%M'),
+            'warning': '' if delivery else '未找到本人合并请求，请手动粘贴交付物链接。',
+        }
+
+    def finish(self, day, body):
+        """Complete one task end to end: refresh, fetch delivery, save a finish draft, submit to ZenTao.
+
+        Network IO happens outside the disk lock; the lock is only taken for short read/write sections.
+        Never call ``mutate`` here: it would re-acquire the same flock and deadlock the single-threaded server.
+        """
+        day_id = day.isoformat()
+        key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        with self.lock():
+            data = self.read()
+            week = self.week(data, day)
+            task = self.task_for(data, day, key)
+            if not task['active']:
+                raise ValueError('该任务不在本周清单中。')
+            if task.get('status') not in FINISHABLE:
+                raise ValueError('该任务已完成或已取消，请刷新任务后核对。')
+            pending = [row for row in self.draft(week, day)['rows']
+                       if row['task_id'] == key and row['status'] in ('draft', 'sending')]
+            if any(row.get('mode') == 'finish' for row in pending):
+                raise ValueError('该任务已有待处理的完成草稿，请先处理该草稿。')
+            blocked = [row for row in pending if row.get('mode') != 'finish']
+            if blocked:
+                raise ValueError(f'该任务还有 {len(blocked)} 条待处理的工时草稿，请先保存草稿并写入禅道，再点击完成。')
+        # Refresh from ZenTao without holding the lock (sync does network IO).
+        client = self.connect(self.root)
+        try:
+            detail = client.details(key)
+            entries = client.worklog(key)
+        except ZenTaoError as error:
+            raise ValueError(f'无法读取禅道任务，请稍后重试：{error}') from error
+        with self.lock():
+            data = self.read()
+            week = self.week(data, day)
+            self.merge_remote(week, day, key, detail, entries, data=data)
+            self.write(data)
+            task = self.task_for(data, day, key)
+            if task.get('status') not in FINISHABLE:
+                raise ValueError('该任务在禅道已完成或已取消，请刷新后核对。')
+            draft = self.draft(week, day)
+            if any(row['task_id'] == key and row.get('mode') == 'finish' and row['status'] in ('draft', 'sending')
+                   for row in draft['rows']):
+                raise ValueError('该任务已有待处理的完成草稿，请先处理该草稿。')
+            hours = int(body.get('hours') or self.finish_hours(task, day, draft['rows'], week))
+            if not 0 <= hours <= 24:
+                raise ValueError('本次耗时须在 0 至 24 小时之间。')
+            finished_at = now().strftime('%Y-%m-%d %H:%M')
+            if monday(now().date()) != monday(day):
+                finished_at = day.isoformat() + ' 19:00'
+        # Resolve the delivery merge request outside the lock (GitLab API call).
+        delivery = self.delivery_for(task, day)
+        manual = clean(body.get('review_url', ''), 350, '交付物链接最多 350 字。')
+        if manual:
+            gitlab = service_url(configuration(self.root).get('gitlab_url'))
+            suffix = re.fullmatch(re.escape(gitlab) + r'/[\w./-]+/-/merge_requests/([1-9]\d*)', manual)
+            if not suffix:
+                raise ValueError('交付物链接须为本人 GitLab 的合并请求地址。')
+            delivery = {'url': manual, 'id': suffix[1]}
+        if not delivery:
+            raise ValueError('未找到该任务的交付物合并请求。请先在 GitLab 提交合并请求，或核对任务的仓库和版本配置。')
+        item = {
+            'id': serial(), 'task_id': key, 'mode': 'finish',
+            'work': clean(body.get('work', ''), 600, '完成备注最多 600 字。') or '完成',
+            'hours': hours, 'finished_at': finished_at,
+            'review_url': delivery['url'], 'review_id': delivery['id'],
+            'ai': int(body.get('ai') or 80),
+        }
+        with self.lock():
+            data = self.read()
+            week = self.week(data, day)
+            draft = self.draft(week, day)
+            self.save_draft(week, day, {'version': draft['version'], 'rows': [item], 'note': draft['note']},
+                            append=True, finish_any_day=True)
+            draft = self.draft(week, day)
+            # save_draft() assigns a fresh id to new rows, so look the finish row up instead of
+            # trusting the id we generated above.
+            targets = [row for row in draft['rows']
+                       if row['task_id'] == key and row.get('mode') == 'finish' and row['status'] == 'draft']
+            if not targets:
+                raise ValueError('完成草稿未能保存，请重试。')
+            target = targets[-1]['id']
+            # submit() is designed to run under the caller's lock; pass only this row.
+            warnings = self.submit(data, week, day, {
+                'version': draft['version'], 'confirmed': True,
+            }, recheck=False, only=target)
+            self.write(data)
+            row = next((item for item in self.draft(week, day)['rows'] if item['id'] == target), {})
+            if row.get('status') != 'written':
+                # Never report success when ZenTao has not confirmed the write.
+                detail = '；'.join(warnings) or '禅道未确认写入结果，请到禅道核对任务状态。'
+                raise ValueError(f'任务未完成：{detail}')
+            result = dict(self.state(day_id, data), warnings=warnings, finished=task['name'],
+                          hours=hours, review_url=delivery['url'])
+        return result
+
+    def finish_hours(self, task, day, rows, week):
+        """Suggest today's hours so the day total lands in the 8-10 band, capped by what is left."""
+        logged_today = sum(number(log['hours']) for log in week['logs'].values()
+                           if log['date'] == day.isoformat())
+        planned = sum(number(row['hours']) for row in rows if row['status'] == 'draft'
+                      and (not row.get('finished_at') or row['finished_at'].startswith(day.isoformat())))
+        remaining = number(task.get('remaining') or 0)
+        gap = max(0, 8 - logged_today - planned)
+        if gap:
+            return max(1, min(24, gap, int(remaining) or 24))
+        return 1
+
+    def delivery_for(self, task, day):
+        settings = configuration(self.root)
+        version = (task.get('mapping') or {}).get('version') or task.get('workspace', {}).get('branch') or ''
+        repo = (task.get('mapping') or {}).get('repo', '')
+        local_path = task.get('local_path', '')
+        if not repo and not local_path:
+            return None
+        try:
+            if local_path:
+                _directory, folder, project_path = local_project(local_path)
+            else:
+                folder, project_path = repo_catalog(repo, root=self.root), ''
+            api = connect_gitlab(root=self.root, folder=folder)
+            project = project_path or gitlab_project(folder, self.root)
+            return latest_delivery(api, project, version, day,
+                                   gitlab=service_url(settings.get('gitlab_url')),
+                                   author=settings.get('gitlab_account'),
+                                   suffixes=settings.get('branch_suffixes', ['dev']))
+        except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
+            return None
 
     def supplement(self, week, day, tasks, logs):
         draft = self.draft(week, day)
@@ -808,6 +989,10 @@ class TaskStore:
             return self.generate(day, body)
         if action == 'supplement':
             return self.supplement_manually(day, body)
+        if action == 'finish':
+            return self.finish(day, body)
+        if action == 'finish-preview':
+            return self.finish_preview(day, body)
         with disk_lock(self.root, 'work-tasks.lock'):
             data = self.read()
             week = self.week(data, day)

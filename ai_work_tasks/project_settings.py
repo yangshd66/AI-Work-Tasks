@@ -33,7 +33,9 @@ def resolve(local, task):
     project = project_for(local, task)
     story = next((s for s in project.get('stories', []) if s['id'] == work.get('story_id')), {})
     defaults = local.get('defaults', {})
-    values = {k: project.get(k) or defaults.get(k) or '' for k in PROFILE}
+    # Sub projects inherit unset fields from their main project, then personal defaults.
+    parent = local['profiles'].get(project.get('parent_id'), {}) if project else {}
+    values = {k: project.get(k) or parent.get(k) or defaults.get(k) or '' for k in PROFILE}
     values['tool'] = values['tool'] or 'codex'
     values.update({k: story.get(k, '') for k in STORY})
     overrides = {k: work[k] for k in values if work.get(k)}

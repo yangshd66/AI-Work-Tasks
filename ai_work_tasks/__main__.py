@@ -80,7 +80,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(204, b'')
             if url.path in workspace.ASSETS:
                 asset, mime = workspace.ASSETS[url.path]
-                return self.send(200, Path(__file__).with_name(asset).read_bytes(), mime + '; charset=utf-8')
+                charset = '' if mime.startswith('image/') else '; charset=utf-8'
+                return self.send(200, (Path(__file__).parent / asset).read_bytes(), mime + charset)
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
                 return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))

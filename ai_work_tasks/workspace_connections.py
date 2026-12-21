@@ -7,13 +7,26 @@ from datetime import timedelta, date
 from pathlib import Path
 
 from .runtime import atomic, configuration, json_text, service_url
+from .project_settings import read_workspace
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
 from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
+from .workspace_ai import TOOLS as TOOL_ORDER
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
           'git_root', 'git_name', 'git_email')
+# AI tools in preference order (same set as the task tool picker). The first one is the default;
+# projects and tasks may still override the tool individually.
 SERVICES = {'zentao': 'zentao_password', 'gitlab': 'gitlab_token'}
+
+
+def git_roots(cfg):
+    """All configured code roots. ``git_roots`` is a list; ``git_root`` is kept as the primary one."""
+    roots = []
+    for item in [cfg.get('git_root'), *(cfg.get('git_roots') or [])]:
+        if item and item not in roots:
+            roots.append(item)
+    return roots
 
 
 def vault():
@@ -54,6 +67,8 @@ def external(cfg, service):
 def settings(root):
     cfg = configuration(root)
     result = {key: str(cfg.get(key) or '') for key in FIELDS}
+    result['git_roots'] = git_roots(cfg)
+    result['tool_order'] = [t for t in cfg.get('tool_order') or TOOL_ORDER if t in TOOL_ORDER] or list(TOOL_ORDER)
     if not result['zentao_account'] and cfg.get('zentao_login_file'):
         try:
             result['zentao_account'] = login_file(root, cfg['zentao_login_file'])[1]
@@ -83,6 +98,31 @@ def save_settings(root, body):
             if not path.is_absolute() or not path.is_dir():
                 raise ValueError('请选择本机已存在的代码根目录。')
             cfg['git_root'] = str(path.resolve())
+        # Multiple code roots (e.g. several Git workspaces). Each must be an existing directory.
+        roots = body.get('git_roots', public['git_roots'])
+        if isinstance(roots, str):
+            roots = [line.strip() for line in roots.splitlines() if line.strip()]
+        if not isinstance(roots, list) or len(roots) > 20:
+            raise ValueError('代码目录最多 20 个。')
+        cleaned = []
+        for item in roots:
+            path = Path(str(item)).expanduser()
+            if not path.is_absolute() or not path.is_dir():
+                raise ValueError(f'代码目录不存在：{item}')
+            resolved = str(path.resolve())
+            if resolved not in cleaned:
+                cleaned.append(resolved)
+        if cfg['git_root']:
+            primary = str(Path(cfg['git_root']).expanduser().resolve())
+            if primary not in cleaned:
+                cleaned.insert(0, primary)
+        cfg['git_roots'] = cleaned
+        if cleaned and not cfg['git_root']:
+            cfg['git_root'] = cleaned[0]
+        order = body.get('tool_order', public['tool_order'])
+        if not isinstance(order, list) or not order or any(t not in TOOL_ORDER for t in order):
+            raise ValueError('请检查 AI 工具优先级。')
+        cfg['tool_order'] = list(dict.fromkeys(order))
 
         if any(cfg['zentao_' + field] != public['zentao_' + field] for field in ('url', 'account')):
             if public['zentao_url'] and any(w['tasks'] for w in store.read().values()):
@@ -149,6 +189,39 @@ def relevant(task, day):
 def action(root, name, body):
     if name == 'connections-save':
         return save_settings(root, body)
+    if name == 'zentao-form':
+        # Read-only: the create form's selectable modules for a ZenTao project.
+        project = str(body.get('project') or '')
+        if not project.isdigit():
+            raise ValueError('请先为子项目绑定禅道项目。')
+        _, modules = ZenTao(root).create_form(project)
+        return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
+    if name == 'zentao-create':
+        # Create a real task in ZenTao, then import it into this week's list like a normal sync.
+        row = {
+            'name': clean(body.get('name', ''), 500, '请填写任务名称。'),
+            'type': body.get('type') or 'devel', 'pri': int(body.get('pri') or 3),
+            'module': str(body.get('module') or '0'), 'story': str(body.get('story') or '0'),
+            'assignedTo': body.get('assignedTo') or '', 'estimate': float(body.get('estimate') or 0),
+            'estStarted': clean(body.get('estStarted', ''), 10, '请检查开始日期。'),
+            'deadline': clean(body.get('deadline', ''), 10, '请检查截止日期。'),
+            'desc': clean(body.get('desc', ''), 20000, '任务描述过长。'),
+        }
+        if not row['name']:
+            raise ValueError('请填写任务名称。')
+        if row['type'] not in ZenTao.CREATE_TYPES:
+            raise ValueError('请选择有效的任务类型。')
+        if row['pri'] not in (1, 2, 3, 4):
+            raise ValueError('请选择 1 到 4 的优先级。')
+        if not 0 <= row['estimate'] <= 1000:
+            raise ValueError('请检查预计工时。')
+        project = str(body.get('project') or '')
+        if not project.isdigit():
+            raise ValueError('请先为子项目绑定禅道项目。')
+        ident = ZenTao(root).create_task(project, row)
+        result = sync(root, workday(body.get('day')), ident)
+        result.update(id=ident, url=f'/task-view-{ident}.html')
+        return result
     if name == 'connections-test':
         service = body.get('service')
         if service == 'zentao':
@@ -158,6 +231,21 @@ def action(root, name, body):
         else:
             raise ValueError('请选择要测试的连接。')
         return {'message': '连接正常，已核对登录信息。'}
+    if name == 'zentao-scores':
+        # Read-only: competence score from the ZenTao team dashboard. ``account`` defaults to
+        # the signed-in user; ``start``/``end`` (YYYY-MM-DD) switch to a custom date range.
+        role = {'product': 'Product', 'dev': 'Development', 'qa': 'Test'}.get(str(body.get('role') or 'dev'), 'Development')
+        period = str(body.get('period') or 'quarter')
+        if period not in ('month', 'quarter', 'year', 'custom'):
+            raise ValueError('统计周期无效。')
+        account = str(body.get('account') or '').strip()
+        if account and not re.fullmatch(r'[A-Za-z0-9_.@-]{1,64}', account):
+            raise ValueError('人员账号格式无效。')
+        start = str(body.get('start') or '').strip() or None
+        end = str(body.get('end') or '').strip() or None
+        if period == 'custom' and not (start and end):
+            raise ValueError('请选择开始和结束日期。')
+        return ZenTao(root).scores(role=role, period=period, account=account or None, start=start, end=end)
     if name != 'sync':
         raise ValueError('未知连接操作。')
     return sync(root, workday(body.get('date')), body.get('links'))
@@ -187,9 +275,11 @@ def sync(root, day, links=None):
                 raise
             assigned = []
             warnings.append(f'读取指派列表失败，仅刷新已导入任务。{error}')
+        # Tasks deleted on this machine stay deleted: an automatic sync must not bring them back.
+        dismissed = set(read_workspace(root).get('dismissed', []))
         for row in assigned:
             key = row['id']
-            if key not in tasks and relevant(row, day):
+            if key not in tasks and key not in dismissed and relevant(row, day):
                 keys.append(key)
     updates = {}
     for key in keys:
