@@ -68,8 +68,6 @@ def backend_profile(body):
         if not any(repo.values()):
             continue
         verify_url(repo['gitlab'])
-        if repo['branch'] and not re.fullmatch(r'[\w./-]+', repo['branch']):
-            raise ValueError(f'请检查仓库 {repo["name"] or "的"}分支名称。')
         if repo['local_path']:
             repo['local_path'] = str(local_project(repo['local_path'])[0])
             if repo['local_path'] in seen:
@@ -77,6 +75,15 @@ def backend_profile(body):
             seen.add(repo['local_path'])
         repos.append(repo)
     values['repos'] = repos
+    return values
+
+
+def defaults_backend(body):
+    """Personal backend defaults: an optional branch (the fallback for every backend task) plus repositories."""
+    values = backend_profile(body)
+    values['branch'] = field(body, 'branch', 180)
+    if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
+        raise ValueError('请检查分支名称。')
     return values
 
 
@@ -516,6 +523,11 @@ class Workspace:
                 values['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, body['selected'])]
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
+            # The backend side of the personal defaults (stack / rules / repositories / fallback branch).
+            if 'backend' in body:
+                values['backend'] = defaults_backend(body['backend'])
+            elif previous.get('backend'):
+                values['backend'] = previous['backend']
             local['defaults'] = dict(values, revision=serial())
             return {}
         if ident and (not old or old['revision'] != body.get('revision')):
@@ -557,13 +569,31 @@ class Workspace:
                 raise ValueError('请检查项目起止日期。')
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
-            chosen = sides(body) if 'sides' in body else sides_of(old, local)
+            # Branches belong to sub projects and tasks: a main project only registers repositories.
+            # Sub projects keep a branch per side (frontend flat, backend per repository) and inherit everything else.
+            if not parent:
+                values['branch'] = ''
+            if 'sides' in body:
+                chosen = sides(body)
+            elif parent:
+                # Sub projects do not decide sides: they follow their main project (``sides_of`` resolves it).
+                chosen = old.get('sides') or sides_of(profiles[parent], local)
+            else:
+                chosen = sides_of(old, local)
             # Fields of a side that is no longer selected are dropped, not hidden, so nothing stale leaks.
             # Only the main-project dialog decides sides; sub projects keep their own flat fields.
             if 'sides' in body and 'frontend' not in chosen:
                 values.update({k: '' for k in ('local_path', 'branch', 'gitlab')})
             # Sub projects post no ``backend`` block: keep whatever they already had.
-            backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
+            if parent and 'backend' in body:
+                # A sub project only stores branches; its repositories come from the main project.
+                backend = {'repos': [{'branch': field(r, 'branch', 180)} for r in body['backend'].get('repos', [])
+                                      if isinstance(r, dict)]}
+                for r in backend['repos']:
+                    if r['branch'] and not re.fullmatch(r'[\w./-]+', r['branch']):
+                        raise ValueError('请检查后端仓库分支名称。')
+            else:
+                backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
             if 'sides' in body and 'backend' not in chosen:
                 backend = {}
             ident = ident or serial()

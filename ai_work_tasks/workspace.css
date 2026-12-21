@@ -371,12 +371,19 @@ dialog footer .actions { margin-left:auto }
 #dialog-body h4:first-of-type { margin-top:6px }
 #dialog-body [data-side] { display:grid; gap:8px; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
 #dialog-body [data-side][hidden] { display:none }
-.side-checks { margin-top:4px }
+#dialog-body h4:not(:first-of-type) { padding-top:12px; border-top:1px solid var(--line) }
+#dialog-body [data-side] h4, .sub-branches h4, .settings h4 { margin:0; padding:0; border:0; color:var(--ink) }
+/* 涉及端：the two ticks sit in a row, the hint runs underneath and lines up with the ticks. */
+.side-checks { margin-top:4px; display:flex; flex-wrap:wrap; gap:8px }
 .side-checks .tick { min-width:72px; justify-content:center; font-weight:600 }
+.side-checks .hint { flex-basis:100%; width:100%; margin:0; white-space:normal }
 .side-warning { color:var(--danger) }
 .repo-row { margin:0; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card); display:grid; gap:8px }
 .repo-row legend { padding:0 6px; font-size:12px; font-weight:600; color:var(--ink-2) }
 .repo-row .between { align-items:center }
+.sub-branches { padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+.sub-branches .inline { gap:8px }
+.sub-branches .inline input { flex:1 }
 .side-chip { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11px; font-weight:600; background:var(--chip); color:var(--muted); margin-right:4px; vertical-align:middle }
 .side-chip.frontend { background:var(--pale); color:var(--tone) }
 .side-chip.backend { background:color-mix(in srgb,var(--warn) 14%,transparent); color:var(--warn) }

@@ -1782,7 +1782,7 @@ async function dispatch(b) {
     case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
-    case 'backend-repo-add': case 'backend-repo-remove': case 'backend-branches':
+    case 'backend-repo-add': case 'backend-repo-remove': case 'default-repo-add': case 'default-repo-remove': case 'sub-branches':
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
@@ -1928,9 +1928,10 @@ document.addEventListener('input',event=>{
       warn.textContent = '请至少选择一个涉及端，否则无法保存。';
     } else warn?.remove();
   }
-  if (el.name?.startsWith('repos.') && el.name.endsWith('.name')) {
+  if (el.name && /^(repos|default_repos)\.\d+\.name$/.test(el.name)) {
     const row = el.closest('.repo-row');
     if (row) $('legend', row).textContent = `${+row.dataset.index + 1}. ${el.value.trim() || '新仓库'}`;
+    if (row?.dataset.group === 'default') markDirty();
   }
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });

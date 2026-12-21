@@ -4,6 +4,9 @@ A project may touch several *sides* (前端 / 后端). The frontend side keeps t
 fields so existing data needs no migration; the backend side is a list of repositories because
 ACX-style projects ship several micro-services. ``resolve`` flattens the side the task asked for
 back into the same keys every consumer (AI prompt, hour attribution, Git inspection) already reads.
+
+Branches belong to sub projects and tasks, never to a main project: a project registers *which*
+repositories exist (技术栈 / 本地目录 / GitLab), sub projects and tasks pick the branch to work on.
 """
 import json
 
@@ -12,7 +15,8 @@ PROFILE = {'release': 100, 'local_path': 2000, 'branch': 180, 'gitlab': 1500, 's
            'ide': 100, 'rules': 6000, 'model': 100, 'tool': 20}
 STORY = {'requirement': 24000, 'design': 8000, 'acceptance': 8000}
 # Per-repository keys of a backend entry; ``stack``/``rules`` are shared by the whole side.
-REPO = {'name': 100, 'local_path': 2000, 'branch': 180, 'gitlab': 1500}
+# ``branch`` is kept for data written before branches moved to sub projects and tasks.
+REPO = {'name': 100, 'local_path': 2000, 'gitlab': 1500}
 BACKEND = {'stack': 200, 'rules': 6000}
 
 
@@ -60,7 +64,7 @@ def side_repos(project, side):
     if side == 'backend':
         return [r for r in (project.get('backend') or {}).get('repos', [])
                 if isinstance(r, dict) and (r.get('local_path') or r.get('gitlab'))]
-    return [project] if project.get('local_path') or project.get('gitlab') or project.get('branch') else []
+    return [project] if project.get('local_path') or project.get('gitlab') else []
 
 
 def resolve(local, task):
@@ -78,17 +82,26 @@ def resolve(local, task):
     sides = sides_of(project, local)
     side = work.get('side') if work.get('side') in sides else (sides[0] if sides else 'frontend')
     repo_index = work.get('repo_index', 0)
-    # A sub project without its own backend list uses the main project's repositories.
-    backend = project.get('backend') or parent.get('backend') or {}
+    # A sub project only stores branches: its repositories come from the main project that owns them.
+    own = project.get('backend') or {}
+    inherited = parent.get('backend') or {}
+    backend = inherited if not side_repos(dict(backend=own), 'backend') else own
+    backend = backend or own
     repos = side_repos(dict(backend=backend), 'backend') if side == 'backend' else []
     if side == 'backend':
         repo = repos[repo_index:repo_index + 1] or [{}]
         repo = repo[0] if isinstance(repo[0], dict) else {}
         # Backend never falls back to the frontend checkout: an unset repo stays empty on purpose.
-        for key in ('local_path', 'branch', 'gitlab', 'name'):
+        # Branches are chosen per sub project (per repository) / task; stale branches on main-project rows are ignored.
+        # The repository name is exposed as ``repo_name``: ``name`` is the task's own name and must not be touched.
+        for key in ('local_path', 'gitlab'):
             values[key] = repo.get(key) or ''
+        values['repo_name'] = repo.get('name') or ''
+        rows = own.get('repos', [])
+        own_branch = rows[repo_index].get('branch') if repo_index < len(rows) and isinstance(rows[repo_index], dict) else ''
+        values['branch'] = own_branch or (defaults.get('backend') or {}).get('branch') or ''
         for key in BACKEND:
-            values[key] = backend.get(key) or defaults.get(key) or ''
+            values[key] = backend.get(key) or (defaults.get('backend') or {}).get(key) or defaults.get(key) or ''
     if task.get('local_path'):
         overrides['local_path'] = task['local_path']
     # A repository selected through daily hours already supplies its own checkout.

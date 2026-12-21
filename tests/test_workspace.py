@@ -209,6 +209,8 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_main_and_sub_projects(self):
         main = self.call('profile-save', project='SACP', stack='Vue', branch='dev')['id']
+        # A main project registers repositories only; the branch it posted is not kept.
+        self.assertEqual(self.ws.read()['profiles'][main]['branch'], '')
         sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main, zentao_id='7')['id']
         profiles = self.ws.read()['profiles']
         self.assertEqual((profiles[sub]['parent_id'], profiles[main].get('parent_id', '')), (main, ''))
@@ -225,8 +227,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('profile-delete', **profiles[main])
         self.call('profile-delete', **profiles[sub])
-        # Sub project inherits unset fields from the main project.
-        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7')['id']
+        # Sub project inherits unset fields from the main project; its own branch is kept (branches are per sub project / task).
+        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7', branch='dev')['id']
         task = self.call('save', name='子项目任务', profile_id=sub)['task']
         self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
         # A pasted ZenTao project link is reduced to its numeric id.
@@ -247,9 +249,11 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_project_inheritance_and_weekly_hours(self):
         with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
-            self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor')
+            self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor', branch='dev')
         pid = self.call('profile-save', project='平台', zentao_id='42', branch='dev')['id']
         project = self.ws.read()['profiles'][pid]
+        # Branches live on sub projects / tasks / personal defaults, never on a main project.
+        self.assertEqual(project['branch'], '')
         self.call('story-save', id=pid, revision=project['revision'], title='查询', requirement='按名称筛选',
                   acceptance='可清空')
         story = self.ws.read()['profiles'][pid]['stories'][0]
@@ -257,7 +261,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((task['requirement'], task['stack'], task['tool']), ('按名称筛选', 'Vue', 'cli'))
         self.assertIn('可清空', self.call('preview', task)['prompt'])
         defaults = self.ws.read()['defaults']
-        self.call('defaults-save', revision=defaults['revision'], stack='Java', tool='codex')
+        self.call('defaults-save', revision=defaults['revision'], stack='Java', tool='codex', branch='dev',
+                  backend=dict(branch='master'))
         refreshed = self.call('detail', key=task['key'])['task']
         self.assertEqual((refreshed['stack'], refreshed['tool']), ('Java', 'cli'))
         data = {}
@@ -288,6 +293,9 @@ class WorkspaceTests(unittest.TestCase):
                                  dict(name='空行')]))['id']
             project = self.ws.read()['profiles'][full]
             self.assertEqual(project['sides'], ['frontend', 'backend'])
+            # A main project registers repositories only: branches posted for it are dropped.
+            self.assertEqual((project['branch'], [r.get('branch') for r in project['backend']['repos']]),
+                             ('', [None, None, None]))
             self.assertEqual([r['name'] for r in project['backend']['repos']], ['acx-auth', 'acx-gateway', '空行'])
             # Invalid input is rejected as a whole.
             with self.assertRaises(ValueError):
@@ -296,6 +304,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.call('profile-save', **dict(project, revision=project['revision'],
                                                  backend=dict(repos=[dict(local_path='/tmp/a'), dict(local_path='/tmp/a')])))
 
+        # Personal defaults carry a backend side too: a fallback branch plus the usual stack / rules.
+        self.call('defaults-save', revision=self.ws.read().get('defaults', {}).get('revision'), stack='Vue', tool='codex',
+                  backend=dict(branch='master', repos=[]))
+        self.assertEqual(self.ws.read()['defaults']['backend']['branch'], 'master')
+        # Sub projects choose a branch per side; everything else comes from the main project.
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            sub = self.call('profile-save', project='全栈 2.3', parent_id=full, branch='feature/x',
+                            backend=dict(repos=[dict(branch='1.0/sub'), dict(branch='')]))['id']
+            self.assertEqual(self.ws.read()['profiles'][sub]['branch'], 'feature/x')
+            self.assertEqual([r['branch'] for r in self.ws.read()['profiles'][sub]['backend']['repos']], ['1.0/sub', ''])
+
         # Frontend task sees the frontend checkout; backend task picks one of the repositories.
         front = self.call('save', name='页面', profile_id=full, side='frontend')['task']
         back = self.call('save', name='鉴权接口', profile_id=full, side='backend', repo_index=1)['task']
@@ -303,7 +322,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((front['stack'], front['local_path'], front['gitlab']), ('Vue', '/tmp/web', 'http://git.example.test/a/web'))
         self.assertEqual((back['stack'], back['rules'], back['local_path'], back['gitlab']),
                          ('Java', 'ACX 约定', '', 'http://git.example.test/a/gateway'))
-        self.assertEqual((gate['local_path'], gate['branch']), ('/tmp/acx-auth', '1.0/dev'))
+        # The backend repository name never leaks into the task's own name (regression).
+        self.assertEqual((back['name'], gate['name'], gate['repo_name']), ('鉴权接口', '网关接口', 'acx-auth'))
+        # Branches: repo rows on the main project are ignored; the personal backend default fills in.
+        self.assertEqual((gate['local_path'], gate['branch'], back['branch']), ('/tmp/acx-auth', 'master', 'master'))
+        # Sub project tasks take the branch of that sub project (per repository), tasks may still override.
+        sub_front = self.call('save', name='子页面', profile_id=sub, side='frontend')['task']
+        sub_gate = self.call('save', name='子网关', profile_id=sub, side='backend', repo_index=0)['task']
+        sub_other = self.call('save', name='子其他', profile_id=sub, side='backend', repo_index=1)['task']
+        overridden = self.call('save', name='子覆盖', profile_id=sub, side='backend', repo_index=0, branch='hotfix')['task']
+        self.assertEqual((sub_front['branch'], sub_gate['local_path'], sub_gate['branch'], sub_other['branch'], overridden['branch']),
+                         ('feature/x', '/tmp/acx-auth', '1.0/sub', 'master', 'hotfix'))
         # Placeholder rows (name only) are kept in settings but never offered to tasks.
         self.assertEqual([r['name'] for r in gate['repos']], ['acx-auth', 'acx-gateway'])
         # A side the project does not configure falls back to its first side; index is clamped.
