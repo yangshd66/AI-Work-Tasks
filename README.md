@@ -51,6 +51,8 @@ python -m desktop.launch
 python desktop/build.py
 ```
 
+macOS 定时提醒可调用 `python -m desktop.launch --confirm-daily`，或给打包后的应用可执行文件传入 `--confirm-daily`。确认后客户端在独立窗口打开当天的工时填报，按现有配置生成草稿，写入禅道仍需手动确认。取消或跨日确认会退出。直接使用 `--daily` 会跳过弹窗，配合 `--self-test` 可在临时目录验证此入口。
+
 构建结果在 `desktop/dist/`。macOS 生成本机架构的应用和 DMG，Windows 生成解压运行的 ZIP。当前构建脚本用于本地试用，没有配置开发者签名或 Apple 公证。回归测试使用模拟禅道、模拟 CLI 和临时文件。
 
 ```sh

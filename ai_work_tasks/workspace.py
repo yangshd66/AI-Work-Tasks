@@ -9,7 +9,8 @@ from .runtime import atomic, json_text, now
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
-from .project_settings import PROFILE, STORY, read_workspace, resolve, code_task
+from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
+                               sides_of, side_repos)
 
 ROLES = tuple(ai.INSTRUCTIONS)
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
@@ -48,6 +49,44 @@ def profile(body):
     if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
         raise ValueError('请检查分支名称。')
     return values
+
+
+def backend_profile(body):
+    """Validate the backend side: shared stack/rules plus one entry per repository."""
+    if not isinstance(body, dict):
+        raise ValueError('请检查后端配置。')
+    values = {k: field(body, k, size) for k, size in BACKEND.items()}
+    raw = body.get('repos', [])
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ValueError('后端最多登记 12 个仓库。')
+    repos, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError('请检查后端仓库配置。')
+        repo = {k: field(item, k, size) for k, size in REPO.items()}
+        # A row with nothing but a name is a placeholder the user has not filled in yet; keep it so it is not lost.
+        if not any(repo.values()):
+            continue
+        verify_url(repo['gitlab'])
+        if repo['branch'] and not re.fullmatch(r'[\w./-]+', repo['branch']):
+            raise ValueError(f'请检查仓库 {repo["name"] or "的"}分支名称。')
+        if repo['local_path']:
+            repo['local_path'] = str(local_project(repo['local_path'])[0])
+            if repo['local_path'] in seen:
+                raise ValueError(f'仓库 {repo["local_path"]} 重复登记。')
+            seen.add(repo['local_path'])
+        repos.append(repo)
+    values['repos'] = repos
+    return values
+
+
+def sides(body):
+    raw = body.get('sides', ['frontend'])
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw or any(s not in SIDES for s in raw):
+        raise ValueError('请至少选择一个涉及端（前端或后端）。')
+    return [s for s in SIDES if s in raw]
 
 
 def steps(body):
@@ -322,6 +361,16 @@ class Workspace:
         if not item['week'] and not work:
             work['stage'] = role
             history(work, role, '创建本机任务')
+        # Which side of the project this task touches; must be one the project actually configures.
+        project_sides = sides_of(project, local)
+        wanted = body.get('side', work.get('side'))
+        fields['side'] = wanted if wanted in project_sides else project_sides[0]
+        try:
+            index = int(body.get('repo_index', work.get('repo_index', 0)))
+        except (TypeError, ValueError):
+            index = 0
+        count = len(resolve(local, dict(task, workspace=dict(work, side=fields['side'])))['repos'])
+        fields['repo_index'] = min(max(index, 0), max(count - 1, 0))
         work.update(fields)
         current = resolve(local, task)
         current['mapping'] = task.get('mapping')
@@ -409,7 +458,7 @@ class Workspace:
 
     def check_pending_sources(self, before, after):
         for week in self.store.read().values():
-            for draft in week['days'].values():
+            for draft in (week.get('days') or {}).values():
                 for row in draft['rows']:
                     if row.get('mode') != 'finish' or row['status'] not in ('draft', 'sending'):
                         continue
@@ -508,10 +557,19 @@ class Workspace:
                 raise ValueError('请检查项目起止日期。')
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
+            chosen = sides(body) if 'sides' in body else sides_of(old, local)
+            # Fields of a side that is no longer selected are dropped, not hidden, so nothing stale leaks.
+            # Only the main-project dialog decides sides; sub projects keep their own flat fields.
+            if 'sides' in body and 'frontend' not in chosen:
+                values.update({k: '' for k in ('local_path', 'branch', 'gitlab')})
+            # Sub projects post no ``backend`` block: keep whatever they already had.
+            backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
+            if 'sides' in body and 'backend' not in chosen:
+                backend = {}
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
-                                   status=old.get('status', ''))
+                                   status=old.get('status', ''), sides=chosen, backend=backend)
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':

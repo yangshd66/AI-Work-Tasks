@@ -963,6 +963,7 @@ function renderTask(keepPosition=false) {
       <div class="actions">${t.key && !t.archived ? mini('archive','归档任务','archive')+mini('task-delete','删除任务','trash'):''}</div></div>
     ${editing ? '' : `<div class="task-facts">
       <span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>
+      ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
       ${deadlineLabel(t)}
       ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
       ${t.week && Number(t.remaining) ? `<span class="fact">剩余 <b>${h(String(t.remaining))}</b> 小时</span>` : ''}
@@ -1781,6 +1782,7 @@ async function dispatch(b) {
     case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
+    case 'backend-repo-add': case 'backend-repo-remove': case 'backend-branches':
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
@@ -1908,9 +1910,28 @@ document.addEventListener('input',event=>{
   if (el.closest('#dialog-body')) modalDirty=true;
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
-  if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo'].includes(el.name)) updateContext(el.name==='profile_id');
+  if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo','side','repo_index'].includes(el.name)) {
+    // Switching the side re-renders the backend repository list for that side.
+    if (el.name === 'side') $('#side-picker').outerHTML = sidePicker(projectById(el.form.elements.profile_id.value), {side: el.value, repo_index: 0});
+    updateContext(el.name==='profile_id');
+  }
   if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || defaultTool());
   if (el.id==='week-filter') projectRows(el.value);
+  if (el.name==='sides' && el.closest('#dialog-body')) {
+    // Toggling a side shows or hides its configuration block in the project dialog.
+    const form = el.form;
+    const chosen = [...form.querySelectorAll('[name=sides]:checked')].map(box => box.value);
+    form.querySelectorAll('[data-side]').forEach(block => block.hidden = !chosen.includes(block.dataset.side));
+    let warn = $('.side-warning', form);
+    if (!chosen.length) {
+      warn ||= form.querySelector('.side-checks').insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {className:'hint side-warning'}));
+      warn.textContent = '请至少选择一个涉及端，否则无法保存。';
+    } else warn?.remove();
+  }
+  if (el.name?.startsWith('repos.') && el.name.endsWith('.name')) {
+    const row = el.closest('.repo-row');
+    if (row) $('legend', row).textContent = `${+row.dataset.index + 1}. ${el.value.trim() || '新仓库'}`;
+  }
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
 document.addEventListener('change',e=>{

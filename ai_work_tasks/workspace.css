@@ -366,6 +366,25 @@ dialog footer .actions { margin-left:auto }
 .project-row.finished .hours-bar { opacity:.55 }
 .project-row > .icon { width:16px; height:16px; color:var(--muted) }
 #week-filter { width:185px }
+/* 项目「涉及端」：勾选芯片 + 分端配置块 + 后端仓库卡片 */
+#dialog-body h4 { margin:14px 0 0; font-size:13px; font-weight:600; color:var(--muted); text-transform:none; letter-spacing:0 }
+#dialog-body h4:first-of-type { margin-top:6px }
+#dialog-body [data-side] { display:grid; gap:8px; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+#dialog-body [data-side][hidden] { display:none }
+.side-checks { margin-top:4px }
+.side-checks .tick { min-width:72px; justify-content:center; font-weight:600 }
+.side-warning { color:var(--danger) }
+.repo-row { margin:0; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card); display:grid; gap:8px }
+.repo-row legend { padding:0 6px; font-size:12px; font-weight:600; color:var(--ink-2) }
+.repo-row .between { align-items:center }
+.side-chip { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11px; font-weight:600; background:var(--chip); color:var(--muted); margin-right:4px; vertical-align:middle }
+.side-chip.frontend { background:var(--pale); color:var(--tone) }
+.side-chip.backend { background:color-mix(in srgb,var(--warn) 14%,transparent); color:var(--warn) }
+.project-summary { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:13px }
+.project-summary small { color:var(--muted); width:100% }
+.task-facts .side-fact { font-weight:600 }
+.task-facts .side-fact.frontend { background:var(--pale); color:var(--tone) }
+.task-facts .side-fact.backend { background:color-mix(in srgb,var(--warn) 14%,transparent); color:var(--warn) }
 #inherited-story:empty { display:none }
 #inherited-story summary { margin:0 }
 #inherited-story p { max-height:180px; overflow:auto }

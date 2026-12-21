@@ -273,6 +273,56 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.call('detail', key='zt-80')['task']['branch'], 'dev')
         self.assertNotIn('local_path', self.ws.store.task_for(self.ws.store.read(), now().date(), '80'))
 
+    def test_project_sides_split_frontend_and_backend_configuration(self):
+        # Legacy projects have no ``sides``: they count as frontend-only and keep working.
+        legacy = self.call('profile-save', project='旧项目', stack='Vue')['id']
+        self.assertEqual(self.ws.read()['profiles'][legacy]['sides'], ['frontend'])
+        self.assertEqual(self.call('save', name='旧任务', profile_id=legacy)['task']['side'], 'frontend')
+
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            full = self.call('profile-save', project='全栈', sides=['frontend', 'backend'], stack='Vue',
+                             local_path='/tmp/web', gitlab='http://git.example.test/a/web', branch='dev',
+                             backend=dict(stack='Java', rules='ACX 约定', repos=[
+                                 dict(name='acx-auth', local_path='/tmp/acx-auth', branch='1.0/dev'),
+                                 dict(name='acx-gateway', gitlab='http://git.example.test/a/gateway'),
+                                 dict(name='空行')]))['id']
+            project = self.ws.read()['profiles'][full]
+            self.assertEqual(project['sides'], ['frontend', 'backend'])
+            self.assertEqual([r['name'] for r in project['backend']['repos']], ['acx-auth', 'acx-gateway', '空行'])
+            # Invalid input is rejected as a whole.
+            with self.assertRaises(ValueError):
+                self.call('profile-save', project='坏', sides=['mobile'])
+            with self.assertRaises(ValueError):
+                self.call('profile-save', **dict(project, revision=project['revision'],
+                                                 backend=dict(repos=[dict(local_path='/tmp/a'), dict(local_path='/tmp/a')])))
+
+        # Frontend task sees the frontend checkout; backend task picks one of the repositories.
+        front = self.call('save', name='页面', profile_id=full, side='frontend')['task']
+        back = self.call('save', name='鉴权接口', profile_id=full, side='backend', repo_index=1)['task']
+        gate = self.call('save', name='网关接口', profile_id=full, side='backend', repo_index=0)['task']
+        self.assertEqual((front['stack'], front['local_path'], front['gitlab']), ('Vue', '/tmp/web', 'http://git.example.test/a/web'))
+        self.assertEqual((back['stack'], back['rules'], back['local_path'], back['gitlab']),
+                         ('Java', 'ACX 约定', '', 'http://git.example.test/a/gateway'))
+        self.assertEqual((gate['local_path'], gate['branch']), ('/tmp/acx-auth', '1.0/dev'))
+        # Placeholder rows (name only) are kept in settings but never offered to tasks.
+        self.assertEqual([r['name'] for r in gate['repos']], ['acx-auth', 'acx-gateway'])
+        # A side the project does not configure falls back to its first side; index is clamped.
+        wrong = self.call('save', name='越界', profile_id=full, side='frontend', repo_index=9)['task']
+        self.assertEqual((wrong['side'], wrong['repo_index']), ('frontend', 0))
+        only = self.call('save', name='旧项目后端', profile_id=legacy, side='backend')['task']
+        self.assertEqual(only['side'], 'frontend')
+        # The AI prompt carries the configuration of the chosen side only.
+        self.assertIn('## 技术栈\nJava', self.call('preview', back)['prompt'])
+        self.assertNotIn('/tmp/web', self.call('preview', back)['prompt'])
+        self.assertIn('/tmp/web', self.call('preview', front)['prompt'])
+        self.assertNotIn('acx-auth', self.call('preview', front)['prompt'])
+        # Deselecting the backend drops its data rather than hiding it; the frontend checkout stays.
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            self.call('profile-save', **dict(project, revision=project['revision'], sides=['frontend']))
+        trimmed = self.ws.read()['profiles'][full]
+        self.assertEqual((trimmed['sides'], trimmed.get('backend')), (['frontend'], {}))
+        self.assertEqual((trimmed['local_path'], trimmed['gitlab']), ('/tmp/web', 'http://git.example.test/a/web'))
+
     def test_dashboard_address_saved_as_root_and_preserves_credentials(self):
         with patch('ai_work_tasks.workspace_connections.vault') as vault:
             result = self.call('connections-save', zentao_url='http://work.example.test/my',
