@@ -1,6 +1,6 @@
 // AI Work service worker: network-first for pages and API, cache as offline fallback.
 // Static assets are stale-while-revalidate so updates arrive on the next load.
-const VERSION = 'aiwork-v7';
+const VERSION = 'aiwork-v8';
 const SHELL = [
   '/workspace',
   '/workspace.js',

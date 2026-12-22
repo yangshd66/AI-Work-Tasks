@@ -258,7 +258,12 @@ def action(root, name, body):
             raise ValueError('趋势周期数无效。') from None
         if not 0 <= trend <= 8:
             raise ValueError('趋势周期数应在 0 到 8 之间。')
-        return ZenTao(root).competence(period=period, trend=trend)
+        # Optional project scope (ZenTao project id) and "the period still running" switch.
+        project = str(body.get('project') or '').strip() or None
+        if project and not re.fullmatch(r'[1-9]\d{0,9}', project):
+            raise ValueError('项目编号无效。')
+        current = body.get('current') in (True, 1, '1', 'true', 'True', 'on')
+        return ZenTao(root).competence(period=period, trend=trend, project=project, current_only=current)
     if name != 'sync':
         raise ValueError('未知连接操作。')
     return sync(root, workday(body.get('date')), body.get('links'))

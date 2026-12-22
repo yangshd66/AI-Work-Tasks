@@ -564,26 +564,34 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         self.assertNotIn('用例一',self.ws.path.read_text(encoding='utf-8'))
 
     def _competence_fixture(self):
-        """Two roles, three people, two projects: the shape ZenTao's scoring endpoint returns."""
+        """Two roles, three people, two projects: the shape ZenTao's scoring endpoint returns.
+
+        Mirrors the real payload: users carry ``roleCode``; ``roleWithUsers`` is keyed by role
+        name and holds ``{roleCode, config}``; each role has its own metric set, including
+        reference metrics with weight 0 that must still be shown.
+        """
         def metric(value, score):
             return dict(value=value, score=score, scoreStatus='scored')
-        config = {'Development': {'TaskCompletionPerUnitTime': {'Weight': .3, 'Dimension': '效率与产出', 'DisplayName': '单位时间任务完成率'},
-                                 'TaskOnTimeCompletionRate': {'Weight': .2, 'Dimension': '效率与产出', 'DisplayName': '任务按时完成率'},
+        config = {'Development': {'TaskCompletionPerUnitTime': {'Weight': .3, 'Dimension': '效率与产出', 'DisplayName': '单位时间任务完成率', 'Unit': ''},
+                                 'TaskOnTimeCompletionRate': {'Weight': .2, 'Dimension': '效率与产出', 'DisplayName': '任务按时完成率', 'Unit': '%'},
                                  'CodingDefectRate': {'Weight': .3, 'Dimension': '质量', 'DisplayName': '代码缺陷密度', 'Direction': 'Negative'},
-                                 'AIAssistedTaskRate': {'Weight': .2, 'Dimension': 'AI应用', 'DisplayName': 'AI辅助任务率'}},
-                  'Test': {'BugNonOneTimeResolutionRate': {'Weight': 1, 'Dimension': '质量', 'DisplayName': 'Bug非一次性解决率'}}}
+                                 'AIAssistedTaskRate': {'Weight': .2, 'Dimension': 'AI应用', 'DisplayName': 'AI辅助任务率'},
+                                 'PlanTaskCount': {'Weight': 0, 'Dimension': '效率与产出', 'DisplayName': '计划任务数'}},
+                  'Test': {'BugNonOneTimeResolutionRate': {'Weight': 1, 'Dimension': '质量', 'DisplayName': 'Bug非一次性解决率', 'Direction': 'Negative'},
+                           'TestCaseExecutionPerUnitTime': {'Weight': 0, 'Dimension': '效率与产出', 'DisplayName': '单位时间执行用例数'}}}
         users = [
-            dict(userName='alice', realName='甲', role='Development', score=92.4, projects=[{'projectId': 3, 'projectName': 'HPCNET'}],
+            dict(userName='alice', realName='甲', roleCode='Development', score=92.4, projects=[{'projectId': 3, 'projectName': 'HPCNET'}],
                  metricsData={'TaskCompletionPerUnitTime': metric('1.2', 95), 'TaskOnTimeCompletionRate': metric('98%', 90),
-                              'CodingDefectRate': metric('0.1', 93), 'AIAssistedTaskRate': metric('40%', 91)}),
-            dict(userName='bob', realName='乙', role='Development', score=75.0, projects=[{'projectId': 3, 'projectName': 'HPCNET'}, {'projectId': 9, 'projectName': 'EFILE'}],
+                              'CodingDefectRate': metric('0.1', 93), 'AIAssistedTaskRate': metric('40%', 91), 'PlanTaskCount': metric(12, None)}),
+            dict(userName='bob', realName='乙', roleCode='Development', score=75.0, projects=[{'projectId': 3, 'projectName': 'HPCNET'}, {'projectId': 9, 'projectName': 'EFILE'}],
                  metricsData={'TaskCompletionPerUnitTime': metric('0.8', 78), 'TaskOnTimeCompletionRate': metric('80%', 72),
-                              'CodingDefectRate': metric('0.4', 74), 'AIAssistedTaskRate': metric(0, 76)}),
-            dict(userName='carol', realName='丙', role='Test', score=61.5, projects=[{'projectId': 9, 'projectName': 'EFILE'}],
-                 metricsData={'BugNonOneTimeResolutionRate': metric('5%', 61.5)}),
-            dict(userName='dave', realName='丁', role='Development', score=None, projects=[], metricsData={}),  # unscored: dropped
+                              'CodingDefectRate': metric('0.4', 74), 'AIAssistedTaskRate': metric(0, 76), 'PlanTaskCount': metric(5, None)}),
+            dict(userName='carol', realName='丙', roleCode='Test', score=61.5, projects=[{'projectId': 9, 'projectName': 'EFILE'}],
+                 metricsData={'BugNonOneTimeResolutionRate': metric('5%', 61.5), 'TestCaseExecutionPerUnitTime': metric('3', None)}),
+            dict(userName='dave', realName='丁', roleCode='Development', score=None, projects=[], metricsData={}),  # unscored: dropped
         ]
-        return dict(usersWithProjects=users, roleWithUsers={role: {'config': cfg} for role, cfg in config.items()})
+        return dict(usersWithProjects=users,
+                    roleWithUsers={role: {'roleCode': role, 'config': cfg} for role, cfg in config.items()})
 
     def test_competence_view_aggregates_roles_dimensions_and_projects(self):
         from ai_work_tasks.zentao_tasks import ZenTao
@@ -632,6 +640,84 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         self.assertEqual(len(replies), 2)
         self.assertEqual(replies[0]['type'], 'role')
         self.assertEqual(replies[0]['role'], 'all')
+        # Roles come from ``roleCode`` and each role shows its own metric set (incl. weight-0 references).
+        self.assertEqual({p['role'] for p in result['people']}, {'Development', 'Test'})
+        self.assertIn('PlanTaskCount', people['alice']['metrics'])
+        self.assertEqual(people['alice']['metrics']['PlanTaskCount']['weight'], 0)
+        self.assertEqual(people['alice']['metrics']['PlanTaskCount']['value'], 12)
+        self.assertNotIn('BugNonOneTimeResolutionRate', people['alice']['metrics'])
+        self.assertIn('TestCaseExecutionPerUnitTime', people['carol']['metrics'])
+        self.assertEqual(people['alice']['metrics']['TaskOnTimeCompletionRate']['unit'], '%')
+        metrics = {m['key']: m for m in result['metrics']}
+        self.assertEqual(metrics['CodingDefectRate']['roles']['Development']['weight'], .3)
+        self.assertFalse(metrics['PlanTaskCount']['scored'])
+        self.assertTrue(metrics['TaskCompletionPerUnitTime']['scored'])
+        # Project cards carry the ZenTao id so the UI can drill into one project.
+        self.assertEqual(projects['HPCNET']['id'], '3')
+        # ``_internal`` is only for the server's own reuse; strip it before the client sees it.
+        self.assertNotIn('_internal', result)
+
+    def test_competence_scopes_to_project_and_marks_partial_period(self):
+        from ai_work_tasks.zentao_tasks import ZenTao
+        client = ZenTao.__new__(ZenTao)
+        client.account = 'admin'
+        replies = []
+
+        def request(path, data=None, **kwargs):
+            replies.append((path, data))
+            if 'userperformance' in path:
+                # The real-time endpoint: metrics for the requested account over the custom range.
+                if data['account'] == 'carol':
+                    # carol is a tester: she has no Development metrics, so nothing can be scored.
+                    return json.dumps({'result': 'success', 'data': {'current': {
+                        'UserInfo': {'RealName': '丙'}, 'MetricsData': [{'field': 'TestCaseExecutionPerUnitTime', 'value': '3'}],
+                        'MetricsConfig': [{'FieldName': 'TestCaseExecutionPerUnitTime', 'Direction': 'Positive'}]}}})
+                weak = data['account'] == 'bob'
+                return json.dumps({'result': 'success', 'data': {'current': {
+                    'UserInfo': {'RealName': {'alice': '甲', 'bob': '乙'}[data['account']]},
+                    'MetricsData': [{'field': 'TaskCompletionPerUnitTime', 'value': '0.5' if weak else '1.5'},
+                                    {'field': 'TaskOnTimeCompletionRate', 'value': '60%' if weak else '120%'},
+                                    {'field': 'CodingDefectRate', 'value': '1.5' if weak else '0.5'},
+                                    {'field': 'AIAssistedTaskRate', 'value': '20%'}],
+                    'MetricsConfig': [{'FieldName': 'TaskCompletionPerUnitTime', 'Direction': 'Positive'},
+                                      {'FieldName': 'TaskOnTimeCompletionRate', 'Direction': 'Positive'},
+                                      {'FieldName': 'CodingDefectRate', 'Direction': 'Negative'},
+                                      {'FieldName': 'AIAssistedTaskRate', 'Direction': 'Positive'}]}}})
+            fixture = self._competence_fixture()
+            users, roles = fixture['usersWithProjects'], fixture['roleWithUsers']
+            if data.get('role') != 'all':
+                # The baseline request for one role: every metric carries μ/σ in its calculation text.
+                for u in users:
+                    for m in (u.get('metricsData') or {}).values():
+                        m['scoreCalculateProcess'] = '均值(μ)： 1.0 标准差(σ)： 0.5 z = (x - 1.0) / 0.5 = 0'
+            if data.get('project[level]') == 'project':
+                # Only the people on project 3 are returned for a project-scoped query.
+                users = [u for u in users if any(p['projectId'] == 3 for p in u['projects'])]
+            return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
+        client.request = request
+        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+            clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
+            scoped = client.competence(period='quarter', trend=0, project='3')
+            partial = client.competence(period='month', trend=0, current_only=True)
+        # Project scope: the request is encoded the way the site's own link does it.
+        self.assertEqual(replies[0][1]['type'], 'project')
+        self.assertEqual(replies[0][1]['role'], 'All')
+        self.assertEqual(replies[0][1]['project[level]'], 'project')
+        self.assertEqual(replies[0][1]['project[project][id]'], '3')
+        self.assertEqual({p['account'] for p in scoped['people']}, {'alice', 'bob'})
+        self.assertEqual(scoped['project_filter'], '3')
+        self.assertNotIn('_internal', scoped)
+        # Partial (still-running) period: roster + baseline from the closed period, values per person.
+        self.assertTrue(partial['custom'])
+        self.assertTrue(partial['period']['partial'])
+        # carol's only scored metric has no baseline-free value → she is dropped, the others are ranked.
+        self.assertEqual({p['account'] for p in partial['people']}, {'alice', 'bob'})
+        # 2026-03-31 is mocked as "today": March is closed and scored, so it is the baseline.
+        self.assertEqual(partial['baseline_period']['id'], '2026-M03')
+        self.assertEqual(partial['period']['id'], '2026-M03')
+        self.assertTrue(all(p['score'] is not None for p in partial['people']))
+        self.assertEqual([p['account'] for p in partial['people']], ['alice', 'bob'])
+        self.assertNotIn('_internal', partial)
 
     def test_competence_action_is_admin_only_and_validates_input(self):
         with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
@@ -650,7 +736,13 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
                     self.call('zentao-competence', trend=20)
                 result = self.call('zentao-competence', period='month', trend=0)
             self.assertEqual(result, {'people': []})
-            client.return_value.competence.assert_called_with(period='month', trend=0)
+            client.return_value.competence.assert_called_with(period='month', trend=0, project=None, current_only=False)
+            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+                settings.return_value = {'zentao_ready': True}
+                with self.assertRaisesRegex(ValueError, '项目编号'):
+                    self.call('zentao-competence', project='abc')
+                self.call('zentao-competence', period='month', trend=0, project='695', current='1')
+            client.return_value.competence.assert_called_with(period='month', trend=0, project='695', current_only=True)
 
 
 if __name__ == '__main__':

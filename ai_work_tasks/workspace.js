@@ -708,6 +708,9 @@ function showCompany() {
    is fetched on demand (it is a second endpoint that costs 1–3s each). */
 let competence = null, competenceLoading = false, competencePeriod = 'quarter';
 let competenceTab = 'overview', competenceQuery = '', competenceRole = '', competenceDetail = null, competenceDetailLoading = false;
+/* Filters shared by every tab (the same set ZenTao's team page offers): period type, which period
+   ("current" = the one still running, month-to-date etc.), project scope and role. */
+let competenceScope = 'latest', competenceProject = '', competenceProjectList = [], competenceProjectName = '';
 const competenceTabs = [['overview','总览'],['roles','按角色'],['projects','按项目'],['trend','趋势'],['person','个人明细']];
 const ROLE_NAMES = {Development:'研发', Product:'产品', Test:'测试', UI:'UI', Dev:'研发', QA:'测试', PM:'项目经理', TD:'技术总监', top:'高管', others:'其他'};
 const roleLabel = role => ROLE_NAMES[role] || role || '未分组';
@@ -719,12 +722,25 @@ const num = value => {
   const match = String(value ?? '').match(/^\s*(-?[\d.]+)\s*%?\s*$/);
   return match ? Number(match[1]) : null;
 };
-async function loadCompetence(period = competencePeriod) {
+/* A closed period is scored by ZenTao; the still-running one is a locally computed reference. */
+async function loadCompetence(options = {}) {
+  if (competenceLoading) return competence;
+  const period = options.period || competencePeriod;
+  const scope = options.scope || competenceScope;
+  const project = options.project !== undefined ? options.project : competenceProject;
   competenceLoading = true;
   try {
-    const result = await post('zentao-competence', {period, trend: 4});
+    const result = await post('zentao-competence', {period, trend: 4, project: project || undefined, current: scope === 'current' || undefined});
     competence = result && result.error ? result : Object.assign(result, {loaded: Date.now()});
-    competencePeriod = period;
+    competencePeriod = period; competenceScope = scope; competenceProject = project || '';
+    if (competence && !competence.error) {
+      competenceDetail = null;
+      // The project list (id → name) comes with every full response; keep it for the filter dropdown.
+      if (Array.isArray(competence.projects)) {
+        competenceProjectList = competence.projects.map(p => [String(p.id), p.name]);
+        competenceProjectName = competenceProject ? (competence.projects.find(p => String(p.id) === competenceProject) || {}).name || '' : '';
+      }
+    }
   } catch (error) {
     competence = {error: error.message};
   } finally {
@@ -738,7 +754,8 @@ const METRIC_NAMES = {TaskCompletionPerUnitTime:'任务完成效率', TaskComple
 function competenceMetrics(view) {
   // Prefer the union the backend merged across roles; fall back to the first person's metadata.
   if (Array.isArray(view.metrics) && view.metrics.length) {
-    return view.metrics.map(m => ({key: m.key, name: m.name || METRIC_NAMES[m.key] || m.key, dimension: m.dimension || ''}));
+    return view.metrics.map(m => ({key: m.key, name: m.name || METRIC_NAMES[m.key] || m.key, dimension: m.dimension || '',
+      roles: m.roles || {}, scored: m.scored !== false}));
   }
   const order = view.metric_order || Object.keys(METRIC_NAMES);
   const sample = (view.people || []).find(p => p.metrics && Object.keys(p.metrics).length);
@@ -757,16 +774,34 @@ function levelChip(score) {
   const lvl = scoreLevel(score);
   return `<span class="cv-level ${lvl[2]}">${lvl[1]}</span>`;
 }
+/* One compact filter bar for every tab, mirroring ZenTao's team page: period type (月/季/年),
+   which period (latest closed ones + "本期" = the running one, computed to date), project scope
+   and a 查询 button. Changing anything marks the bar dirty; 查询 re-reads. */
 function competenceHead() {
-  const period = competence && !competence.error ? competence.period : null;
-  const periods = [['quarter','季度'],['month','月度'],['year','年度']];
+  const view = competence && !competence.error ? competence : null;
+  const period = view ? view.period : null;
+  const periods = [['month','月度'],['quarter','季度'],['year','年度']];
+  const closed = view && !view.custom ? period : null;
+  const scopeOptions = [['current', `本期（进行中）${period && view.custom ? ' · 至 ' + (view.period.end || '').slice(5).replace('-', '/') : ''}`],
+                        ['latest', closed ? scoreLabel(period) : '最近已出分周期']];
+  const projectOptions = [['', '全部项目']].concat(competenceProjectList);
   return `<nav class="crumbs" aria-label="面包屑"><button type="button" data-action="nav" ${data('home')}>${icon('home')}项目总览</button>
     <span class="sep">/</span><span class="current">能力视图</span></nav>
-    <div class="between score-page-head"><div><p class="eyebrow">${h(period ? scoreLabel(period) : '能力视图')}</p>
-      <h2>团队能力视图</h2></div>
-      <div class="scopes score-tabs" role="tablist">${periods.map(([id, label]) =>
-        button('competence-period', label, '', id === competencePeriod ? 'current' : '', data(id) + (competenceLoading ? ' disabled' : ''))).join('')}</div></div>
-    ${competenceLoading ? `<div class="score-loading"><span class="spinner"></span><span>正在读取全公司评分，禅道算分可能需要一分钟…</span></div>` : ''}`;
+    <div class="between score-page-head"><div><p class="eyebrow">${h(period ? scoreLabel(period) + (view && view.custom ? ' · 参考分' : '') : '能力视图')}</p>
+      <h2>团队能力视图</h2></div></div>
+    <form class="cv-filters" data-form="competence" onsubmit="return false">
+      <label class="cv-filter"><small>周期类型</small><div class="scopes cv-seg" role="tablist">${periods.map(([id, label]) =>
+        button('competence-period', label, '', id === competencePeriod ? 'current' : '', data(id) + (competenceLoading ? ' disabled' : ''))).join('')}</div></label>
+      <label class="cv-filter"><small>周期</small><select class="cv-select" data-action="competence-scope" aria-label="选择周期" ${competenceLoading ? 'disabled' : ''}>${scopeOptions.map(([id, label]) =>
+        `<option value="${id}" ${id === competenceScope ? 'selected' : ''}>${h(label)}</option>`).join('')}</select></label>
+      <label class="cv-filter"><small>项目</small><select class="cv-select" data-action="competence-project" aria-label="选择项目" ${competenceLoading ? 'disabled' : ''}>${projectOptions.map(([id, label]) =>
+        `<option value="${h(id)}" ${id === competenceProject ? 'selected' : ''}>${h(label)}</option>`).join('')}</select></label>
+      <label class="cv-filter"><small>角色</small><select class="cv-select" data-action="competence-role" aria-label="选择角色"><option value="">全部角色</option>${Object.keys(view ? view.role_totals : {}).sort().map(r =>
+        `<option value="${h(r)}" ${r === competenceRole ? 'selected' : ''}>${h(roleLabel(r))}</option>`).join('')}</select></label>
+      ${button('competence-apply', competenceLoading ? '读取中…' : '查询', 'search', 'primary', competenceLoading ? 'disabled' : '')}
+    </form>
+    ${competenceLoading ? `<div class="score-loading"><span class="spinner"></span><span>正在读取${competenceScope === 'current' ? '本期实时数据（逐人读取，约 1–2 分钟）' : '全公司评分'}…</span></div>` : ''}
+    ${view && view.custom ? `<p class="hint cv-partial">本期尚未结束，禅道未正式出分。以下为按 ${h(scoreLabel(view.baseline_period || view.period))} 基线计算的<b>参考分</b>（${h(view.period.start)} 至 ${h(view.period.end)}），不参与正式排名。</p>` : ''}`;
 }
 function competenceTotals(view) {
   const t = view.totals;
@@ -808,20 +843,24 @@ function competenceRoles(view) {
     const cells = metrics.filter(m => m.dimension === dim);
     return `<div class="cv-matrix-row"><div class="cv-matrix-label">${h(dim)}</div>
       ${roles.map(([role, bucket]) => {
-        const scores = cells.map(m => bucket.metrics[m.key]?.score).filter(s => typeof s === 'number');
+        const scores = cells.filter(m => !m.roles || m.roles[role]).map(m => bucket.metrics[m.key]?.score).filter(s => typeof s === 'number');
         const mean = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
         return `<div class="cv-matrix-cell" title="${h(roleLabel(role))} · ${h(dim)}"><small>${h(roleLabel(role))} · ${bucket.count} 人</small>${metricBarCell(mean)}</div>`;
       }).join('')}</div>`;
   }).join('');
   const focus = competenceRole && view.role_totals[competenceRole] ? competenceRole : (roles[0] || [])[0] || '';
   const focusBucket = view.role_totals[focus] || {metrics: {}, count: 0, score: 0};
+  // Each role has its own metric set; compare only the metrics the focused role actually scores,
+  // and skip reference metrics (weight 0) which never have a score.
+  const rolesMetrics = metrics.filter(m => !(m.roles && Object.keys(m.roles).length) || m.roles[focus]);
+  const scoredMetrics = rolesMetrics.filter(m => m.scored !== false);
   return `<section class="tile cv-card"><div class="between"><h3>角色能力得分</h3><small>维度 × 角色 · 均分</small></div>
     <div class="cv-matrix-head"><div></div>${roles.map(([role, bucket]) => `<div><strong>${h(roleLabel(role))}</strong><small>${bucket.count} 人 · 均分 ${fmt1(bucket.score)}</small></div>`).join('')}</div>
     ${matrix || '<p class="empty-line">暂无角色数据</p>'}</section>
   <div class="cv-grid-2">
     <section class="tile cv-card"><div class="between"><h3>角色指标对比</h3>
       <select class="cv-select" data-action="competence-role" aria-label="选择角色">${roles.map(([role]) => `<option value="${h(role)}" ${role === focus ? 'selected' : ''}>${h(roleLabel(role))}</option>`).join('')}</select></div>
-      <div class="cv-metric-rows">${metrics.map(m => `<div class="cv-metric-row"><small title="${h(m.name)}"><b>${h(m.name.replace(/（.*$/, ''))}</b><em>${h(m.dimension)}</em></small>
+      <div class="cv-metric-rows">${scoredMetrics.map(m => `<div class="cv-metric-row"><small title="${h(m.name)}"><b>${h(m.name.replace(/（.*$/, ''))}</b><em>${h(m.dimension)}</em></small>
         ${roles.map(([role, bucket]) => `<div class="cv-metric-col" title="${h(roleLabel(role))}">${metricBarCell(bucket.metrics[m.key]?.score)}</div>`).join('')}</div>`).join('')}</div>
       <p class="hint">每行是一个指标，每列是一个角色；条形长度为该角色在此指标上的均分。</p></section>
     <section class="tile cv-card"><div class="between"><h3>${h(roleLabel(focus))} · 维度构成</h3><small>${focusBucket.count} 人</small></div>
@@ -838,11 +877,13 @@ function competenceProjects(view) {
   const people = view.people || [];
   const metrics = competenceMetrics(view);
   const dims = [...new Set(metrics.map(m => m.dimension).filter(Boolean))];
+  const scoped = !!competenceProject;
   // Per project, the "项目综合能力" cards show one representative metric per dimension
   // (the same choice ZenTao makes) with the mean current value across the project's people.
   const projectMetric = (project, dim) => {
-    const keys = metrics.filter(m => m.dimension === dim).map(m => m.key);
-    const key = keys[0];
+    // Prefer a scored metric shared by the most roles (e.g. 任务完成效率), never a weight-0 reference.
+    const candidates = metrics.filter(m => m.dimension === dim && m.scored !== false);
+    const key = (candidates.find(m => /PerUnitTime/.test(m.key)) || candidates[0] || {}).key;
     if (!key) return null;
     const members = people.filter(p => p.projects.includes(project.name));
     const values = members.map(p => num(p.metrics[key]?.value)).filter(v => v !== null);
@@ -851,16 +892,17 @@ function competenceProjects(view) {
             score: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null, count: values.length};
   };
   const unit = key => /Rate|Growth/.test(key) && ! /PerUnitTime/.test(key) ? '%' : '';
-  return `<section class="tile cv-card"><div class="between"><h3>项目综合能力</h3><small>按项目参与人员均分</small></div>
-    <div class="cv-project-cards">${projects.slice(0, 12).map(project => `<article class="cv-project">
-      <header><strong>${h(project.name)}</strong><small>${project.count} 人 · 均分 <b>${fmt1(project.score)}</b></small></header>
+  const nameOf = p => `<button type="button" class="cv-link" data-action="competence-project-open" ${data(String(p.id))} title="查看 ${h(p.name)} 的能力视图">${h(p.name)}</button>`;
+  return `<section class="tile cv-card"><div class="between"><h3>项目综合能力</h3><small>按项目参与人员均分${scoped ? ' · 已筛选' : ''}</small></div>
+    <div class="cv-project-cards">${projects.slice(0, 12).map(project => `<article class="cv-project${String(project.id) === competenceProject ? ' is-current' : ''}">
+      <header><strong>${nameOf(project)}</strong><small>${project.count} 人 · 均分 <b>${fmt1(project.score)}</b></small></header>
       ${dims.map(dim => { const m = projectMetric(project, dim); if (!m) return '';
         return `<div class="cv-pm"><small>${h(m.name.replace(/（.*$/, ''))}</small><strong>${m.value === null ? '—' : (Math.round(m.value * 100) / 100) + unit(m.key)}</strong>${metricBarCell(m.score)}</div>`; }).join('')}
     </article>`).join('') || '<p class="empty-line">暂无项目数据</p>'}</div>
-    <p class="hint">每个维度显示该维度第一个指标的当前均值；项目得分是参与人员在该公司评分中的平均分。</p></section>
+    <p class="hint">点击项目名称可只看该项目成员；每个维度显示该维度第一个指标的当前均值。</p></section>
   <section class="tile cv-card"><div class="between"><h3>项目排名</h3><small>${projects.length} 个项目</small></div>
-    <div class="ov-table" role="table">${projects.map((p, i) => `<div class="ov-row cv-project-row" role="row">
-      <div class="ov-name"><strong>${i + 1}. ${h(p.name)}</strong><small>${p.count} 人参与</small></div>
+    <div class="ov-table" role="table">${projects.map((p, i) => `<div class="ov-row cv-project-row${String(p.id) === competenceProject ? ' is-current' : ''}" role="row">
+      <div class="ov-name"><strong>${i + 1}. ${nameOf(p)}</strong><small>${p.count} 人参与</small></div>
       <div class="ov-progress"><div class="stage-track"><i class="${scoreLevel(p.score)[2]}" style="width:${Math.max(p.score, 3)}%"></i></div><small>${fmt1(p.score)}</small></div>
       <div class="cv-project-people">${people.filter(x => x.projects.includes(p.name)).slice(0, 6).map(x => `<button type="button" class="cv-person-chip" data-action="competence-person" ${data(x.account)} title="${h(x.name)} · ${fmt1(x.score)}">${h(x.name)}</button>`).join('')}${p.count > 6 ? `<small>等 ${p.count} 人</small>` : ''}</div>
     </div>`).join('')}</div></section>`;
@@ -895,38 +937,47 @@ function competencePersons(view) {
   const people = view.people || [];
   const needle = competenceQuery.trim().toLowerCase();
   const role = competenceRole;
+  const project = competenceProject ? (competence.projects || []).find(p => String(p.id) === competenceProject) : null;
   const rows = people.filter(p => (!role || p.role === role) &&
     (!needle || [p.name, p.account, p.role, ...p.projects].join(' ').toLowerCase().includes(needle)));
   const shown = rows.slice(0, 200);
-  const roleList = [...new Set(people.map(p => p.role))].sort();
   return `<section class="tile cv-card">
-    <div class="between">${search('搜索姓名、账号或项目')}
-      <select class="cv-select" data-action="competence-role" aria-label="按角色筛选"><option value="">全部角色</option>${roleList.map(r => `<option value="${h(r)}" ${r === role ? 'selected' : ''}>${h(roleLabel(r))}</option>`).join('')}</select>
-      <small>${rows.length} 人${rows.length > shown.length ? ` · 显示前 ${shown.length}` : ''}</small></div>
+    <div class="between cv-list-head"><div class="cv-list-title"><h3>${project ? h(project.name) + ' · ' : ''}个人明细</h3><small>${rows.length} 人${rows.length > shown.length ? `<span class="cv-more">，显示前 ${shown.length}</span>` : ''}</small></div>
+      <div class="cv-list-tools">${search('搜索姓名、账号或项目')}</div></div>
     <div class="cv-table" role="table"><div class="cv-row head" role="row"><span>#</span><span>姓名</span><span>角色</span><span>项目</span><span>总分</span><span>等级</span></div>
       ${shown.map(p => `<button type="button" class="cv-row" role="row" data-action="competence-person" ${data(p.account)}>
         <span class="cv-rank ${p.rank <= 3 ? 'medal' : ''}">${p.rank}</span><span class="cv-name"><b>${h(p.name)}</b><small>${h(p.account)}</small></span>
         <span>${h(roleLabel(p.role))}</span><span class="cv-clip" title="${h(p.projects.join('、'))}">${h(p.projects.slice(0, 2).join('、'))}${p.projects.length > 2 ? ` 等 ${p.projects.length} 个` : ''}</span>
         <b class="cv-score ${scoreLevel(p.score)[2]}">${fmt1(p.score)}</b>${levelChip(p.score)}</button>`).join('') || '<p class="empty-line">没有符合条件的人员。</p>'}</div>
-    ${role ? `<p class="hint">${button('competence-role','清除角色筛选','close','text',data(''))}</p>` : ''}</section>`;
+  </section>`;
 }
 /* Per-person detail: 7 metric cards with value / μ / σ / Z / direction and the calculation prose.
    Reuses the existing zentao-scores endpoint (one request per person, cached per account). */
+/* Keyed by the filter set so switching period / project never shows a stale detail. */
 const competenceDetailCache = {};
 async function loadCompetencePerson(account) {
+  const key = `${competencePeriod}|${competenceProject}|${competenceScope}`;
+  const cache = competenceDetailCache[key] ||= {};
   competenceDetailLoading = true;
-  competenceDetail = competenceDetailCache[account] || null;
+  competenceDetail = cache[account] || null;
   if (page === 'competence') showCompetence();
-  try {
-    const role = {'Development':'dev', 'Product':'product', 'Test':'qa'}[competence.people.find(p => p.account === account)?.role] || 'dev';
-    const result = await post('zentao-scores', {period: competencePeriod, account});
-    competenceDetailCache[account] = {person: competence.people.find(p => p.account === account), detail: result};
-  } catch (error) {
-    competenceDetailCache[account] = {person: competence.people.find(p => p.account === account), detail: {error: error.message}};
-  } finally {
-    competenceDetailLoading = false;
+  const person = competence.people.find(p => p.account === account);
+  // The running period is not scored by ZenTao, so the per-person endpoint has nothing newer than
+  // the last closed period. Show the reference metrics we already computed for the list instead.
+  if (competence.custom) {
+    cache[account] = {person, detail: {custom: true, metrics: Object.entries(person.metrics).map(([key, m]) => ({
+      field: key, name: m.name, dimension: m.dimension, value: m.value, score: m.score, weight: m.weight, direction: m.direction,
+      mu: null, sigma: null, z: null, formula: '', process: '', steps: m.steps || []}))}};
+  } else {
+    try {
+      const result = await post('zentao-scores', {period: competencePeriod, account});
+      cache[account] = {person, detail: result};
+    } catch (error) {
+      cache[account] = {person, detail: {error: error.message}};
+    }
   }
-  competenceDetail = competenceDetailCache[account];
+  competenceDetailLoading = false;
+  competenceDetail = cache[account];
   if (page === 'competence') showCompetence();
 }
 function competencePersonView() {
@@ -935,7 +986,7 @@ function competencePersonView() {
   const applied = detail && !detail.error ? detail : null;
   const head = `<div class="between cv-person-head"><div>
     <button type="button" class="text" data-action="competence-tab" ${data('person')}>${icon('back')}返回列表</button>
-    <h3>${h(person.name)} <small>${h(person.account)} · ${h(roleLabel(person.role))} · 第 ${person.rank} 名</small></h3>
+    <h3>${h(person.name)} <small>${h(person.account)} · ${h(roleLabel(person.role))}${competence.custom ? ' · 参考分（本期）' : ` · 第 ${person.rank} 名`}</small></h3>
     <p class="hint">${person.projects.length ? '参与项目：' + h(person.projects.join('、')) : '暂无参与项目'}</p></div>
     <div class="cv-person-score"><strong class="${scoreLevel(person.score)[2]}">${fmt1(person.score)}</strong>${levelChip(person.score)}</div></div>`;
   if (competenceDetailLoading && !applied && !(detail && detail.error)) return head + '<div class="score-loading"><span class="spinner"></span><span>正在读取该同事的指标明细…</span></div>';
@@ -959,7 +1010,8 @@ function competencePersonView() {
       ${steps ? `<details><summary>本次计算过程</summary><ol class="score-steps">${steps}</ol></details>` : ''}</section>`;
   }).join('');
   return head + `<div class="cv-person-meta">${weakest ? `<p class="hint">最大拉分项：${h(weakest.name.replace(/（.*$/, ''))}，拉低总分 ${((100 - weakest.score) * weakest.weight).toFixed(1)} 分</p>` : ''}
-    ${applied.rank ? `<p>全公司同角色 <b>${applied.rank}</b> / ${applied.total}</p><p>同项目同事 <b>${applied.peer_rank ?? '-'}</b> / ${applied.peer_total}</p>` : ''}</div>
+    ${!applied.custom && applied.rank ? `<p>全公司同角色 <b>${applied.rank}</b> / ${applied.total}</p><p>同项目同事 <b>${applied.peer_rank ?? '-'}</b> / ${applied.peer_total}</p>` : ''}
+    ${applied.custom ? `<p>参考分 = 各指标按最近已出分周期的 μ/σ 基线折算后加权；本期结束后以禅道正式评分为准。</p>` : ''}</div>
     <div class="score-grid">${cards}</div>
     ${applied.total_process ? `<section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(applied.total_process)}</p></details></section>` : ''}`;
 }
@@ -2015,9 +2067,23 @@ async function dispatch(b) {
       await navigate(isAdmin() ? 'overview' : 'home');
       break;
     case 'competence-period':
-      // Changing the period refetches: each period is a separate ZenTao scoring request.
-      if (id === competencePeriod || competenceLoading) break;
-      try { await loadCompetence(id); } catch (error) { competence = {error: error.message}; }
+      // Period type only edits the filter; the user presses 查询 to apply it (same as the score page).
+      if (!id || id === competencePeriod || competenceLoading) break;
+      competencePeriod = id;
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-apply':
+      if (competenceLoading) break;
+      competenceDetail = null;
+      try { await loadCompetence(); } catch (error) { competence = {error: error.message}; }
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-project-open':
+      // Clicking a project name anywhere scopes the whole view to that project and re-reads.
+      if (competenceLoading) break;
+      competenceProject = id ? String(id) : '';
+      competenceDetail = null;
+      try { await loadCompetence(); } catch (error) { competence = {error: error.message}; }
       if (page === 'competence') showCompetence();
       break;
     case 'competence-refresh':
@@ -2305,9 +2371,18 @@ document.addEventListener('change',e=>{
     e.target.value='';
     guarded(()=>upload(files));
   }
-  // Role filter / role focus selects on the capability view.
+  // Filter selects on the capability view: role filters the list immediately; scope (period) and
+  // project only edit the filter, the user presses 查询 to apply them.
   if (e.target.matches && e.target.matches('select[data-action="competence-role"]')) {
     competenceRole = e.target.value;
+    if (page === 'competence') showCompetence();
+  }
+  if (e.target.matches && e.target.matches('select[data-action="competence-scope"]')) {
+    competenceScope = e.target.value;
+    if (page === 'competence') showCompetence();
+  }
+  if (e.target.matches && e.target.matches('select[data-action="competence-project"]')) {
+    competenceProject = e.target.value;
     if (page === 'competence') showCompetence();
   }
 });

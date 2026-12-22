@@ -435,21 +435,29 @@ class ZenTao:
                     for i in range(count or 3)]
         raise ZenTaoError('统计周期无效。')
 
-    def competence(self, period='quarter', trend=4):
+    def competence(self, period='quarter', trend=4, project=None, current_only=False):
         """Company-wide competence data for the admin "capability view".
 
         One call to the scoring endpoint already carries every member of every role
-        together with their seven metric values and scores, so the whole team view
+        together with their metric values and scores, so the whole team view
         (ranking, per-role and per-project breakdowns) is built from that single
         response. ``trend`` adds the previous closed periods so the UI can draw a
         line per metric; each extra period costs one more request.
+
+        ``project`` narrows the query to one project. ``current_only`` asks for the
+        period that is still running (month-to-date etc.); ZenTao has not scored it,
+        so the numbers are read per person from the real-time endpoint and scored
+        locally against the latest baseline (labelled as a reference in the UI).
         """
         today = datetime.now(TZ).date()
+        project = str(project) if project else None
+        if current_only:
+            return self._competence_current(period, today, project)
         candidates = self._period_candidates(period, today, 6)
         current, last_error = None, None
         for period_type, begin, finish in candidates:
             try:
-                current = self._competence_period(period_type, begin, finish)
+                current = self._competence_period(period_type, begin, finish, project=project)
             except ZenTaoError as error:
                 last_error = error
                 continue
@@ -465,7 +473,7 @@ class ZenTao:
             extra = self._period_candidates(period, begin - timedelta(days=1), trend - 1)
             for period_type, start, end in extra:
                 try:
-                    item = self._competence_period(period_type, start, end, light=True)
+                    item = self._competence_period(period_type, start, end, project=project, light=True)
                 except ZenTaoError:
                     item = None
                 if item:
@@ -475,9 +483,9 @@ class ZenTao:
                        dimensions=item['dimension_totals']) for item in reversed(history)]
         points.append(dict(period=current['period'], totals=current['totals'], roles=current['role_totals'],
                            dimensions=current['dimension_totals']))
-        return dict(current, trend=points)
+        return dict({k: v for k, v in current.items() if k != '_internal'}, trend=points)
 
-    def _competence_period(self, period_type, start, end, light=False):
+    def _competence_period(self, period_type, start, end, project=None, light=False):
         """Fetch one closed period for everybody and aggregate it by role, dimension and project."""
         pid = {'Quarter': f'{start.year}-Q0{(start.month - 1) // 3 + 1}',
                'Month': f'{start.year}-M{start.month:02d}', 'Annual': f'{start.year}-A01'}[period_type]
@@ -486,39 +494,66 @@ class ZenTao:
             'dateRange[startDate]': start.strftime('%Y%m%d'), 'dateRange[endDate]': end.strftime('%Y%m%d'),
             'project[level]': 'none', 'type': 'role', 'role': 'all',
         }
+        if project:
+            # Project-scoped query: the site's own link encodes the project this way.
+            payload.update({'type': 'project', 'role': 'All', 'project[level]': 'project',
+                            'project[project][id]': str(project)})
         raw = self.request('/dashboard-ajaxGetMetricData-overallperformancescoreget.html', payload,
-                           referer='/dashboard-team.html', ajax=True, timeout=90)
+                           referer='/dashboard-team.html', timeout=90, ajax=True)
         data = self.json(raw).get('data') or {}
         users = data.get('usersWithProjects') or []
         if not users:
             return None
         role_config = data.get('roleWithUsers') or {}
-        # The response keys metric specs by role; every role shares the same seven fields but
-        # with its own weights and μ/σ. ``roleWithUsers`` is keyed "Role" → {config, users}.
+        # The response keys metric specs by role; every role has its own metric set, weights and
+        # μ/σ (研发/测试/产品 each differ). ``roleWithUsers`` is keyed "Role" → {roleCode, config}.
         specs = {}
         for role, block in role_config.items():
             if isinstance(block, dict) and isinstance(block.get('config'), dict):
-                specs[role] = block['config']
+                specs[str(block.get('roleCode') or role)] = block['config']
         # Fallback: some builds put the config under ``roleConfig``.
         if not specs and isinstance(data.get('roleConfig'), dict):
             specs = {k: v for k, v in data.get('roleConfig').items() if isinstance(v, dict)}
+        # Metric keys across roles (each role has its own set), in the site's config order.
+        metric_keys, metric_meta = [], {}
+        for role, config in specs.items():
+            for key, spec in config.items():
+                if not isinstance(spec, dict):
+                    continue
+                if key not in metric_meta:
+                    metric_keys.append(key)
+                entry = metric_meta.setdefault(key, {'key': key, 'names': {}, 'dimensions': {}, 'roles': {}})
+                name = str(spec.get('DisplayName') or key)
+                dimension = str(spec.get('Dimension') or '')
+                entry['names'][name] = entry['names'].get(name, 0) + 1
+                if dimension:
+                    entry['dimensions'][dimension] = entry['dimensions'].get(dimension, 0) + 1
+                entry['roles'][role] = {'weight': spec.get('Weight', 0), 'name': name, 'dimension': dimension,
+                                        'direction': str(spec.get('Direction') or ''), 'unit': str(spec.get('Unit') or '')}
         people = []
         for user in users:
-            role = str(user.get('role') or user.get('userRole') or '')
+            role = str(user.get('roleCode') or user.get('role') or '')
             metrics_data = user.get('metricsData') or {}
             config = specs.get(role) or {}
             metrics = {}
-            for key in self.SCORE_FIELDS:
+            for key in metric_keys:
+                if key not in config and key not in metrics_data:
+                    continue
                 item = metrics_data.get(key) or {}
                 spec = config.get(key) or {}
                 metrics[key] = {'value': item.get('value'), 'score': item.get('score'),
                                 'weight': spec.get('Weight', 0),
                                 'name': str(spec.get('DisplayName') or item.get('name') or key),
-                                'dimension': str(spec.get('Dimension') or '')}
+                                'dimension': str(spec.get('Dimension') or ''),
+                                'direction': str(spec.get('Direction') or ''),
+                                'unit': str(spec.get('Unit') or ''),
+                                'steps': [{'value': s.get('value'), 'desc': s.get('desc')} for s in item.get('steps') or []],
+                                'process': '' if light else plain_text(item.get('scoreCalculateProcess'))[:600]}
             projects = [str(p.get('projectName') or '') for p in user.get('projects') or []]
             people.append({
                 'account': user.get('userName'), 'name': user.get('realName') or user.get('userName'),
                 'role': role, 'score': user.get('score'), 'metrics': metrics,
+                'total_process': '' if light else plain_text(user.get('totalScoreProcess'))[:1500],
                 'projects': [p for p in projects if p],
                 'project_ids': sorted({str(p.get('projectId')) for p in user.get('projects') or []}),
             })
@@ -527,8 +562,42 @@ class ZenTao:
         people.sort(key=lambda p: (-p['score'], p['name']))
         for index, person in enumerate(people, 1):
             person['rank'] = index
-        # Aggregate by role × dimension: mean of each metric score, plus the mean total.
-        role_totals, dimension_totals = {}, {}
+        role_totals, dimension_totals, project_list = self._competence_aggregate(people, metric_meta)
+        totals = self._competence_totals(people, project_list, role_totals, metric_meta)
+        if light:
+            return {'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
+                    'totals': totals, 'role_totals': role_totals, 'dimension_totals': dimension_totals}
+        # Metric metadata merged across roles: each role has its own display names and dimensions,
+        # so the view needs the union (key → every name/dimension/weight seen, keyed by role).
+        metrics_out = []
+        for key in metric_keys:
+            entry = metric_meta[key]
+            metrics_out.append({'key': key,
+                                'name': max(entry['names'], key=entry['names'].get) if entry['names'] else key,
+                                'dimension': max(entry['dimensions'], key=entry['dimensions'].get) if entry['dimensions'] else '',
+                                'names': sorted(entry['names']), 'dimensions': sorted(entry['dimensions']),
+                                'roles': entry['roles'],
+                                'scored': any(v.get('weight') for v in entry['roles'].values())})
+        projects_of, project_ids_of = {}, {}
+        for person in people:
+            projects_of[person['account']] = person['projects']
+            project_ids_of[person['account']] = person['project_ids']
+        return {'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
+                'people': people, 'projects': project_list, 'totals': totals,
+                'role_totals': role_totals, 'dimension_totals': dimension_totals,
+                'metric_order': metric_keys, 'metrics': metrics_out, 'project_filter': project,
+                '_internal': {'metrics_by_role': {r: {k: {'weight': v.get('Weight', 0),
+                                                          'name': str(v.get('DisplayName') or k),
+                                                          'dimension': str(v.get('Dimension') or ''),
+                                                          'direction': str(v.get('Direction') or '')}
+                                                      for k, v in c.items() if isinstance(v, dict)}
+                                             for r, c in specs.items()},
+                              'metric_meta': metric_meta,
+                              'projects_of': projects_of, 'project_ids_of': project_ids_of}}
+
+    def _competence_aggregate(self, people, metric_meta):
+        """Role × metric means, dimension means and per-project roll-ups for a scored roster."""
+        role_totals = {}
         for person in people:
             bucket = role_totals.setdefault(person['role'] or '未分组', {'count': 0, 'score': 0.0, 'metrics': {}})
             bucket['count'] += 1
@@ -549,66 +618,158 @@ class ZenTao:
             for key, metric in person['metrics'].items():
                 if metric['dimension']:
                     dimension_keys.setdefault(metric['dimension'], set()).add(key)
+        dimension_totals = {}
         for dimension, keys in dimension_keys.items():
             total, count = 0.0, 0
             for person in people:
                 scores = [person['metrics'][key]['score'] for key in keys
-                          if isinstance(person['metrics'][key]['score'], (int, float))
+                          if key in person['metrics'] and isinstance(person['metrics'][key]['score'], (int, float))
                           and person['metrics'][key]['score'] > 0]
                 if scores:
                     total += sum(scores) / len(scores)
                     count += 1
             dimension_totals[dimension] = {'score': round(total / count, 2) if count else None, 'count': count,
                                            'metrics': {key: next((p['metrics'][key]['name'] for p in people
-                                                                  if p['metrics'][key]['name']), key) for key in keys}}
-        # Per-project: the people on it, mean total, and the metric names / current values for the
-        # "项目综合能力" cards. ZenTao's own project cards show one metric per dimension; we
-        # expose the first metric of each dimension with its current value and unit.
+                                                                  if key in p['metrics'] and p['metrics'][key]['name']), key)
+                                                       for key in sorted(keys)}}
+        # Per-project: who is on it, how many, and the mean total score.
         projects = {}
         for person in people:
-            for name in person['projects']:
-                project = projects.setdefault(name, {'name': name, 'count': 0, 'score': 0.0, 'people': []})
+            for name, ident in zip(person['projects'], person['project_ids']):
+                project = projects.setdefault(name, {'id': ident, 'name': name, 'count': 0, 'score': 0.0, 'people': []})
                 project['count'] += 1
                 project['score'] += person['score']
                 project['people'].append(person['account'])
         for project in projects.values():
             project['score'] = round(project['score'] / project['count'], 2)
         project_list = sorted(projects.values(), key=lambda p: (-p['score'], p['name']))
+        return role_totals, dimension_totals, project_list
+
+    @staticmethod
+    def _competence_totals(people, project_list, role_totals, metric_meta):
+        """Headline numbers: averages, grade distribution and AI adoption across roles."""
         totals = {'people': len(people), 'roles': len(role_totals), 'projects': len(project_list),
-                  'score': round(sum(p['score'] for p in people) / len(people), 2),
+                  'score': round(sum(p['score'] for p in people) / len(people), 2) if people else None,
                   'excellent': sum(1 for p in people if p['score'] >= 85),
                   'good': sum(1 for p in people if 75 <= p['score'] < 85),
                   'average': sum(1 for p in people if 60 <= p['score'] < 75),
-                  'poor': sum(1 for p in people if p['score'] < 60),
-                  'ai_users': sum(1 for p in people if (self._number(p['metrics'].get('AIAssistedTaskRate', {}).get('value')) or 0) > 0)}
-        if light:
-            return {'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
-                    'totals': totals, 'role_totals': role_totals, 'dimension_totals': dimension_totals}
-        # Metric metadata merged across roles: each role has its own display names and dimensions
-        # for the same seven keys, so the view needs the union (key → every name/dimension seen).
-        metric_meta = {}
-        for role, config in specs.items():
-            for key in self.SCORE_FIELDS:
-                spec = config.get(key) or {}
-                if not spec:
-                    continue
-                entry = metric_meta.setdefault(key, {'key': key, 'names': {}, 'dimensions': {}})
-                name = str(spec.get('DisplayName') or key)
-                dimension = str(spec.get('Dimension') or '')
-                entry['names'][name] = entry['names'].get(name, 0) + 1
-                if dimension:
-                    entry['dimensions'][dimension] = entry['dimensions'].get(dimension, 0) + 1
-        metrics_out = []
-        for key in self.SCORE_FIELDS:
-            entry = metric_meta.get(key) or {'key': key, 'names': {}, 'dimensions': {}}
-            metrics_out.append({'key': key,
-                                'name': max(entry['names'], key=entry['names'].get) if entry['names'] else key,
-                                'dimension': max(entry['dimensions'], key=entry['dimensions'].get) if entry['dimensions'] else '',
-                                'names': sorted(entry['names']), 'dimensions': sorted(entry['dimensions'])})
-        return {'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat()},
+                  'poor': sum(1 for p in people if p['score'] < 60)}
+        # AI adoption: every role measures it with a different key, so look for any metric whose
+        # key, name or dimension mentions AI and has a positive value.
+        ai_keys = {key for key, entry in metric_meta.items()
+                   if 'AI' in key or 'AI' in ''.join(entry.get('dimensions', {})) or 'AI' in ''.join(entry.get('names', {}))}
+        totals['ai_users'] = sum(1 for p in people if any(
+            (ZenTao._number(p['metrics'].get(key, {}).get('value')) or 0) > 0 for key in ai_keys))
+        return totals
+
+    def _competence_current(self, period, today, project=None):
+        """The still-running period, scored locally because ZenTao only scores closed periods.
+
+        The roster and the μ/σ baseline come from the latest scored period; the metric values
+        come from the per-user real-time endpoint for ``period start → today``, fetched with a
+        small thread pool (781 people take roughly a minute at 5 concurrent requests).
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        closed = None
+        for period_type, begin, finish in self._period_candidates(period, today, 6):
+            try:
+                closed = self._competence_period(period_type, begin, finish, project=project)
+            except ZenTaoError:
+                closed = None
+            if closed:
+                break
+        if not closed:
+            raise ZenTaoError('禅道中还没有已出分的周期，无法计算当前周期的参考分。')
+        start = self._period_candidates(period, today, 1)[0][1]
+        end = today
+        internal = closed.get('_internal') or {}
+        role_of = {p['account']: p['role'] for p in closed['people']}
+        baseline = {}
+        for role in {r for r in role_of.values() if r}:
+            baseline[role] = self._score_baseline(role)
+        accounts = list(role_of)
+        # ``userperformance`` answers for one account; keep the pool small so the site is not flooded.
+        def fetch(account):
+            raw = self.request('/report-ajaxcompetencebuild-userperformance.html',
+                               {'account': account, 'timep[period]': 'Custom',
+                                'timep[startDate]': start.isoformat(), 'timep[endDate]': end.isoformat()},
+                               referer='/report-competence.html', ajax=True, timeout=60)
+            result = self.json(raw)
+            if result.get('result') != 'success':
+                raise ZenTaoError(f'禅道没有返回 {account} 的度量数据。')
+            return account, result
+
+        def safe_fetch(account):
+            try:
+                return fetch(account)
+            except ZenTaoError:
+                return account, None
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            fetched = list(pool.map(safe_fetch, accounts))
+
+        def build(account, result):
+            if not result:
+                return None
+            role = role_of.get(account) or ''
+            current_block = ((result.get('data') or {}).get('current') or {})
+            info = current_block.get('UserInfo') or {}
+            data = {m.get('field'): m for m in current_block.get('MetricsData') or [] if isinstance(m, dict)}
+            if not data:
+                return None
+            spec = {m.get('FieldName'): m for m in current_block.get('MetricsConfig') or [] if isinstance(m, dict)}
+            role_spec = internal.get('metrics_by_role', {}).get(role) or {}
+            base = baseline.get(role) or {}
+            metrics = {}
+            for key, item in data.items():
+                cfg = spec.get(key) or {}
+                rspec = role_spec.get(key) or {}
+                number = self._number(item.get('value'))
+                score, z = None, None
+                mu, sigma = base.get(key, {}).get('mu'), base.get(key, {}).get('sigma')
+                direction = str(rspec.get('direction') or cfg.get('Direction') or 'Positive')
+                if number is not None and mu is not None and sigma:
+                    score = self.zscore(number, mu, sigma, direction == 'Negative')
+                    z = round((number - mu) / sigma, 4)
+                    if direction == 'Negative':
+                        z = -z
+                metrics[key] = {'value': item.get('value'), 'score': round(score, 2) if score is not None else None,
+                                'weight': rspec.get('weight', cfg.get('Weight', 0)),
+                                'name': str(rspec.get('name') or cfg.get('DisplayName') or key),
+                                'dimension': str(rspec.get('dimension') or cfg.get('Dimension') or ''),
+                                'direction': direction, 'unit': str(cfg.get('Unit') or ''),
+                                'steps': [{'value': s.get('value'), 'desc': s.get('desc')} for s in item.get('steps') or []],
+                                'process': ''}
+            weighted = [m['score'] * m['weight'] for m in metrics.values()
+                        if isinstance(m['score'], (int, float)) and m['weight']]
+            if not weighted:
+                return None
+            total = sum(weighted) / sum(m['weight'] for m in metrics.values()
+                                       if isinstance(m['score'], (int, float)) and m['weight'])
+            return {'account': account, 'name': str(info.get('RealName') or account),
+                    'role': role, 'score': round(total, 2), 'metrics': metrics, 'total_process': '',
+                    'projects': list(internal.get('projects_of', {}).get(account) or []),
+                    'project_ids': list(internal.get('project_ids_of', {}).get(account) or [])}
+
+        people = [p for p in (build(a, r) for a, r in fetched) if p]
+        people.sort(key=lambda p: (-p['score'], p['name']))
+        for index, person in enumerate(people, 1):
+            person['rank'] = index
+        # Reuse the same aggregation as the closed-period path.
+        metric_meta = internal.get('metric_meta') or {}
+        role_totals, dimension_totals, project_list = self._competence_aggregate(people, metric_meta)
+        totals = self._competence_totals(people, project_list, role_totals, metric_meta)
+        period_type = {'month': 'Month', 'quarter': 'Quarter', 'year': 'Annual'}[period]
+        pid = {'Quarter': f'{start.year}-Q0{(start.month - 1) // 3 + 1}',
+               'Month': f'{start.year}-M{start.month:02d}', 'Annual': f'{start.year}-A01'}[period_type]
+        return {'period': {'type': period_type, 'id': pid, 'start': start.isoformat(), 'end': end.isoformat(),
+                           'partial': True},
                 'people': people, 'projects': project_list, 'totals': totals,
                 'role_totals': role_totals, 'dimension_totals': dimension_totals,
-                'metric_order': list(self.SCORE_FIELDS), 'metrics': metrics_out}
+                'metric_order': [m['key'] for m in closed['metrics']], 'metrics': closed['metrics'],
+                'project_filter': project, 'custom': True,
+                'baseline_period': closed['period']}
 
     def _score_period(self, role, period_type, start, end, account=None):
         """Score one closed period for ``account`` (default: self) and return the roster too."""
