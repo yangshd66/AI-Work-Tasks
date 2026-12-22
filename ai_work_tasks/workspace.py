@@ -658,6 +658,14 @@ class Workspace:
     def action(self, name, body, *, staged=None):
         if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores'):
             return connections.action(self.root, name, body)
+        if name == 'zentao-competence':
+            # Company-wide data: admin only, checked here so the handler itself stays read-only.
+            local = self.read()
+            if local['role'] != 'admin' or body.get('role') != 'admin':
+                raise FileExistsError('仅管理员可查看能力视图。')
+            if not connections.settings(self.root).get('zentao_ready'):
+                raise ValueError('尚未连接禅道，请先在「公司设置」保存禅道连接。')
+            return connections.action(self.root, name, body)
         if name == 'stop':
             self.runs.cancel(field(body, 'id', 40))
             return {}

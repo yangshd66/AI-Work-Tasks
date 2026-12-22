@@ -1,5 +1,6 @@
 """Exercise the local workspace with temporary files and a loopback-only ZenTao."""
 from contextlib import contextmanager
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -16,7 +17,7 @@ from urllib.request import Request, urlopen
 from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
-from ai_work_tasks.runtime import now
+from ai_work_tasks.runtime import TZ, now
 from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
 
@@ -561,6 +562,95 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         self.assertEqual(job['state'],'finished')
         self.assertEqual(job['result'],'用例一')
         self.assertNotIn('用例一',self.ws.path.read_text(encoding='utf-8'))
+
+    def _competence_fixture(self):
+        """Two roles, three people, two projects: the shape ZenTao's scoring endpoint returns."""
+        def metric(value, score):
+            return dict(value=value, score=score, scoreStatus='scored')
+        config = {'Development': {'TaskCompletionPerUnitTime': {'Weight': .3, 'Dimension': '效率与产出', 'DisplayName': '单位时间任务完成率'},
+                                 'TaskOnTimeCompletionRate': {'Weight': .2, 'Dimension': '效率与产出', 'DisplayName': '任务按时完成率'},
+                                 'CodingDefectRate': {'Weight': .3, 'Dimension': '质量', 'DisplayName': '代码缺陷密度', 'Direction': 'Negative'},
+                                 'AIAssistedTaskRate': {'Weight': .2, 'Dimension': 'AI应用', 'DisplayName': 'AI辅助任务率'}},
+                  'Test': {'BugNonOneTimeResolutionRate': {'Weight': 1, 'Dimension': '质量', 'DisplayName': 'Bug非一次性解决率'}}}
+        users = [
+            dict(userName='alice', realName='甲', role='Development', score=92.4, projects=[{'projectId': 3, 'projectName': 'HPCNET'}],
+                 metricsData={'TaskCompletionPerUnitTime': metric('1.2', 95), 'TaskOnTimeCompletionRate': metric('98%', 90),
+                              'CodingDefectRate': metric('0.1', 93), 'AIAssistedTaskRate': metric('40%', 91)}),
+            dict(userName='bob', realName='乙', role='Development', score=75.0, projects=[{'projectId': 3, 'projectName': 'HPCNET'}, {'projectId': 9, 'projectName': 'EFILE'}],
+                 metricsData={'TaskCompletionPerUnitTime': metric('0.8', 78), 'TaskOnTimeCompletionRate': metric('80%', 72),
+                              'CodingDefectRate': metric('0.4', 74), 'AIAssistedTaskRate': metric(0, 76)}),
+            dict(userName='carol', realName='丙', role='Test', score=61.5, projects=[{'projectId': 9, 'projectName': 'EFILE'}],
+                 metricsData={'BugNonOneTimeResolutionRate': metric('5%', 61.5)}),
+            dict(userName='dave', realName='丁', role='Development', score=None, projects=[], metricsData={}),  # unscored: dropped
+        ]
+        return dict(usersWithProjects=users, roleWithUsers={role: {'config': cfg} for role, cfg in config.items()})
+
+    def test_competence_view_aggregates_roles_dimensions_and_projects(self):
+        from ai_work_tasks.zentao_tasks import ZenTao
+        client = ZenTao.__new__(ZenTao)
+        client.account = 'admin'
+        replies = []
+
+        def request(path, data=None, **kwargs):
+            replies.append(data)
+            period = data['dateRange[periodId]']
+            # Only the current quarter has data; older ones return nothing (trend falls back gracefully).
+            users = self._competence_fixture()['usersWithProjects'] if period == '2026-Q01' else []
+            roles = self._competence_fixture()['roleWithUsers'] if period == '2026-Q01' else {}
+            return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
+        client.request = request
+        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+            clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
+            result = client.competence(period='quarter', trend=2)
+        people = {p['account']: p for p in result['people']}
+        self.assertEqual(set(people), {'alice', 'bob', 'carol'})          # unscored people are dropped
+        self.assertEqual([p['account'] for p in result['people']], ['alice', 'bob', 'carol'])
+        self.assertEqual([p['rank'] for p in result['people']], [1, 2, 3])
+        self.assertEqual(people['bob']['projects'], ['HPCNET', 'EFILE'])
+        # Role means: Development = (92.4 + 75.0) / 2, Test = 61.5.
+        self.assertEqual(result['role_totals']['Development']['score'], 83.7)
+        self.assertEqual(result['role_totals']['Development']['count'], 2)
+        self.assertAlmostEqual(result['role_totals']['Development']['metrics']['TaskCompletionPerUnitTime']['score'], 86.5)
+        # Dimension mean is per person first, then averaged: alice = (95+90)/2 = 92.5, bob = 75 → 83.75.
+        self.assertAlmostEqual(result['dimension_totals']['效率与产出']['score'], 83.75)
+        self.assertEqual(result['dimension_totals']['AI应用']['count'], 2)  # carol has no AI metric
+        # Project totals and ordering.
+        projects = {p['name']: p for p in result['projects']}
+        self.assertEqual(projects['HPCNET']['count'], 2)
+        self.assertEqual(projects['HPCNET']['score'], 83.7)
+        self.assertEqual([p['name'] for p in result['projects']], ['HPCNET', 'EFILE'])
+        # Company totals and grade buckets.
+        totals = result['totals']
+        self.assertEqual((totals['people'], totals['excellent'], totals['good'], totals['average'], totals['poor']), (3, 1, 1, 1, 0))
+        self.assertAlmostEqual(totals['score'], 76.3)
+        self.assertEqual(totals['ai_users'], 1)                           # bob's AI value is 0 → not a user
+        self.assertEqual(result['period']['id'], '2026-Q01')
+        # Trend = current period only, because older periods returned no users.
+        self.assertEqual(len(result['trend']), 1)
+        self.assertEqual(result['trend'][0]['period']['id'], '2026-Q01')
+        # One request for the current period, then (trend - 1) for the older ones.
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0]['type'], 'role')
+        self.assertEqual(replies[0]['role'], 'all')
+
+    def test_competence_action_is_admin_only_and_validates_input(self):
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            client.return_value.competence.return_value = {'people': []}
+            with self.assertRaisesRegex(FileExistsError, '仅管理员'):
+                self.call('zentao-competence')
+            self.switch('admin')
+            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+                settings.return_value = {'zentao_ready': False}
+                with self.assertRaisesRegex(ValueError, '尚未连接禅道'):
+                    self.call('zentao-competence')
+                settings.return_value = {'zentao_ready': True}
+                with self.assertRaisesRegex(ValueError, '统计周期'):
+                    self.call('zentao-competence', period='custom')
+                with self.assertRaisesRegex(ValueError, '趋势周期数'):
+                    self.call('zentao-competence', trend=20)
+                result = self.call('zentao-competence', period='month', trend=0)
+            self.assertEqual(result, {'people': []})
+            client.return_value.competence.assert_called_with(period='month', trend=0)
 
 
 if __name__ == '__main__':

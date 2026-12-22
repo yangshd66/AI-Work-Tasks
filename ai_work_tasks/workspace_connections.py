@@ -246,6 +246,19 @@ def action(root, name, body):
         if period == 'custom' and not (start and end):
             raise ValueError('请选择开始和结束日期。')
         return ZenTao(root).scores(role=role, period=period, account=account or None, start=start, end=end)
+    if name == 'zentao-competence':
+        # Read-only: company-wide competence data for the admin capability view. One request to the
+        # scoring endpoint carries everybody; ``trend`` adds that many earlier periods (0 = none).
+        period = str(body.get('period') or 'quarter')
+        if period not in ('month', 'quarter', 'year'):
+            raise ValueError('统计周期无效。')
+        try:
+            trend = int(body.get('trend', 4))
+        except (TypeError, ValueError):
+            raise ValueError('趋势周期数无效。') from None
+        if not 0 <= trend <= 8:
+            raise ValueError('趋势周期数应在 0 到 8 之间。')
+        return ZenTao(root).competence(period=period, trend=trend)
     if name != 'sync':
         raise ValueError('未知连接操作。')
     return sync(root, workday(body.get('date')), body.get('links'))
