@@ -458,6 +458,30 @@ dialog.drawer #dialog-body [data-side] { padding:16px 20px 18px; gap:14px; borde
 .task-label.label-dev { background:color-mix(in srgb,var(--role-dev) 14%,transparent); color:var(--role-dev); font-weight:600 }
 .task-label.label-bug { background:var(--danger-surface); color:var(--danger); font-weight:600 }
 .task-label.label-optimize { background:color-mix(in srgb,var(--role-ui) 14%,transparent); color:var(--role-ui); font-weight:600 }
+/* Bug-fix tab: the Bug card, the four-step bar, the current step and the records. */
+.bug-card { background:var(--canvas); padding:16px 18px; border:1px solid var(--line); border-left:3px solid var(--danger); border-radius:10px }
+.bug-card h3 { margin:0; font-size:var(--fs-body) }
+.bug-id { display:inline-block; margin-right:8px; padding:1px 8px; border-radius:6px; background:var(--danger-surface); color:var(--danger); font-size:12px; font-weight:700; vertical-align:middle }
+.bug-facts { margin-top:4px }
+.bug-facts .fact { display:inline-flex; align-items:center; gap:5px; padding:2px 9px; border-radius:999px; background:var(--chip); color:var(--ink-2) }
+.bug-facts .fact small { color:var(--muted); font-size:11px }
+.bug-card .source p { max-height:220px; overflow:auto }
+.bug-steps { display:grid; gap:12px; margin-top:4px }
+.bug-step-bar { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:0; padding:0; list-style:none }
+.bug-step { display:grid; justify-items:center; gap:6px; padding:10px 6px; border:1px solid var(--line); border-radius:10px; color:var(--muted); font-size:var(--fs-caption); text-align:center; transition:border-color .15s,background .15s,color .15s }
+.bug-step i { display:grid; place-items:center; width:26px; height:26px; border-radius:50%; border:1px solid var(--line-strong); font-style:normal; font-size:12px; font-weight:700; background:var(--card) }
+.bug-step.current { border-color:var(--danger); background:var(--danger-surface); color:var(--danger) }
+.bug-step.current i { border-color:var(--danger); background:var(--danger); color:#fff }
+.bug-step.done { border-color:color-mix(in srgb,var(--role-dev) 50%,transparent); color:var(--role-dev) }
+.bug-step.done i { border-color:var(--role-dev); background:var(--role-dev); color:#fff }
+.bug-step-hint { text-align:center }
+.bug-current { background:var(--card); padding:14px 16px; border:1px solid var(--line); border-radius:10px }
+.bug-current pre { max-height:36vh }
+.bug-record pre { max-height:26vh; font-size:var(--fs-caption) }
+.bug-record code { padding:1px 6px; border-radius:5px; background:var(--chip); font-size:var(--fs-caption) }
+.bug-tag { display:inline-flex; align-items:center; padding:2px 9px; border-radius:999px; background:var(--danger-surface); color:var(--danger); font-size:12px; font-weight:600; text-decoration:none }
+a.bug-tag:hover { border-color:var(--danger) }
+@media (max-width:640px) { .bug-step-bar { grid-template-columns:repeat(2,minmax(0,1fr)) } }
 #inherited-story:empty { display:none }
 #inherited-story summary { margin:0 }
 #inherited-story p { max-height:180px; overflow:auto }

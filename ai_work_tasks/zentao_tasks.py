@@ -106,6 +106,27 @@ def task_id(value, root=None):
     raise ValueError('请输入已配置禅道站点的任务详情链接或任务 ID。')
 
 
+def bug_id(value, root=None):
+    """Accept a Bug id or a bug detail link on the configured ZenTao site (``bug-view-123.html``)."""
+    value = value.strip()
+    if re.fullmatch(r'[1-9]\d{0,9}', value):
+        return value
+    url = urlsplit(value)
+    settings = configuration(root)
+    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
+    if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
+            and not url.username and not url.password):
+        route = re.fullmatch(r'/bug-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
+        if route:
+            return route[1]
+        query = parse_qs(url.query)
+        if url.path in ('/', '/index.php') and query.get('m') == ['bug'] and query.get('f') == ['view']:
+            key = (query.get('bugID') or query.get('bugid') or [''])[0]
+            if re.fullmatch(r'[1-9]\d{0,9}', key):
+                return key
+    raise ValueError('请输入已配置禅道站点的 Bug 详情链接或 Bug ID。')
+
+
 def work_hours_text(value):
     return format(value, '.2f').rstrip('0').rstrip('.')
 
@@ -358,6 +379,91 @@ class ZenTao:
         if not ident:
             raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
         return ident.group(1)
+
+    # ---- bugs -------------------------------------------------------------------
+    # Severity / priority / status as ZenTao names them; kept as short Chinese so the task card
+    # and the AI prompt read naturally without a lookup table on the other side.
+    BUG_SEVERITY = {'1': '致命', '2': '严重', '3': '一般', '4': '轻微'}
+    BUG_PRI = {'1': 'P1', '2': 'P2', '3': 'P3', '4': 'P4'}
+    BUG_STATUS = {'active': '激活', 'resolved': '已解决', 'closed': '已关闭', 'notrepro': '无法重现'}
+
+    def bug_fields(self, bug, users, product):
+        key = str(bug['id'])
+        result = {
+            'id': key,
+            'url': f'{self.base}/bug-view-{key}.html',
+            'title': plain_text(bug.get('title'))[:500],
+            'steps': plain_text(bug.get('steps'))[:12000],
+            'severity': self.BUG_SEVERITY.get(str(bug.get('severity')), str(bug.get('severity') or '')),
+            'pri': self.BUG_PRI.get(str(bug.get('pri')), str(bug.get('pri') or '')),
+            'status': self.BUG_STATUS.get(str(bug.get('status')), str(bug.get('status') or '')),
+            'raw_status': str(bug.get('status') or ''),
+            'resolution': str(bug.get('resolution') or ''),
+            'opened_by': users.get(str(bug.get('openedBy')), str(bug.get('openedBy') or '')),
+            'assigned_to': users.get(str(bug.get('assignedTo')), str(bug.get('assignedTo') or '')),
+            'opened_at': str(bug.get('openedDate') or '')[:10],
+            'product': str((product or {}).get('name') or ''),
+            'module': str(bug.get('moduleTitle') or (bug.get('module') if isinstance(bug.get('module'), str) else '')),
+            'os': str(bug.get('os') or ''), 'browser': str(bug.get('browser') or ''),
+        }
+        return result
+
+    def bug_details(self, key):
+        """Read one Bug: title, reproduction steps, severity, status and who is involved."""
+        data = self.view(f'/bug-view-{key}.json')
+        bug = data.get('bug') or {}
+        if str(bug.get('id')) != key or str(bug.get('deleted')) == '1':
+            raise ZenTaoError(f'找不到 Bug #{key}。')
+        users = data.get('users') or {}
+        product = data.get('product') or {}
+        result = self.bug_fields(bug, users, product)
+        # Reproduction steps often link to screenshots or a build; keep them as upstream links.
+        parser = PlainText()
+        parser.feed(str(bug.get('steps') or ''))
+        links = []
+        for value in parser.links:
+            if not value or len(value) > 3000 or value.startswith('#') or len(links) >= 24:
+                continue
+            try:
+                link = urljoin(self.base, value.strip())
+                parsed = urlsplit(link)
+                if parsed.scheme in ('http', 'https') and parsed.hostname and not parsed.username \
+                        and not parsed.password and link not in links:
+                    links.append(link)
+            except ValueError:
+                continue
+        result['upstream_links'] = links
+        # The latest history entries help the AI see what has already been tried.
+        actions = data.get('actions')
+        if isinstance(actions, dict):
+            actions = list(actions.values())
+        result['history'] = [
+            {'who': users.get(str(a.get('actor')), str(a.get('actor') or '')), 'action': str(a.get('action') or ''),
+             'when': str(a.get('date') or '')[:16], 'note': plain_text(a.get('comment'))[:500]}
+            for a in (actions or []) if isinstance(a, dict)][-20:]
+        return result
+
+    def bug_resolve(self, key, row):
+        """Mark a Bug resolved with a comment. ``row`` carries resolution / resolvedBuild / comment / assignedTo."""
+        path = f'/bug-resolve-{key}.html?onlybody=yes'
+        form = self.request(path)
+        if not re.search(r'''name=['"]resolution['"]''', form):
+            raise Rejected(f'Bug #{key} 的解决表单不可用，请核对 Bug 状态和权限。')
+        payload = {
+            'resolution': row.get('resolution') or 'fixed',
+            'resolvedBuild': row.get('resolvedBuild') or 'trunk',
+            'assignedTo': row.get('assignedTo') or '',
+            'comment': row.get('comment') or '',
+        }
+        result = self.request(path, payload, referer=path, ajax=True)
+        if result.lstrip().startswith('{'):
+            try:
+                reply = self.json(result)
+            except ZenTaoError:
+                reply = {}
+            if reply.get('result') == 'fail':
+                raise Rejected(reply.get('message') or '禅道拒绝了 Bug 解决请求，请核对解决版本和备注。')
+        return path
 
     # ---- competence score -------------------------------------------------------
     # Same request the team dashboard sends. Period ids follow the site's own

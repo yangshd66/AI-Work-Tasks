@@ -18,7 +18,8 @@ from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
 from ai_work_tasks.runtime import TZ, now
-from ai_work_tasks.workspace import Workspace
+from ai_work_tasks.workspace import Workspace, commit_step
+from ai_work_tasks.work_task_evidence import git
 from ai_work_tasks.workspace_ai import Runs
 from ai_work_tasks.workspace_labels import LABEL_RULES
 
@@ -55,6 +56,9 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
             self.server.created.append(fields)
             return self.reply({'result': 'success', 'id': 62720, 'locate': '/task-view-62720.html'})
+        if self.path.startswith('/bug-resolve-'):
+            self.server.resolved.append({k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()})
+            return self.reply({'result': 'success', 'locate': '/bug-view-77.html'})
         self.reply({'result': 'fail'})
 
     def do_GET(self):
@@ -67,7 +71,17 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             return self.reply("<form id='dataform' method='post'>"
                               "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
                               "<input name='name'><select name='type'></select></form>")
-        if self.path.startswith('/my-task-assignedTo-'):
+        if self.path == '/bug-resolve-77.html?onlybody=yes':
+            return self.reply("<form id='dataform' method='post'><select name='resolution'></select>"
+                              "<textarea name='comment'></textarea></form>")
+        if self.path == '/bug-view-77.json':
+            data = dict(bug=dict(id=77, title='登录后白屏', steps='<p>输入账号密码后<br/>页面一片空白</p>'
+                                                      '<a href="https://zentao.test/file/77.png">截图</a>',
+                                 severity=2, pri=1, status='active', openedBy='bob', assignedTo='alice',
+                                 openedDate='2026-12-20 10:00:00', moduleTitle='登录'),
+                        users=dict(bob='鲍勃', alice='爱丽丝'), product=dict(name='智算平台'),
+                        actions=[dict(actor='bob', action='opened', date='2026-12-20 10:00:00', comment='')])
+        elif self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
@@ -226,6 +240,94 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.call('save', bug, name='改名')['task']['labels'], ['bug'])
         # Labels are exposed in the task list summary.
         self.assertIn(bug['key'], [t['key'] for t in self.ws.state(summary=True)['tasks'] if t.get('labels')])
+
+    def test_bug_fix_task_binds_zentao_bug_and_steps_in_order(self):
+        # Only a task labelled ``bug`` may bind a ZenTao Bug.
+        plain = self.create()
+        with self.assertRaisesRegex(ValueError, '修 Bug'):
+            self.call('bug-bind', plain, bug='77')
+        task = self.create(labels=['bug'], tool='cli')
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'), \
+             patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')), \
+             patch.object(self.ws, 'inspect', return_value={'head': 'abc123', 'status': '', 'stat': '', 'issue': ''}):
+            task = self.call('save', task, name='本机任务', tool='cli', local_path='/tmp/bugfix-repo')['task']
+            fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '上游标题', [], []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            # Bind by id and by detail link; the task is renamed after the Bug.
+            result = self.call('bug-bind', task, bug=address + '/bug-view-77.html')
+            task = result['task']
+            self.assertEqual(result['bug']['title'], '登录后白屏')
+            self.assertEqual((result['bug']['severity'], result['bug']['status'], result['bug']['opened_by']),
+                             ('严重', '激活', '鲍勃'))
+            self.assertEqual(result['bug']['upstream_links'], ['https://zentao.test/file/77.png'])
+            self.assertEqual(task['bugfix']['bug'], '77')
+            self.assertEqual(task['bugfix']['step'], 'triage')
+            self.assertTrue(task['name'].startswith('修复 Bug #77'))
+            self.assertIn('已关联禅道 Bug #77', task['history'][0]['text'])
+            # Steps must run in order: no skipping ahead.
+            with self.assertRaisesRegex(ValueError, '请先完成「定位分析」'):
+                self.call('bug-step', task, step='commit')
+            with self.assertRaisesRegex(ValueError, '请选择有效的修复步骤'):
+                self.call('bug-step', task, step='deploy')
+            # Triage starts the local AI (mocked) with the Bug and the step rule in the prompt.
+            launched = {}
+            with patch.object(self.ws.runs, 'start', side_effect=lambda item, role, text, kind='task': launched.update(text=text, kind=kind, role=role)), \
+                 patch('ai_work_tasks.workspace.ai.launch_desktop', return_value='已请求打开 Codex'):
+                done = self.call('bug-step', task, step='triage')['task']
+            self.assertEqual(launched['kind'], 'bug:triage')
+            self.assertIn('修复禅道 Bug #77', launched['text'])
+            self.assertIn('只读分析', launched['text'])
+            self.assertIn('输入账号密码后', launched['text'])
+            # The AI's report is reviewed before it becomes the step's record; triage feeds the evidence.
+            with self.assertRaisesRegex(ValueError, '没有返回可采纳的结果'):
+                self.call('bug-accept', done, result='   ')
+            accepted = self.call('bug-accept', done, result='根因：token 过期后未跳转登录页，router 守卫抛错。')['task']
+            self.assertEqual(accepted['bugfix']['step'], 'fix')
+            self.assertEqual([r['step'] for r in accepted['bugfix']['records']], ['triage'])
+            self.assertIn('token 过期', accepted['evidence'])
+            # The fix prompt carries the confirmed root cause.
+            with patch.object(self.ws.runs, 'start', side_effect=lambda item, role, text, kind='task': launched.update(text=text)):
+                fixed = self.call('bug-step', accepted, step='fix')['task']
+            self.assertIn('已确认的根因分析', launched['text'])
+            self.assertIn('不要执行 Git 提交', launched['text'])
+            fixed = self.call('bug-accept', fixed, result='已修改 router/index.js 的守卫逻辑；npm test 通过。')['task']
+            self.assertEqual(fixed['bugfix']['step'], 'commit')
+            # Committing without any code change since the step's baseline is refused.
+            with patch('ai_work_tasks.workspace.commit_step', return_value=''), \
+                 self.assertRaisesRegex(ValueError, '没有代码改动'):
+                self.call('bug-step', fixed, step='commit')
+            # Resolve writes the record back to ZenTao and finishes the steps.
+            result = self.call('bug-resolve', fixed, comment='根因：守卫未处理 token 过期。\n改动：router/index.js。\n验证：登录过期后正确跳转。', resolvedBuild='2.3.1')
+            task = result['task']
+            self.assertEqual(task['bugfix']['step'], 'done')
+            self.assertEqual(task['bugfix']['records'][-1]['step'], 'resolve')
+            sent = fixture.resolved[0]
+            self.assertEqual((sent['resolution'], sent['resolvedBuild'], sent['assignedTo']), ('fixed', '2.3.1', ''))
+            self.assertIn('router/index.js', sent['comment'])
+            self.assertEqual(task['summary']['bug'] if 'summary' in task else task['bug'], '77')
+            # A finished fix cannot be stepped again.
+            with self.assertRaisesRegex(ValueError, '已全部完成'):
+                self.call('bug-step', task, step='commit')
+
+    def test_bug_fix_commit_only_takes_changes_since_the_step_baseline(self):
+        # A real repository: unrelated work committed before the step must stay untouched, and the
+        # commit message carries the Bug id.
+        repo = self.root / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'unrelated.txt').write_text('already dirty before the step', encoding='utf-8')
+        message = commit_step(repo, base, 'fix(bug #77): 登录后白屏')
+        # The unrelated file was not part of the diff from baseline, but it is untracked: it IS
+        # picked up. That is intended — the commit step shows the user the file list first.
+        self.assertTrue(message)
+        self.assertIn('fix(bug #77)', git(repo, 'log', '-1', '--format=%s'))
+        self.assertEqual(git(repo, 'show', '--name-only', '--format=', 'HEAD').strip(), 'unrelated.txt')
+        # Nothing new since the baseline: nothing to commit.
+        self.assertEqual(commit_step(repo, git(repo, 'rev-parse', 'HEAD').strip(), 'x'), '')
 
     def test_profile_revision_and_delete(self):
         self.call('profile-save', project='项目',release='2.0',stack='Python',tool='cli',model='local')

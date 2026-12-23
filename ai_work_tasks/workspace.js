@@ -1134,7 +1134,7 @@ function refreshList() {
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
   node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}" type="button" data-action="detail" ${data(t.key)}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}</div>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}</div>
     <strong>${h(t.name)}</strong>
     ${hoursCell(t)}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
@@ -1281,6 +1281,79 @@ function caseRow(c={}) {
     ${mini('remove-case','移除用例','close')}</div>
     <textarea rows="1" maxlength="2000" aria-label="实际结果" class="actual" placeholder="记录实际结果或复现步骤">${h(c.actual)}</textarea></div>`;
 }
+/* Bug-fix tab: the ZenTao Bug, the four steps in order, the current step's action and every record. */
+const BUG_STEP_DONE = {triage:'已定位', fix:'已修复', commit:'已提交', resolve:'已回写'};
+function bugfixPanel(t) {
+  const fx = t.bugfix || {bug:'', step:'triage', records:[]};
+  const bug = fx.detail || {};
+  const steps = t.bug_steps || [];
+  const done = t.bug_step_done || 0;
+  const current = steps[done] || null;
+  const run = state.runs.find(r => r.task === t.key && r.kind === 'bug:' + (current?.id || ''));
+  return `${bugCard(fx, bug)}
+    <section class="bug-steps" aria-label="修复步骤"><ol class="bug-step-bar">${steps.map((s, i) => {
+      const state = i < done ? 'done' : i === done ? 'current' : 'todo';
+      return `<li class="bug-step ${state}" title="${h(s.hint)}"><i>${i < done ? '✓' : i + 1}</i><span>${h(s.name)}</span></li>`;
+    }).join('')}</ol>
+    ${current ? `<p class="hint bug-step-hint">${h(current.hint)}</p>` : '<p class="hint">这个 Bug 的修复步骤已全部完成。</p>'}</section>
+    ${current ? currentStepCard(t, current, run) : ''}
+    <section class="stack small-gap"><h3>处理记录</h3>
+      ${fx.records.length ? fx.records.map(recordCard).join('') : '<p class="hint">每个步骤完成后，记录会保留在这里，并随「回写禅道」一起写进 Bug 备注。</p>'}</section>`;
+}
+function bugCard(fx, bug) {
+  if (!fx.bug) return `<section class="stack small-gap"><h3>禅道 Bug</h3>
+    <div class="inline">${input('bug','Bug 编号或详情链接','','粘贴 bug-view-123.html 链接或编号','maxlength="2000"')}
+      ${button('bug-bind','读取 Bug','link','primary')}</div>
+    <p class="hint">读取后会把标题、复现步骤、严重程度和处理动态带进来，后续步骤按这个 Bug 进行。</p></section>`;
+  const facts = [['严重程度', bug.severity], ['优先级', bug.pri], ['状态', bug.status], ['产品', bug.product],
+                 ['模块', bug.module], ['创建人', bug.opened_by], ['创建日期', bug.opened_at]].filter(([, v]) => v);
+  return `<section class="bug-card stack small-gap"><div class="between">
+      <h3><span class="bug-id">Bug #${h(fx.bug)}</span> ${h(bug.title || '')}</h3>
+      <span class="actions">${bug.url ? `<a class="button text" href="${h(bug.url)}" target="_blank" rel="noopener">${icon('link')} 禅道</a>` : ''}
+        ${button('bug-rebind','换一个 Bug','pen','text')}</span></div>
+    <div class="task-facts bug-facts">${facts.map(([k, v]) => `<span class="fact"><small>${h(k)}</small>${h(v)}</span>`).join('')}</div>
+    ${bug.steps ? `<details class="source" open><summary>复现步骤</summary><p>${h(bug.steps)}</p></details>` : ''}
+    ${(bug.upstream_links || []).length ? `<p class="hint">相关：${bug.upstream_links.map(l => `<a href="${h(l)}" target="_blank" rel="noopener">${h(l.replace(/^https?:\/\//, '').slice(0, 48))}</a>`).join(' · ')}</p>` : ''}
+    ${(bug.history || []).length ? `<details class="source"><summary>禅道处理动态 · ${bug.history.length}</summary>
+      ${bug.history.map(e => `<p><small>${h(e.when)} ${h(e.who)} ${h(e.action)}</small>${e.note ? `<br>${h(e.note)}` : ''}</p>`).join('')}</details>` : ''}
+    <div id="bug-rebind-row" hidden>${input('bug','新的 Bug 编号或链接','','粘贴 bug-view-123.html 链接或编号','maxlength="2000"')}
+      ${button('bug-bind','读取','check','primary')}</div></section>`;
+}
+function currentStepCard(t, step, run) {
+  const running = run?.state === 'running';
+  const primary = step.ai
+    ? button('bug-step', running ? `AI 正在${step.name}` : `运行 AI · ${step.name}`, 'ai', 'primary', `${data(step.id)}${running ? ' disabled' : ''}`)
+    : step.id === 'commit'
+      ? button('bug-step', '提交本步改动', 'check', 'primary', data('commit'))
+      : button('bug-resolve', '回写禅道并标记已解决', 'external', 'primary');
+  return `<section class="bug-current stack small-gap" data-step="${h(step.id)}">
+    <div class="between"><strong>当前步骤 · ${h(step.name)}</strong>
+      ${running ? button('stop','停止运行','','',data(run.id)) : ''}</div>
+    ${step.ai ? `<div id="report">${runReport(task)}</div>` : ''}
+    ${step.id === 'resolve' ? resolveForm(t) : ''}
+    ${step.id === 'commit' ? commitHint(t) : ''}
+    <div class="between"><span class="actions">${primary}${step.ai && run?.state === 'finished' ? button('bug-accept', `采纳为「${step.name}」记录`, 'enter') : ''}</span>
+      <small>${h(step.hint)}</small></div></section>`;
+}
+function commitHint(t) {
+  const proof = t.inspection;
+  return proof ? `<div class="source"><strong>将提交自「修复代码」以来的改动</strong>
+    <pre>${h([proof.status, proof.stat].filter(Boolean).join('\n') || '未发现代码变更')}</pre></div>` :
+    '<p class="hint">提交前会先检查本地改动。提交信息格式：fix(bug #编号): 标题。AI 不会自己执行 Git 提交。</p>';
+}
+function resolveForm(t) {
+  const commits = (t.bugfix?.records || []).filter(r => r.commit).map(r => r.commit);
+  return `<div class="stack small-gap">${area('bug_comment','处理记录（写入禅道备注）','',
+      '根因、改动文件、验证步骤。留空则只写提交记录。', 5, 6000)}
+    <div class="grid">${input('bug_build','解决版本','trunk','如 trunk / 2.3.1','maxlength="100"')}
+      ${select('bug_resolution','解决方案',{fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'},'fixed')}</div>
+    ${commits.length ? `<p class="hint">将附带提交记录：${commits.map(h).join('、')}</p>` : ''}</div>`;
+}
+function recordCard(r) {
+  const names = {triage:'定位分析', fix:'修复代码', commit:'提交改动', resolve:'回写禅道'};
+  return `<div class="event bug-record"><div class="between"><strong>${h(names[r.step] || r.step)}</strong><small>${h(r.time.slice(0,19).replace('T',' '))}</small></div>
+    ${r.commit ? `<p><code>${h(r.commit)}</code></p>` : ''}${r.summary ? `<pre>${h(r.summary)}</pre>` : ''}${r.comment ? `<p>${h(r.comment)}</p>` : ''}</div>`;
+}
 function verification(t) {
   const proof = t.inspection;
   return `<div id="report">${runReport(t)}</div>
@@ -1338,6 +1411,7 @@ function renderTask(keepPosition=false) {
     ${editing ? '' : `<div class="task-facts">
       <span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>
       ${(t.labels || []).map(id => `<span class="fact task-label label-${h(id)}" title="${h(LABEL_INFO[id]?.help || '')}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}
+      ${t.bugfix?.bug ? `<a class="fact bug-tag" href="${h(t.bugfix.detail?.url || '#')}" target="_blank" rel="noopener" title="${h(t.bugfix.detail?.title || '')}">Bug #${h(t.bugfix.bug)}${t.bugfix.detail?.severity ? ' · ' + h(t.bugfix.detail.severity) : ''}</a>` : ''}
       ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
       ${deadlineLabel(t)}
       ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
@@ -1377,13 +1451,16 @@ function developFromTask() {
   location.href = '/daily/tasks?from=workspace&develop=' + encodeURIComponent(task.id);
 }
 function taskFormHTML(t) {
-  const tabs = {config:'配置与资料', requirement:'需求与设计', verify:currentRole()==='qa'?'测试验收':'自测与验收', history:'流转记录'};
+  const bugfix = (t.labels || []).includes('bug');
   // New tasks start on the requirement tab (name lives there); the drawer for saved tasks opens on config.
-  if (!tab || !tabs[tab]) tab = t.key ? 'config' : 'requirement';
-  return `<div class="detail-head drawer-tabs"><div class="tabs">${Object.entries(tabs).map(([key,name]) =>
+  // Bug-fix tasks get a dedicated tab that carries the Bug and the fix steps.
+  const tabs = {bugfix:'修 Bug', config:'配置与资料', requirement:'需求与设计', verify:currentRole()==='qa'?'测试验收':'自测与验收', history:'流转记录'};
+  if (!tab || !tabs[tab]) tab = t.key ? (bugfix ? 'bugfix' : 'config') : 'requirement';
+  return `<div class="detail-head drawer-tabs"><div class="tabs">${Object.entries(tabs).filter(([key]) => key !== 'bugfix' || bugfix).map(([key,name]) =>
     button('tab',name,'',tab===key?'current':'',data(key))).join('')}</div></div>
     <form id="task-form" class="form-scroll">
       <fieldset ${t.archived?'disabled':''}>
+        <div data-panel="bugfix" class="stack" ${tab!=='bugfix'?'hidden':''}>${bugfix ? bugfixPanel(t) : ''}</div>
         <div data-panel="config" class="stack" ${tab!=='config'?'hidden':''}>${setup(t)}</div>
         <div data-panel="requirement" class="stack" ${tab!=='requirement'?'hidden':''}>
         ${taskIdentity(t)}
@@ -1837,10 +1914,12 @@ function runReport(t) {
   const run = state.runs.find(r=>r.task===t.key);
   if (!run) return '';
   const stateText = {running:'运行中',finished:'已返回结果',error:'运行失败',stopped:'已停止'};
+  // Bug-fix runs are adopted through the fix panel's own button, not the generic one.
+  const isBug = run.kind?.startsWith('bug:');
   return `<section class="source stack small-gap"><div class="between"><strong>Codex CLI · ${roles[run.role][0]} · ${stateText[run.state]}</strong>
     ${run.state==='running' ? button('stop','停止运行','','',data(run.id)) : ''}</div>
     ${run.result ? `<pre>${h(run.result)}</pre>` : ''}
-    ${run.state==='finished' ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明',admin:'需求说明'})[run.role],'enter','text') : ''}
+    ${run.state==='finished' && !isBug ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明',admin:'需求说明'})[run.role],'enter','text') : ''}
     <small>结果仅保留至本次退出或再次运行。请审核后保存。</small></section>`;
 }
 function scheduleRuns() {
@@ -1973,6 +2052,53 @@ async function taskAction(action,id,b) {
       await mutate('inspect');
       notice(task.inspection.issue?'发现空白符问题，请核对。':'已读取 Git 变更。',!!task.inspection.issue);
       break;
+    case 'bug-rebind': {
+      const row = $('#bug-rebind-row');
+      row.hidden = false;
+      $('[name=bug]', row).focus();
+      break;
+    }
+    case 'bug-bind': {
+      const value = $('[data-panel=bugfix] [name=bug]')?.value.trim();
+      if (!value) throw new Error('请粘贴禅道 Bug 链接或填写编号。');
+      await saveIfNeeded();
+      await mutate('bug-bind', {bug: value});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(`已读取 Bug #${task.bugfix.bug}「${task.bugfix.detail?.title || ''}」。`);
+      break;
+    }
+    case 'bug-step': {
+      await saveIfNeeded();
+      const step = b.dataset.id;
+      await mutate('bug-step', {step});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已执行。');
+      scheduleRuns();
+      break;
+    }
+    case 'bug-accept': {
+      const job = state.runs.find(r => r.task === task.key && r.state === 'finished' && r.kind?.startsWith('bug:'));
+      if (!job) throw new Error('AI 还没有返回结果。');
+      await mutate('bug-accept', {result: job.result});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已采纳。');
+      break;
+    }
+    case 'bug-resolve': {
+      const panel = $('[data-panel=bugfix]');
+      await mutate('bug-resolve', {
+        comment: $('[name=bug_comment]', panel)?.value || '',
+        resolvedBuild: $('[name=bug_build]', panel)?.value || '',
+        resolution: $('[name=bug_resolution]', panel)?.value || 'fixed',
+      });
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已回写禅道。');
+      break;
+    }
     case 'from-acceptance': appendCases([task.story_verify || '',...$('[name=acceptance]').value.split('\n')]); break;
     case 'case':
       if ($$('.case').length>=80) throw new Error('最多 80 条用例。');
@@ -2262,7 +2388,7 @@ async function guarded(fn, b) {
   try {
     if (modal.open) $('.warning',modal).textContent='';
     const result=fn();
-    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove'].includes(b?.dataset.action)) {
+    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove','bug-rebind'].includes(b?.dataset.action)) {
       form.inert=true;
     }
     await result;

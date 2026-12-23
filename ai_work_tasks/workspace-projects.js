@@ -829,7 +829,7 @@ function taskIdentity(t) {
    carries the rules as a tooltip and an inline line spells out the exclusivity. */
 const LABEL_INFO = {
   dev: {name: '开发', help: '按需求和 UI 设计实现新功能。与「修 Bug」互斥。'},
-  bug: {name: '修 Bug', help: '定位禅道 Bug 的根因并做最小修复，保留处理记录。与「开发」互斥。'},
+  bug: {name: '修 Bug', help: '关联禅道 Bug，按「定位分析 → 修复代码 → 提交改动 → 回写禅道」依次进行，每步保留处理记录。与「开发」互斥。'},
   optimize: {name: '优化', help: '梳理并拆分代码，做更深入的代码改进。可单独使用，也可与开发 / 测试同时存在。'}
 };
 function taskLabels(t) {

@@ -14,7 +14,7 @@ LABEL_RULES = {
 # Human-facing explanation for the UI tooltip.
 LABEL_HELP = {
     'dev': '开发：按需求和 UI 设计实现新功能。',
-    'bug': '修 Bug：定位禅道 Bug 的根因并做最小修复，保留处理记录。',
+    'bug': '修 Bug：关联禅道 Bug，按「定位分析 → 修复代码 → 提交改动 → 回写禅道」依次进行，每步保留处理记录。',
     'optimize': '优化：梳理并拆分代码，做更深入的代码改进。可单独使用，也可与开发 / 测试同时存在。',
 }
 # ``dev`` and ``bug`` are exclusive: a task is either building something or fixing something.
