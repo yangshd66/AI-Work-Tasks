@@ -939,13 +939,15 @@ function updateDraftControls() {
   byId('logged-hours').textContent = hourFormat.format(logged);
   byId('draft-hours').textContent = hourFormat.format(draftHours);
   byId('total-hours').textContent = hourFormat.format(total);
-  const reachedTarget = total >= 8;
-  byId('supplement-draft').disabled = busy || reachedTarget;
-  byId('supplement-control').tabIndex = reachedTarget ? 0 : -1;
-  byId('supplement-tooltip').hidden = !reachedTarget;
+  // 8h is the reference load; supplementing stays available up to the 10h ceiling.
+  const reachedCeiling = total >= 10;
+  byId('supplement-draft').disabled = busy || reachedCeiling;
+  byId('supplement-control').tabIndex = reachedCeiling ? 0 : -1;
+  byId('supplement-tooltip').hidden = !reachedCeiling;
   const hint = byId('hours-hint');
   hint.textContent = total < 8 ? '距 8 小时还差 ' + hourFormat.format(8 - total) + ' 小时。可补充工时并核对工作内容。' :
-    (total > 10 ? '合计超过 10 小时，请核对是否有重复工时。' : '合计在每日 8–10 小时参考范围内。');
+    (total < 10 ? '已达到 8 小时。如仍有实际工作，可继续补充，每日最多 10 小时。' :
+      total == 10 ? '已达每日 10 小时上限，不可再补充。' : '合计超过 10 小时，请核对是否有重复工时。');
   hint.dataset.tone = total > 10 || (total > 0 && total < 8) ? 'warning' : '';
   byId('draft-empty').hidden = Boolean(rows.length || locked.length);
   const blocked = new Set([...locked, ...rows].filter(row => row.mode === 'finish' || row.status === 'sending')
@@ -1092,8 +1094,9 @@ async function mutate(action, options, success, target = 'message') {
       if (state.hours_gap > 0) {
         if (action === 'supplement' && !warning) details.push('当前可分配的任务工时不足。');
         details.push('距 8 小时还差 ' + hourFormat.format(state.hours_gap) + ' 小时。');
-      } else if (action === 'supplement' && !state.supplemented && state.hours_gap === 0) {
-        details.push('已达到 8 小时。');
+      } else if (action === 'supplement' && !state.supplemented) {
+        const total = Number(byId('total-hours').textContent) || 0;
+        details.push(total >= 10 ? '已达每日 10 小时上限，无需补充。' : '已达到 8 小时；没有可继续补充的任务工时。');
       }
       message = details.join('\n') || '没有新增草稿。';
     }

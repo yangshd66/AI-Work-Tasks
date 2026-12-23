@@ -17,7 +17,8 @@ from .work_task_routes import component_score, route_component_scopes
 
 from .zentao_tasks import SameSiteRedirect, ZenTaoError
 FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
-DAILY_TARGET = 8
+DAILY_TARGET = 8       # the reference load for a day; below it the page nudges to supplement
+DAILY_CEILING = 10     # hours may still be supplemented up to here; beyond it only a warning is shown
 MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
@@ -308,12 +309,14 @@ def hour_units(value):
     return round(float(value or 0) * 100)
 
 
-def daily_gap(day, logs, rows):
+def daily_gap(day, logs, rows, target=DAILY_CEILING):
+    """Hours that may still be added to the day: by default up to the 10h ceiling, so a day that
+    already reached the 8h reference can still be supplemented."""
     logged = sum(hour_units(log['hours']) for log in logs)
     pending = sum(hour_units(row['hours']) for row in rows
                   if row.get('status', 'draft') in ('draft', 'sending')
                   and (not row.get('finished_at') or row['finished_at'].startswith(day.isoformat())))
-    return max(0, DAILY_TARGET * 100 - logged - pending)
+    return max(0, target * 100 - logged - pending)
 
 
 def merge_layout_changes(changes):
@@ -566,7 +569,8 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
         if limit:
             weight = (1 + math.sqrt(size / 40)) * (1 + math.sqrt(capacity / 8))
             candidates.append((key, limit, weight))
-    planned = allocate_hours(candidates, math.ceil(daily_gap(day, logs, existing) / 100), minimum=1)
+    # Generating a draft aims at the 8h reference; only "补充工时" may go on up to the 10h ceiling.
+    planned = allocate_hours(candidates, math.ceil(daily_gap(day, logs, existing, target=DAILY_TARGET) / 100), minimum=1)
     slots = MAX_DRAFT_ROWS - sum(row['status'] == 'draft' for row in existing)
     reserved = set(deliveries) | {key for key, hours in planned.items() if hours}
     for task in tasks:

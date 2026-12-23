@@ -20,7 +20,7 @@ from .work_task_evidence import git_root, local_project
 from .work_task_materials import Materials
 from .project_settings import code_task, read_workspace
 from .work_task_plan import (
-    FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
+    DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
     hour_units, normalize_mapping, project_activity, proposals, repo_catalog, supplemental_proposals, versions_for,
     work_content, connect_gitlab, gitlab_project, latest_delivery,
 )
@@ -1005,7 +1005,9 @@ class TaskStore:
             extra = self.supplement(week, day, tasks, logs)
             if extra or 'rows' in body:
                 self.write(data)
-            gap = daily_gap(day, logs, self.draft(week, day)['rows']) / 100
+            # ``hours_gap`` stays relative to the 8h reference for the page's hint; supplementing itself
+            # may continue up to DAILY_CEILING (see daily_gap's default).
+            gap = daily_gap(day, logs, self.draft(week, day)['rows'], target=DAILY_TARGET) / 100
             warnings = [] if tasks else ['本周还没有任务，请先导入禅道任务。']
             return dict(self.state(day_id, data), warnings=warnings, supplemented=extra, hours_gap=gap)
 
@@ -1049,7 +1051,7 @@ class TaskStore:
             if rows or text != previous['note'] or extra:
                 self.write(data)
             draft = self.draft(week, day)
-            gap = daily_gap(day, refreshed['logs'], draft['rows']) / 100
+            gap = daily_gap(day, refreshed['logs'], draft['rows'], target=DAILY_TARGET) / 100
             return dict(self.state(day_id, data), warnings=warnings, generated=len(rows), supplemented=extra,
                         hours_gap=gap)
 

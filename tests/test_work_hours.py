@@ -77,9 +77,18 @@ class WorkHoursTests(unittest.TestCase):
 
     def test_supplement_and_failed_write(self):
         self.generate(6)
+        # The draft lands on the 8h reference; supplementing may continue up to the 10h ceiling ...
+        draft = self.store.draft(self.week, self.day)
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 7)
         self.store.supplement(self.week, self.day, [self.task], [])
         draft = self.store.draft(self.week, self.day)
-        self.assertEqual([r['remaining'] for r in draft['rows']], [30, 27, 24])
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 10)
+        self.assertEqual([r['remaining'] for r in draft['rows']], [29, 26, 22])
+        # ... but not beyond it: a second supplement adds nothing.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], []), 0)
+        draft = self.store.draft(self.week, self.day)
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 10)
+        self.assertEqual([r['remaining'] for r in draft['rows']], [29, 26, 22])
         client = Mock()
         self.store.connect = lambda root: client
         client.details.return_value = self.task.copy()
