@@ -20,6 +20,7 @@ from ai_work_tasks.__main__ import TaskServer
 from ai_work_tasks.runtime import TZ, now
 from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
+from ai_work_tasks.workspace_labels import LABEL_RULES
 
 
 @contextmanager
@@ -197,6 +198,35 @@ class WorkspaceTests(unittest.TestCase):
         self.switch('qa')
         self.assertNotIn('新版内容',self.call('preview',task)['prompt'])
 
+    def test_task_labels_validate_and_shape_the_prompt(self):
+        # No label = plain task, nothing extra in the prompt.
+        plain = self.create()
+        self.assertEqual((plain['labels'], '## 任务标签' in self.call('preview', plain)['prompt']), ([], False))
+        # Unknown labels and the dev / bug pair are rejected; optimize combines with either or stands alone.
+        with self.assertRaises(ValueError):
+            self.create(labels=['urgent'])
+        with self.assertRaises(ValueError):
+            self.create(labels=['dev', 'bug'])
+        dev = self.create(labels=['dev', 'optimize'])
+        bug = self.create(labels=['bug'])
+        self.assertEqual((dev['labels'], bug['labels']), (['dev', 'optimize'], ['bug']))
+        # Order is normalised so the same set always reads the same (each save feeds the next revision).
+        bug = self.call('save', bug, name='修复', labels=['bug'])['task']
+        self.assertEqual(bug['labels'], ['bug'])
+        # The rules of the chosen labels — and only those — are injected into the AI prompt.
+        dev_prompt, bug_prompt = self.call('preview', dev)['prompt'], self.call('preview', bug)['prompt']
+        self.assertIn('## 任务标签 · 开发、优化', dev_prompt)
+        self.assertIn(LABEL_RULES['dev'], dev_prompt)
+        self.assertIn(LABEL_RULES['optimize'], dev_prompt)
+        self.assertNotIn(LABEL_RULES['bug'], dev_prompt)
+        self.assertIn('## 任务标签 · 修 Bug', bug_prompt)
+        self.assertIn(LABEL_RULES['bug'], bug_prompt)
+        self.assertNotIn(LABEL_RULES['dev'], bug_prompt)
+        # Saving without ``labels`` keeps what the task had (other edits do not wipe the label).
+        self.assertEqual(self.call('save', bug, name='改名')['task']['labels'], ['bug'])
+        # Labels are exposed in the task list summary.
+        self.assertIn(bug['key'], [t['key'] for t in self.ws.state(summary=True)['tasks'] if t.get('labels')])
+
     def test_profile_revision_and_delete(self):
         self.call('profile-save', project='项目',release='2.0',stack='Python',tool='cli',model='local')
         current = self.ws.state(summary=True)['profiles'][0]
@@ -334,6 +364,9 @@ class WorkspaceTests(unittest.TestCase):
         overridden = self.call('save', name='子覆盖', profile_id=sub, side='backend', repo_index=0, branch='hotfix')['task']
         self.assertEqual((sub_front['branch'], sub_gate['local_path'], sub_gate['branch'], sub_other['branch'], overridden['branch']),
                          ('feature/x', '/tmp/acx-auth', '1.0/sub', 'master', 'hotfix'))
+        # The sub project's backend block only carries branches, so stack / rules must still come
+        # from the main project (regression: a non-empty ``backend`` used to shadow the parent's).
+        self.assertEqual((sub_gate['stack'], sub_gate['rules']), ('Java', 'ACX 约定'))
         # Placeholder rows (name only) are kept in settings but never offered to tasks.
         self.assertEqual([r['name'] for r in gate['repos']], ['acx-auth', 'acx-gateway'])
         # A side the project does not configure falls back to its first side; index is clamped.

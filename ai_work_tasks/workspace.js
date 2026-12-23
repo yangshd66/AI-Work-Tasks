@@ -341,7 +341,8 @@ function notice(text, error=false) {
   noticeTimer = setTimeout(() => { node.hidden = true; }, error ? 9000 : 3200);
 }
 function pop(title, body, actions, type='', wide=false) {
-  modal.className = wide ? 'wide' : '';
+  // ``wide`` dialogs open as a right-side drawer: many fields, needs room. Project settings is the widest.
+  modal.className = wide ? 'drawer' : '';
   modal.dataset.type = type;
   modal.innerHTML = `<header><h2 id="dialog-title">${h(title)}</h2>${mini('close','关闭','close')}</header>
     <form id="dialog-body">${body}</form><footer><div class="warning" role="alert"></div><div class="actions">${actions}</div></footer>`;
@@ -1133,7 +1134,7 @@ function refreshList() {
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
   node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}" type="button" data-action="detail" ${data(t.key)}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span></div>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}</div>
     <strong>${h(t.name)}</strong>
     ${hoursCell(t)}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
@@ -1336,6 +1337,7 @@ function renderTask(keepPosition=false) {
       <div class="actions">${t.key && !t.archived ? mini('archive','归档任务','archive')+mini('task-delete','删除任务','trash'):''}</div></div>
     ${editing ? '' : `<div class="task-facts">
       <span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>
+      ${(t.labels || []).map(id => `<span class="fact task-label label-${h(id)}" title="${h(LABEL_INFO[id]?.help || '')}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}
       ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
       ${deadlineLabel(t)}
       ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
@@ -1552,7 +1554,10 @@ function switchTab(id) {
 function taskData() {
   const form = $('#task-form');
   const values = formData(form);
-  const selected = !library || library.error ? task.skills[currentRole()] || [] : new FormData(form).getAll('selected');
+  const data = new FormData(form);
+  const selected = !library || library.error ? task.skills[currentRole()] || [] : data.getAll('selected');
+  // Labels are multi-valued (开发 / 修 Bug / 优化); FormData keeps only the last one under fromEntries.
+  values.labels = data.getAll('labels');
   const resources = $$('.resource', form).map(row=>({label:$('.res-name',row).value,value:$('.res-value',row).value}));
   const cases = $$('.case',form).map(row=>({title:$('.case-title',row).value,status:$('.case-status',row).value,actual:$('.actual',row).value}));
   const inheritedSkills=task.inherit_skills && !$('#checks').dataset.changed;
@@ -2205,6 +2210,8 @@ async function dispatch(b) {
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
     case 'backend-repo-add': case 'backend-repo-remove': case 'default-repo-add': case 'default-repo-remove': case 'sub-branches':
+    case 'sub-repo-add': case 'sub-repo-remove':
+    case 'side-edit': case 'side-done':
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
@@ -2255,7 +2262,7 @@ async function guarded(fn, b) {
   try {
     if (modal.open) $('.warning',modal).textContent='';
     const result=fn();
-    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance'].includes(b?.dataset.action)) {
+    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove'].includes(b?.dataset.action)) {
       form.inert=true;
     }
     await result;
@@ -2357,6 +2364,19 @@ document.addEventListener('input',event=>{
       warn ||= form.querySelector('.side-checks').insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {className:'hint side-warning'}));
       warn.textContent = '请至少选择一个涉及端，否则无法保存。';
     } else warn?.remove();
+  }
+  if (el.name==='labels' && el.checked) {
+    // 开发 and 修 Bug are exclusive: ticking one clears the other. 优化 combines freely.
+    const other = el.value === 'dev' ? 'bug' : el.value === 'bug' ? 'dev' : '';
+    if (other) {
+      const twin = el.form.querySelector(`[name=labels][value="${other}"]`);
+      if (twin?.checked) twin.checked = false;
+    }
+  }
+  if (el.name==='labels') {
+    const chosen = [...el.form.querySelectorAll('[name=labels]:checked')].map(box => box.value);
+    const hint = $('#label-hint', el.form);
+    if (hint) hint.textContent = labelHint(chosen);
   }
   if (el.name && /^(repos|default_repos)\.\d+\.name$/.test(el.name)) {
     const row = el.closest('.repo-row');

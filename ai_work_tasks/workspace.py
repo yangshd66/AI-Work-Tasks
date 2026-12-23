@@ -11,6 +11,7 @@ from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
                                sides_of, side_repos)
+from .workspace_labels import LABEL_NAMES, LABEL_RULES
 
 ROLES = tuple(ai.INSTRUCTIONS)
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
@@ -96,6 +97,19 @@ def sides(body):
     return [s for s in SIDES if s in raw]
 
 
+def task_labels(body):
+    """Validate the label set: ``dev`` and ``bug`` never together; ``optimize`` combines freely."""
+    raw = body.get('labels', [])
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or any(x not in LABEL_NAMES for x in raw):
+        raise ValueError('请选择有效的任务标签。')
+    chosen = [x for x in LABEL_NAMES if x in raw]
+    if 'dev' in chosen and 'bug' in chosen:
+        raise ValueError('「开发」和「修 Bug」不能同时选择：一个任务要么是新功能，要么是修复。')
+    return chosen
+
+
 def steps(body):
     cases = body.get('cases', [])
     if not isinstance(cases, list) or len(cases) > 80:
@@ -146,7 +160,7 @@ class Workspace:
     def view(self, local, data, key, week, task):
         work = task.get('workspace', {})
         item = {k: '' for k in FIELDS}
-        item.update(stage='dev', tool='codex', resources=[], routes=[], skills={}, cases=[],
+        item.update(stage='dev', tool='codex', resources=[], routes=[], skills={}, cases=[], labels=[],
                     archived=False, history=[], attachments=[])
         item.update({k: v for k, v in task.items() if k != 'workspace'})
         item.update(work)
@@ -174,7 +188,7 @@ class Workspace:
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
-                    status=task.get('status', ''), stage=work.get('stage', 'dev'),
+                    status=task.get('status', ''), stage=work.get('stage', 'dev'), labels=work.get('labels', []),
                     estimate=task.get('estimate') or 0, consumed=task.get('consumed') or 0,
                     remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
@@ -329,6 +343,7 @@ class Workspace:
         for key in ('requirement', 'acceptance', 'design', 'evidence', 'feedback', 'environment'):
             fields[key] = field(body, key, FIELDS[key])
         fields['cases'] = steps(body)
+        fields['labels'] = task_labels(body) if 'labels' in body else task.get('workspace', {}).get('labels', [])
         ids = body.get('selected', [])
         fields['skills'] = dict(task.get('workspace', {}).get('skills', {}))
         if body.get('inherit_skills') or 'selected' not in body:
@@ -586,12 +601,26 @@ class Workspace:
                 values.update({k: '' for k in ('local_path', 'branch', 'gitlab')})
             # Sub projects post no ``backend`` block: keep whatever they already had.
             if parent and 'backend' in body:
-                # A sub project only stores branches; its repositories come from the main project.
-                backend = {'repos': [{'branch': field(r, 'branch', 180)} for r in body['backend'].get('repos', [])
-                                      if isinstance(r, dict)]}
-                for r in backend['repos']:
-                    if r['branch'] and not re.fullmatch(r'[\w./-]+', r['branch']):
+                # A sub project keeps one entry per main-project repository (branch only) and may append
+                # repositories of its own (name / local_path / gitlab / branch) for services only it ships.
+                backend = {'repos': []}
+                for r in body['backend'].get('repos', []):
+                    if not isinstance(r, dict):
+                        continue
+                    repo = {k: field(r, k, size) for k, size in REPO.items()}
+                    repo['branch'] = field(r, 'branch', 180)
+                    if repo['branch'] and not re.fullmatch(r'[\w./-]+', repo['branch']):
                         raise ValueError('请检查后端仓库分支名称。')
+                    if repo['local_path']:
+                        repo['local_path'] = str(local_project(repo['local_path'])[0])
+                    if repo['gitlab']:
+                        verify_url(repo['gitlab'])
+                    backend['repos'].append(repo)
+                # Entries that only carry a name are placeholders for inherited rows; drop the name so
+                # the row reads as "branch only" and the repository itself still comes from the parent.
+                for repo in backend['repos']:
+                    if repo['name'] and not (repo.get('local_path') or repo.get('gitlab')):
+                        repo.pop('name', None)
             else:
                 backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
             if 'sides' in body and 'backend' not in chosen:

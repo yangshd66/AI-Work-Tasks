@@ -1,6 +1,7 @@
-// AI Work service worker: network-first for pages and API, cache as offline fallback.
-// Static assets are stale-while-revalidate so updates arrive on the next load.
-const VERSION = 'aiwork-v8';
+// AI Work service worker: network-first for everything, cache only as the offline fallback.
+// The app runs from a local server that is always fresh, so serving a stale cached script
+// after a code update (the old stale-while-revalidate behaviour) only caused confusion.
+const VERSION = 'aiwork-v10';
 const SHELL = [
   '/workspace',
   '/workspace.js',
@@ -40,7 +41,7 @@ self.addEventListener('fetch', event => {
     return;
   }
   if (SHELL.includes(url.pathname) || DAILY.includes(url.pathname)) {
-    event.respondWith(staleWhileRevalidate(request));
+    event.respondWith(networkFirst(request));
   }
 });
 
@@ -52,18 +53,8 @@ async function networkFirst(request, fallback) {
     return fresh;
   } catch (error) {
     const cached = await cache.match(request);
-    return cached || fallback();
+    return cached || (fallback ? fallback() : Response.error());
   }
-}
-
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(VERSION);
-  const cached = await cache.match(request);
-  const network = fetch(request).then(fresh => {
-    if (fresh && fresh.ok) cache.put(request, fresh.clone());
-    return fresh;
-  }).catch(() => cached);
-  return cached || network;
 }
 
 function offlinePage(url) {
