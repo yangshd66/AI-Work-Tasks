@@ -562,6 +562,8 @@ async function navigate(next, key='', creating=false) {
   page = next;
   task = null;
   markDirty(false);
+  // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
+  discardTaskDrawer();
   shell();
   if (!currentRole() || page === 'roles') return;
   if (creating) return;
@@ -1185,6 +1187,9 @@ async function showList(key) {
 async function openTask(key,profile_id='',story_id='') {
   const version = ++generation;
   markDirty(false);
+  // The drawer may still hold the previous task's form. Drop it *before* rebuilding #detail so no
+  // input (labels, conditions, configuration) of one task can survive into another task's drawer.
+  discardTaskDrawer();
   task = null;
   tab = '';
   if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
@@ -1476,7 +1481,11 @@ function openTaskDrawer(panel='config') {
   const drawer = $('#task-drawer');
   if (!drawer || !task?.key) return;
   if (modal.open) closeModal(true);
-  if (dirty && !$('#task-form-wrap').contains($('#task-form')) && !confirm('有未保存的修改，继续编辑？')) return;
+  // Unsaved edits belong to the task shown in this form. Re-opening the drawer keeps them; switching
+  // tasks goes through openTask(), which discards the drawer, so edits never leak across tasks.
+  if (dirty && !confirm('有未保存的修改，继续编辑？')) return;
+  // Only the current task's form may live in the drawer; remove any stale copy first.
+  $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
   $('#drawer-body').appendChild($('#task-form-wrap'));
   $('#task-form-wrap').hidden = false;
   switchTab(panel);
@@ -1490,7 +1499,25 @@ function closeTaskDrawer() {
   if (!drawer?.open) return;
   // No ``busy`` check here: the button path runs inside guarded() which has already set ``busy``.
   if (dirty && !confirm('有未保存的修改，仍然关闭？')) return;
+  // Closing with unsaved edits means "discard": rebuild the form from the saved task so the next
+  // open shows this task's own configuration instead of what was just abandoned. The stale form is
+  // removed first; ``parkTaskForm`` (bound to the dialog's async ``close`` event) would otherwise
+  // rescue it back into #detail.
+  const discard = dirty;
   drawer.close();
+  if (discard) {
+    $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
+    markDirty(false);
+    renderTask(true);
+  }
+}
+/* Switching tasks: close the drawer without prompting and drop the previous task's form entirely.
+   Called from openTask() before #detail is rebuilt, so the drawer can never keep a stale form. */
+function discardTaskDrawer() {
+  const drawer = $('#task-drawer');
+  if (!drawer) return;
+  if (drawer.open) drawer.close();
+  $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
 }
 /* When the drawer closes, park the form back in the page (hidden) so re-opening keeps its state. */
 function parkTaskForm() {
@@ -1652,8 +1679,10 @@ function acceptTask(result, keepPosition=true) {
   refreshList();
   const drawerOpen = $('#task-drawer')?.open;
   renderTask(keepPosition);
-  // A save while the drawer is open re-renders the detail pane; move the fresh form back in.
+  // A save while the drawer is open re-renders the detail pane; move the fresh form back in and
+  // drop the previous copy so the drawer never carries two forms (or another task's input).
   if (drawerOpen && $('#task-form-wrap')) {
+    $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
     $('#drawer-body').appendChild($('#task-form-wrap'));
     $('#task-form-wrap').hidden = false;
   }
