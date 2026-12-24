@@ -1568,7 +1568,9 @@ function renderTaskWeek() {
   const block = day => {
     const entry = weekEntry(day), rows = entry?.rows || [], logs = entry?.logs || [];
     const isToday = day === today;
-    const editable = !future(day) && !locked;
+    // Hours already written on a later day lock this (earlier) day for this task.
+    const writtenLater = (weekState?.latest_written || '') > day;
+    const editable = !future(day) && !locked && !writtenLater;
     const pending = rows.some(r => r.status === 'sending');
     const header = `<div class="week-day-head"><span class="week-day${isToday ? ' today' : ''}">${weekDayLabel(day)}</span>${isToday ? '<small>今天</small>' : ''}${future(day) ? '<small>未到</small>' : ''}</div>`;
     const writtenRows = logs.map(log => `<div class="week-row written"><span class="hours-num">${hourText(log.hours)}h</span><span class="clip">${h(log.work)}</span><span class="week-state">已写入</span></div>`).join('');
@@ -1576,6 +1578,7 @@ function renderTaskWeek() {
     const addable = editable && !pending;
     return `<div class="week-day-block${isToday ? ' today' : ''}" data-day="${day}">${header}${writtenRows}${draftRows}
       ${addable ? `<button type="button" class="text week-add-day" data-action="week-add" ${data(day)}>＋ 记一笔</button>` : ''}
+      ${writtenLater && !locked ? '<p class="hint">更晚的日期已写入工时，这一天不能再补录。</p>' : ''}
       ${pending ? '<p class="warning">有待核对的写入结果，请到「工时明细」核对。</p>' : ''}
     </div>`;
   };

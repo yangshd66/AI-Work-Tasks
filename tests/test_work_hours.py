@@ -98,6 +98,35 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual(client.record.call_count, 1)
         self.assertEqual([r['status'] for r in draft['rows']], ['sending', 'draft', 'draft'])
 
+    # ---- hours already written on a later day lock the earlier day for that task ----
+    def test_task_written_today_cannot_be_supplemented_for_yesterday(self):
+        yesterday, today = self.day, date(2026, 12, 16)
+        draft = self.generate(3)
+        self.assertTrue(draft['rows'])
+        other = dict(self.task, id='777', name='另一任务', remaining=20)
+        self.week['tasks']['777'] = other
+        # ZenTao already holds today's entry for #12345 (stored under today's week).
+        later_week = self.store.week(self.data, today)
+        later_week['tasks'][self.task['id']] = dict(self.task)
+        later_week['logs']['1'] = {'id': '1', 'task_id': '12345', 'date': today.isoformat(), 'hours': 2,
+                                   'remaining': 30, 'work': '今天的工时'}
+        history = self.store.history(self.data).values()
+        # Supplementing yesterday proposes only the other task; #12345 is locked.
+        proposals = plan.supplemental_proposals(yesterday, [self.task, other], [], draft['rows'], history=history)
+        self.assertEqual([p['task_id'] for p in proposals], ['777'])
+        # A draft for the locked task on yesterday is refused at the gate as well.
+        with self.assertRaisesRegex(ValueError, '更晚的日期已写入工时'):
+            self.store.save_draft(self.week, yesterday, dict(version=draft['version'], rows=[
+                dict(task_id='12345', hours=1, work='补昨天的', mode='log')], note=''), append=True, history=history)
+        # The same row is fine for the other task, and fine on today for #12345.
+        self.store.save_draft(self.week, yesterday, dict(version=draft['version'], rows=[
+            dict(task_id='777', hours=1, work='另一任务', mode='log')], note=''), append=True, history=history)
+        self.store.save_draft(later_week, today, dict(version='', rows=[
+            dict(task_id='12345', hours=1, work='今天的', mode='log')], note=''), history=history)
+        # The task page learns the latest written day so it can hide "记一笔" on earlier days.
+        self.assertEqual(self.store.task_week(today, {'task_id': '12345'}, self.data)['latest_written'],
+                         today.isoformat())
+
     # ---- task page (本周工时): per-task week view, per-task save and submit ----
     def test_task_week_and_task_save_keep_other_tasks(self):
         other = dict(self.task, id='777', name='另一任务')

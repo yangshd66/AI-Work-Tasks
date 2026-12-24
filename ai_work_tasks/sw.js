@@ -1,7 +1,7 @@
 // AI Work service worker: network-first for everything, cache only as the offline fallback.
 // The app runs from a local server that is always fresh, so serving a stale cached script
 // after a code update (the old stale-while-revalidate behaviour) only caused confusion.
-const VERSION = 'aiwork-v12';
+const VERSION = 'aiwork-v13';
 const SHELL = [
   '/workspace',
   '/workspace.js',

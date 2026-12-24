@@ -396,7 +396,20 @@ def project_activity(task, day):
     return options[index]
 
 
-def supplemental_proposals(day, tasks, logs, drafts):
+def locked_before(day, logs):
+    """Task ids that already have written hours *after* ``day``.
+
+    Hours already sent to ZenTao are history: adding an earlier day for the same task would be
+    written with a stale "remaining" and corrupt the task's totals. Such a task may only be
+    supplemented on or after its latest written day. ``logs`` must cover every week that may
+    hold the task's entries, not just the week being viewed.
+    """
+    return {log['task_id'] for log in logs if log.get('date', '') > day.isoformat()}
+
+
+def supplemental_proposals(day, tasks, logs, drafts, history=None):
+    """``logs`` are the day's written entries (they count towards the day total); ``history`` is
+    every written entry of the task across weeks and is only used to spot locked tasks."""
     budget = math.ceil(daily_gap(day, logs, drafts) / 100)
     if not budget:
         return []
@@ -406,6 +419,7 @@ def supplemental_proposals(day, tasks, logs, drafts):
             current[row['task_id']].append(row)
     blocked = {row['task_id'] for row in drafts if row['status'] == 'sending' or
                (row['status'] == 'written' and row.get('mode') == 'finish')}
+    blocked |= locked_before(day, logs if history is None else history)
     logged = {log['task_id'] for log in logs}
     candidates = []
     for task in tasks:

@@ -859,8 +859,14 @@ function editableRow(row = {}) {
   taskSelect.name = 'task_id';
   taskSelect.required = true;
   taskSelect.add(new Option('选择任务', ''));
+  const locked = new Set(state.locked_tasks || []);
   for (const task of tasksInWeek()) {
-    taskSelect.add(new Option('#' + task.id + ' ' + task.name, task.id));
+    const option = new Option('#' + task.id + ' ' + task.name, task.id);
+    if (locked.has(task.id)) {
+      option.disabled = true;
+      option.textContent += '（更晚日期已写入工时，不能再补录）';
+    }
+    taskSelect.add(option);
   }
   taskSelect.value = row.task_id || '';
   const hours = el('input');
@@ -952,8 +958,9 @@ function updateDraftControls() {
   byId('draft-empty').hidden = Boolean(rows.length || locked.length);
   const blocked = new Set([...locked, ...rows].filter(row => row.mode === 'finish' || row.status === 'sending')
     .map(row => row.task_id));
+  const writtenLater = new Set(state.locked_tasks || []);
   byId('add-row').disabled = busy || rows.length >= 30 || rows.some(row => !row.task_id) ||
-    tasksInWeek().every(task => blocked.has(task.id));
+    tasksInWeek().every(task => blocked.has(task.id) || writtenLater.has(task.id));
   byId('save-draft').disabled = busy || !dirty;
   byId('submit-draft').disabled = busy || dirty || !rows.length;
   byId('submit-draft').textContent = rows.some(row => row.mode === 'finish') ? '确认写入禅道并完成任务' : '确认写入禅道';
