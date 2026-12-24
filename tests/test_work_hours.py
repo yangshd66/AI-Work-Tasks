@@ -1,6 +1,6 @@
 """Local tests for branch-based drafts and sequential ZenTao receipts."""
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -67,6 +67,38 @@ class WorkHoursTests(unittest.TestCase):
         commit['subject'] += ' task #12345'
         self.assertEqual(list(plan.assign_commit(commit, [self.task, other], {})), ['12345'])
 
+    def test_sibling_tasks_sharing_one_route_are_told_apart_by_business_words(self):
+        """三个任务的页面路由相同（都挂在配置管理下）时，按任务名里的业务词和文件目录归属。"""
+        base = 'src/pages/configuration-management/'
+        tasks = [
+            dict(id='62915', name='【Fabricview】【前端】配置任务相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+            dict(id='62914', name='【Fabricview】【前端】配置库相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+            dict(id='62913', name='【Fabricview】【前端】文件仓库相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+        ]
+        # The same route resolves to the same component for every task, so routes cannot separate them.
+        scopes = {t['id']: {(base + 'tasks/List.vue', base + 'tasks')} for t in tasks}
+        self.assertEqual([plan.task_terms(t, tasks) for t in tasks], [['配置任务'], ['配置库'], ['文件仓库']])
+        # Business directories map onto the tasks: tasks/ -> 配置任务, file-repository/ -> 文件仓库.
+        self.assertEqual(plan.best_by_terms(base + 'tasks/Detail.vue', [t['id'] for t in tasks], tasks), ['62915'])
+        self.assertEqual(plan.best_by_terms(base + 'file-repository/index.vue', [t['id'] for t in tasks], tasks), ['62913'])
+        self.assertEqual(plan.best_by_terms(base + 'configuration/index.vue', [t['id'] for t in tasks], tasks), ['62914'])
+        # Shared folders (styles, components, locales) carry no preference of their own.
+        self.assertEqual(plan.best_by_terms(base + 'styles/page.scss', [t['id'] for t in tasks], tasks), [])
+        # A commit touching several business folders is split across the matching tasks. A shared
+        # file (styles/) whose commit wording names no task stays unassigned rather than being guessed.
+        split = plan.assign_commit(dict(commit='a', subject='task 统一配置管理列表和详情布局',
+                                        files=[base + 'configuration/index.vue', base + 'file-repository/index.vue',
+                                               base + 'tasks/List.vue', base + 'styles/page.scss']), tasks, scopes)
+        self.assertEqual({k: sorted(PurePosixPath(f).parts[-2] for f in v['files']) for k, v in split.items()},
+                         {'62914': ['configuration'], '62913': ['file-repository'], '62915': ['tasks']})
+        # Shared files follow a commit whose wording names one task's business object.
+        shared = plan.assign_commit(dict(commit='b', subject='task 统一配置管理筛选重置按钮和任务详情工具栏',
+                                         files=[base + 'components/ListToolbar.vue', base + 'tasks/Detail.vue']), tasks, scopes)
+        self.assertEqual(list(shared), ['62915'])
+
     def test_manual_edit_recalculates_following_rows(self):
         draft = self.generate(6)
         rows = [dict(row, remaining='') for row in draft['rows']]
@@ -77,9 +109,18 @@ class WorkHoursTests(unittest.TestCase):
 
     def test_supplement_and_failed_write(self):
         self.generate(6)
+        # The draft lands on the 8h reference; supplementing may continue up to the 10h ceiling ...
+        draft = self.store.draft(self.week, self.day)
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 7)
         self.store.supplement(self.week, self.day, [self.task], [])
         draft = self.store.draft(self.week, self.day)
-        self.assertEqual([r['remaining'] for r in draft['rows']], [30, 27, 24])
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 10)
+        self.assertEqual([r['remaining'] for r in draft['rows']], [29, 26, 22])
+        # ... but not beyond it: a second supplement adds nothing.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], []), 0)
+        draft = self.store.draft(self.week, self.day)
+        self.assertEqual(sum(r['hours'] for r in draft['rows']), 10)
+        self.assertEqual([r['remaining'] for r in draft['rows']], [29, 26, 22])
         client = Mock()
         self.store.connect = lambda root: client
         client.details.return_value = self.task.copy()
@@ -88,6 +129,93 @@ class WorkHoursTests(unittest.TestCase):
         self.store.submit(self.data, self.week, self.day, dict(version=draft['version'], confirmed=True), recheck=False)
         self.assertEqual(client.record.call_count, 1)
         self.assertEqual([r['status'] for r in draft['rows']], ['sending', 'draft', 'draft'])
+
+    # ---- hours already written on a later day lock the earlier day for that task ----
+    def test_task_written_today_cannot_be_supplemented_for_yesterday(self):
+        yesterday, today = self.day, date(2026, 12, 16)
+        draft = self.generate(3)
+        self.assertTrue(draft['rows'])
+        other = dict(self.task, id='777', name='另一任务', remaining=20)
+        self.week['tasks']['777'] = other
+        # ZenTao already holds today's entry for #12345 (stored under today's week).
+        later_week = self.store.week(self.data, today)
+        later_week['tasks'][self.task['id']] = dict(self.task)
+        later_week['logs']['1'] = {'id': '1', 'task_id': '12345', 'date': today.isoformat(), 'hours': 2,
+                                   'remaining': 30, 'work': '今天的工时'}
+        history = self.store.history(self.data).values()
+        # Supplementing yesterday proposes only the other task; #12345 is locked.
+        proposals = plan.supplemental_proposals(yesterday, [self.task, other], [], draft['rows'], history=history)
+        self.assertEqual([p['task_id'] for p in proposals], ['777'])
+        # A draft for the locked task on yesterday is refused at the gate as well.
+        with self.assertRaisesRegex(ValueError, '更晚的日期已写入工时'):
+            self.store.save_draft(self.week, yesterday, dict(version=draft['version'], rows=[
+                dict(task_id='12345', hours=1, work='补昨天的', mode='log')], note=''), append=True, history=history)
+        # The same row is fine for the other task, and fine on today for #12345.
+        self.store.save_draft(self.week, yesterday, dict(version=draft['version'], rows=[
+            dict(task_id='777', hours=1, work='另一任务', mode='log')], note=''), append=True, history=history)
+        self.store.save_draft(later_week, today, dict(version='', rows=[
+            dict(task_id='12345', hours=1, work='今天的', mode='log')], note=''), history=history)
+        # The task page learns the latest written day so it can hide "记一笔" on earlier days.
+        self.assertEqual(self.store.task_week(today, {'task_id': '12345'}, self.data)['latest_written'],
+                         today.isoformat())
+
+    # ---- task page (本周工时): per-task week view, per-task save and submit ----
+    def test_task_week_and_task_save_keep_other_tasks(self):
+        other = dict(self.task, id='777', name='另一任务')
+        self.week['tasks']['777'] = other
+        # A draft row for another task already exists on the same day; it must survive.
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='777', hours=2, work='其他任务的工作', mode='log')]))
+        before = self.store.draft(self.week, self.day)
+        result = self.store.task_week(self.day, dict(task_id='12345'), self.data)
+        self.assertEqual(result['days'], [])            # nothing yet for this task
+        self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                       version=before['version'],
+                                                       rows=[dict(task_id='12345', hours=3, work='联调', mode='log')]))
+        after = self.store.draft(self.week, self.day)
+        self.assertEqual(sorted(r['task_id'] for r in after['rows']), ['12345', '777'])
+        self.assertEqual(after['rows'][0]['work'], '其他任务的工作')
+        # Re-save with the real id replaces only this task's row; the other task's row keeps its id.
+        mine = next(r for r in after['rows'] if r['task_id'] == '12345')
+        self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                       version=after['version'],
+                                                       rows=[dict(id=mine['id'], task_id='12345', hours=4, work='联调+自测', mode='log')]))
+        final = self.store.draft(self.week, self.day)
+        self.assertEqual([(r['task_id'], r['hours']) for r in final['rows']], [('777', 2), ('12345', 4)])
+        view = self.store.task_week(self.day, dict(task_id='12345'), self.data)
+        self.assertEqual([d['day'] for d in view['days']], [self.day.isoformat()])
+        self.assertEqual(view['days'][0]['rows'][0]['work'], '联调+自测')
+        # Stale version is rejected.
+        with self.assertRaises(FileExistsError):
+            self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                           version='stale', rows=[]))
+        # A row claiming another task is rejected.
+        with self.assertRaises(ValueError):
+            self.store.task_save(self.week, self.day, dict(task_id='12345', day=self.day.isoformat(),
+                                                           version=final['version'],
+                                                           rows=[dict(task_id='777', hours=1, work='x', mode='log')]))
+
+    def test_task_submit_writes_only_this_task(self):
+        other = dict(self.task, id='777', name='另一任务')
+        self.week['tasks']['777'] = other
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='777', hours=1, work='别人的', mode='log'),
+            dict(task_id='12345', hours=2, work='我的', mode='log')]))
+        draft = self.store.draft(self.week, self.day)
+        client = Mock()
+        self.store.connect = lambda root: client
+        logs = []
+        client.details.side_effect = lambda key: dict(self.week['tasks'][key], remaining=self.week['tasks'][key]['remaining'])
+        client.worklog.side_effect = lambda key: [log for log in logs if log['task_id'] == key]
+        client.record.side_effect = lambda form, key, day, row: logs.append(
+            dict(id=str(len(logs)), task_id=key, date=day, consumed=row['hours'], left=row['remaining'], work=row['work']))
+        with self.assertRaises(ValueError):
+            self.store.task_submit(self.data, self.week, self.day, dict(task_id='12345'))
+        warnings = self.store.task_submit(self.data, self.week, self.day, dict(task_id='12345', confirmed=True))
+        self.assertEqual(warnings, [])
+        rows = self.store.draft(self.week, self.day)['rows']
+        self.assertEqual([(r['task_id'], r['status']) for r in rows], [('777', 'draft'), ('12345', 'written')])
+        self.assertEqual(client.record.call_count, 1)
 
 
 if __name__ == '__main__':

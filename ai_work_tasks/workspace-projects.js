@@ -17,12 +17,155 @@ function inherited(p={}) {
   if (!out.tool) out.tool=defaultTool();
   return out;
 }
+const SIDE_NAMES = {frontend: '前端', backend: '后端'};
+/* Company-wide stacks: every frontend is Vue + Element Plus (+ Three.js where 3D is needed) and every
+   backend is Java or Python. Projects rarely change these, so they are the built-in defaults and the
+   fields stay editable only for exceptions. */
+const STACKS = {
+  frontend: ['Vue 3 · Element Plus · Three.js', 'Vue 3 · Element Plus', 'Vue 2 · Element UI', 'React · Ant Design'],
+  backend: ['Java 17 · Spring Boot', 'Java 8 · Spring Cloud', 'Python · FastAPI', 'Python · Django']
+};
+const stackOptions = (side, id = side) => `<datalist id="${id}-stacks">${STACKS[side].map(s => `<option>${s}</option>`).join('')}</datalist>`;
+const sidesOf = p => p.sides?.length ? p.sides : ['frontend'];
+const backendOf = p => p.backend || {};
+const reposOf = p => backendOf(p).repos || [];
+/* Usable backend repositories of a project, in the order the task's repo_index refers to.
+   Mirrors ``backend_repos`` on the server: a sub project lists the main project's repositories first,
+   each with the branch the sub project chose, then the repositories it registered itself. */
+function effectiveRepos(p) {
+  const usable = list => list.filter(r => r && (r.local_path || r.gitlab));
+  if (!p?.parent_id) return usable(reposOf(p));
+  const parentRows = usable(reposOf(projectById(p.parent_id) || {}));
+  const own = reposOf(p);
+  const rows = parentRows.map((base, i) => ({...base, branch: own[i]?.branch || base.branch || ''}));
+  return [...rows, ...usable(own.slice(parentRows.length))];
+}
+/* Per-repository keys registered on a main project or in the personal defaults (branches live on sub projects / tasks). */
+const REPO_KEYS = ['name', 'local_path', 'gitlab'];
+/* Frontend side: the original flat profile fields, minus the branch (sub projects and tasks carry it). */
+function frontendFields(values, base, {release = true} = {}) {
+  const fallback = (k, text) => base[k] || text;
+  // Git checkout and GitLab link sit on one row: they describe the same repository.
+  return `${input('stack', '主要技术栈', values.stack, fallback('stack', STACKS.frontend[0]), 'list="frontend-stacks" maxlength="200"')}${stackOptions('frontend')}
+    <div class="grid repo-pair">${folderField('local_path', '本地代码目录', values.local_path, fallback('local_path', '选择 Git 仓库或项目子目录'))}
+      ${input('gitlab', 'GitLab 项目链接', values.gitlab, base.gitlab || 'https://…', 'maxlength="1500"')}</div>
+    ${release ? input('release', '项目版本', values.release, base.release || '可选', 'maxlength="100"') : ''}
+    ${area('rules', '前端开发约定', values.rules, base.rules || '目录结构、检查命令和代码规范', 2, 6000)}`;
+}
+/* Backend side: one stack/rules plus a list of repositories (ACX ships several micro-services). */
+function backendFields(backend, base, {id = 'backend', placeholder = ''} = {}) {
+  const repos = reposOf({backend});
+  return `${input(`${id}_stack`, '后端技术栈', backend.stack || '', base.stack || STACKS.backend[0], `list="${id}-stacks" maxlength="200"`)}${stackOptions('backend', id)}
+    ${area(`${id}_rules`, '后端开发约定', backend.rules || '', base.rules || '模块划分、接口规范和检查命令', 2, 6000)}
+    <div class="between repo-list-head"><h4>后端仓库 <small>${repos.length} 个</small></h4>${button(`${id}-repo-add`, '添加仓库', 'plus', 'text', `data-target="${id}"`)}</div>
+    <div id="${id}-repos" class="stack small-gap">${repos.map((r, i) => repoRow(r, i, id)).join('') || `<p class="hint">${placeholder || '还没有登记后端仓库。添加后，任务里可以按仓库选择要改的服务。'}</p>`}</div>`;
+}
+function repoRow(r = {}, i = 0, id = 'backend', {numbered = true} = {}) {
+  const prefix = `${id === 'backend' ? 'repos' : `${id}_repos`}.${i}`;
+  // Git checkout and GitLab link share one row so a repository card stays compact.
+  // ``numbered`` is off for a sub project's own repositories: their index continues after the main
+  // project's rows, so "3." would read as a count that means nothing here.
+  const legend = numbered ? `${i + 1}. ${h(r.name || '新仓库')}` : h(r.name || '新仓库');
+  const hint = id === 'sub'
+    ? '仅本子项目才有的微服务登记在这里，会与主项目的仓库一起出现在任务的后端仓库下拉里。'
+    : '技术栈、目录和 GitLab 登记在这里；分支在子项目和任务里选择。';
+  return `<fieldset class="repo-row" data-index="${i}" data-group="${h(id)}"><legend>${legend}</legend>
+    ${input(`${prefix}.name`, '仓库名称', r.name || '', '如 acx-auth', 'maxlength="100"')}
+    <div class="grid repo-pair">${folderField(`${prefix}.local_path`, '本地代码目录', r.local_path || '', '选择 Git 仓库')}
+      ${input(`${prefix}.gitlab`, 'GitLab 项目链接', r.gitlab || '', 'https://…', 'maxlength="1500"')}</div>
+    <div class="between"><small class="hint">${hint}</small>
+      <span class="actions">${mini(`${id}-repo-remove`, '移除仓库', 'trash', data(i))}</span></div></fieldset>`;
+}
+/* Read-only summaries of one side: a few key facts instead of the whole edit form. */
+function frontendSummary(p, base) {
+  const fact = (label, value) => `<div class="cfg-fact"><span>${label}</span><b>${h(value || '未填写')}</b></div>`;
+  const brief = text => text ? text.replace(/\s+/g, ' ').slice(0, 72) + (text.length > 72 ? '…' : '') : '';
+  const gitlab = p.gitlab && /^https?:\/\//i.test(p.gitlab) ? external(p.gitlab, p.gitlab) : `<b>${h(p.gitlab || '未填写')}</b>`;
+  return `<div class="cfg-facts">${fact('技术栈', p.stack || base.stack)}
+    <div class="cfg-fact git-row"><span>本地 / Git</span><b>${h(p.local_path || '未选择目录')}</b><span class="sep">GitLab</span>${gitlab}</div>
+    ${fact('开发约定', brief(p.rules))}</div>`;
+}
+function backendSummary(backend, base) {
+  const repos = reposOf({backend});
+  const fact = (label, value) => `<div class="cfg-fact"><span>${label}</span><b>${h(value || '未填写')}</b></div>`;
+  const brief = text => text ? text.replace(/\s+/g, ' ').slice(0, 72) + (text.length > 72 ? '…' : '') : '';
+  return `<div class="cfg-facts">${fact('技术栈', backend.stack || base.stack)}
+    ${fact('开发约定', brief(backend.rules))}</div>
+    <div class="repo-cards">${repos.map(r => `<div class="repo-card">
+      <strong>${h(r.name || '未命名仓库')}</strong>${r.gitlab && /^https?:\/\//i.test(r.gitlab) ? external(r.gitlab, 'GitLab') : ''}
+      <span class="path">${h(r.local_path || '未选择目录')}</span></div>`).join('')}
+      <button type="button" class="repo-add" data-action="backend-repo-add" data-target="backend">${icon('plus')}添加仓库</button></div>`;
+}
+/* Rebuild a side's summary from the current form values after the user folds the edit area. */
+function refreshSideSummary(side) {
+  const form = $('#dialog-body');
+  const view = form?.querySelector(`[data-side="${side}"] .side-view`);
+  if (!view) return;
+  const value = name => (form.elements[name]?.value || '').trim();
+  if (side === 'frontend') {
+    view.innerHTML = frontendSummary({stack: value('stack'), local_path: value('local_path'),
+      gitlab: value('gitlab'), rules: value('rules')}, {});
+    return;
+  }
+  const repos = [...form.querySelectorAll('.repo-row[data-group="backend"]')].map(row => {
+    const i = row.dataset.index;
+    return {name: value(`repos.${i}.name`), local_path: value(`repos.${i}.local_path`), gitlab: value(`repos.${i}.gitlab`)};
+  });
+  view.innerHTML = backendSummary({stack: value('backend_stack'), rules: value('backend_rules'), repos}, {});
+}
+/* Project dialog (a wide drawer): 通用配置 first (本地 AI 工具 leads), then one block per side.
+   Each side shows a short summary and opens its full form only when 「编辑」 is pressed. */
+function projectConfiguration(p, base) {
+  const sides = sidesOf(p);
+  const backend = backendOf(p);
+  const head = (side, title) => `<div class="side-head"><h4>${title}</h4>
+      <span class="actions">${mini('side-edit', '编辑' + title, 'pen', data(side))}</span></div>`;
+  // 涉及端 is its own field; 通用配置 and each side block are siblings of the dialog body so
+  // the drawer's 22px rhythm (not the 7px label gap) separates them.
+  return `<div class="field"><span class="label">涉及端</span>
+      <div class="checks side-checks">${Object.entries(SIDE_NAMES).map(([id, name]) =>
+        `<label class="tick"><input type="checkbox" name="sides" value="${id}" ${sides.includes(id) ? 'checked' : ''}>${name}</label>`).join('')}
+      <small class="hint">勾选哪一端，就配置哪一端的 Git 和开发约定；任务里按端选用。</small></div></div>
+    <section class="cfg-section"><h4>通用配置</h4>
+    <div class="grid">${select('tool', '本地 AI 工具', toolChoices(base.tool || defaultTool()), p.tool || '')}
+      ${input('model', '模型', p.model, base.model || '使用工具默认模型', 'maxlength="100"')}
+      ${input('ide', '开发软件', p.ide, base.ide || 'WebStorm、IDEA…', 'maxlength="100"')}
+      ${input('release', '项目版本', p.release, base.release || '可选', 'maxlength="100"')}</div></section>
+    <div data-side="frontend" ${sides.includes('frontend') ? '' : 'hidden'}>${head('frontend', '前端配置')}
+      <div class="side-view">${frontendSummary(p, base)}</div>
+      <div class="side-edit-body" hidden><div class="stack small-gap">${frontendFields(p, base, {release: false})}</div>
+        <div class="side-edit-foot">${button('side-done','完成','check','primary small',data('frontend'))}</div></div></div>
+    <div data-side="backend" ${sides.includes('backend') ? '' : 'hidden'}>${head('backend', '后端配置')}
+      <div class="side-view">${backendSummary(backend, base)}</div>
+      <div class="side-edit-body" hidden><div class="stack small-gap">${backendFields(backend, base)}</div>
+        <div class="side-edit-foot">${button('side-done','完成','check','primary small',data('backend'))}</div></div></div>`;
+}
+/* Collect the project dialog into the flat frontend keys + ``sides`` + ``backend`` the API expects.
+   Sub-project dialogs have no side blocks and post plain form data. */
+function projectConfigurationBody(form) {
+  const body = formData(form);
+  if (!form.querySelector('[name=sides]')) return body;
+  const sides = [...form.querySelectorAll('[name=sides]:checked')].map(el => el.value);
+  delete body.sides;
+  const backend = {stack: body.backend_stack || '', rules: body.backend_rules || '', repos: []};
+  delete body.backend_stack; delete body.backend_rules;
+  const rows = [...form.querySelectorAll('.repo-row')];
+  for (const row of rows) {
+    const i = row.dataset.index, repo = {};
+    for (const k of REPO_KEYS) {
+      const el = form.elements[`repos.${i}.${k}`];
+      repo[k] = el ? el.value.trim() : '';
+    }
+    backend.repos.push(repo);
+  }
+  return {...body, sides, backend};
+}
 function configurationFields(values, base, level) {
+  // Per-task overrides. Personal defaults and projects edit their sides through side-specific blocks.
   const global = level==='defaults';
   const fallback = (k,text) => base[k] || text;
   return `<div class="grid">
-    ${input('stack','主要技术栈',values.stack,fallback('stack','Vue、Java、Python…'),'list="stacks" maxlength="200"')}
-    <datalist id="stacks"><option>Vue</option><option>Java</option><option>Python</option><option>React</option></datalist>
+    ${input('stack','主要技术栈',values.stack,fallback('stack', STACKS.frontend[0]),'list="frontend-stacks" maxlength="200"')}${stackOptions('frontend')}
     ${input('ide','开发软件',values.ide,fallback('ide','WebStorm、IDEA…'),'maxlength="100"')}</div>
     ${folderField('local_path','本地代码目录',values.local_path,fallback('local_path','选择 Git 仓库或项目子目录'))}
     ${global?'':`<div class="grid">${input('release','项目版本',values.release,base.release || '可选','maxlength="100"')}
@@ -32,16 +175,54 @@ function configurationFields(values, base, level) {
     <div class="grid">${global?'':select('tool','本地 AI 工具',toolChoices(base.tool || defaultTool()),values.tool || '')}
       ${input('model','模型',values.model,base.model || '使用工具默认模型','maxlength="100"')}</div>
     ${global?'':`<p class="hint" id="tool-info">${toolHint(values.tool || base.tool || defaultTool())}</p>`}
-    ${global?'':area('rules','开发约定',values.rules,base.rules || '目录结构、检查命令和代码规范',2,6000)}`;
+    ${area('rules','开发约定',values.rules,base.rules || '目录结构、检查命令和代码规范',2,6000)}`;
+}
+/* Personal defaults: a frontend block and a backend block. Both feed every project / task of that side. */
+function defaultsConfiguration(d) {
+  const backend = d.backend || {};
+  return `<section class="settings stack"><h2>日常开发</h2>
+      <p>设置一次，所有项目和每周新增任务都会沿用。项目或任务里单独填写的值优先。</p>
+      <h4>前端</h4>
+      <div class="stack small-gap">
+        ${input('stack','主要技术栈',d.stack || '',STACKS.frontend[0],'list="frontend-stacks" maxlength="200"')}${stackOptions('frontend')}
+        ${folderField('local_path','本地代码目录',d.local_path || '','选择 Git 仓库或项目子目录')}
+        <div class="grid">${input('branch','默认分支',d.branch || '','项目或任务未指定时使用','maxlength="180"')}
+          ${input('ide','开发软件',d.ide || '','WebStorm、IDEA…','maxlength="100"')}</div>
+        ${area('rules','前端开发约定',d.rules || '','目录结构、检查命令和代码规范',2,6000)}</div>
+      <h4>后端</h4>
+      <div class="stack small-gap">
+        ${input('backend_stack','后端技术栈',backend.stack || '',STACKS.backend[0],'list="backend-stacks" maxlength="200"')}${stackOptions('backend')}
+        ${input('backend_branch','后端默认分支',backend.branch || '','项目或任务未指定时使用','maxlength="180"')}
+        ${area('backend_rules','后端开发约定',backend.rules || '','模块划分、接口规范和检查命令',2,6000)}
+        <div class="between"><h4>后端仓库 <small>${(backend.repos || []).length} 个</small></h4>${button('default-repo-add','添加仓库','plus','text')}</div>
+        <div id="default-repos" class="stack small-gap">${(backend.repos || []).map((r, i) => repoRow(r, i, 'default')).join('') || '<p class="hint">还没有登记后端仓库。添加后，项目和任务里可以直接选用。</p>'}</div>
+      </div>
+      <h4>通用</h4>
+      <div class="stack small-gap">
+        ${input('model','模型',d.model || '','使用工具默认模型','maxlength="100"')}</div>
+    </section>`;
+}
+/* Gather the personal defaults form: flat frontend keys, ``backend`` (stack / rules / branch / repos). */
+function defaultsBody(form) {
+  const body = formData(form);
+  const backend = {stack: body.backend_stack || '', rules: body.backend_rules || '', branch: body.backend_branch || '', repos: []};
+  delete body.backend_stack; delete body.backend_rules; delete body.backend_branch;
+  for (const row of form.querySelectorAll('.repo-row[data-group=default]')) {
+    const i = row.dataset.index, repo = {};
+    for (const k of REPO_KEYS) {
+      const el = form.elements[`default_repos.${i}.${k}`];
+      repo[k] = el ? el.value.trim() : '';
+    }
+    backend.repos.push(repo);
+  }
+  return {...body, backend};
 }
 async function showDefaults() {
   const d=state.defaults;
   if (!library) await readLibrary();
   pending={};
   $('#content').innerHTML=`<form id="defaults" class="page settings-page">
-    <section class="settings stack"><h2>日常开发</h2>
-      <p>设置一次，所有项目和每周新增任务都会沿用。项目或任务里单独填写的值优先。</p>
-      ${configurationFields(d,{},'defaults')}</section>
+    ${defaultsConfiguration(d)}
     <section class="settings stack"><h2>本地代码目录</h2>
       <p>本机可能有多个 Git 工作区（前端、ACX 等后端微服务、其他定制分支）。全部登记后，项目和任务里直接下拉选择；一个任务涉及多个仓库时在任务里分别关联。</p>
       <div id="git-roots" class="stack small-gap">${rootsMarkup(knownPaths())}</div>
@@ -81,8 +262,8 @@ function projectCard(p) {
   return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
     <div class="between"><i>${icon(archived?'archive':'folder')}</i><small>${h(p.release)}${archived?' · 已归档':''}</small></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
-    <div class="path">${icon('code')}${h(config.stack || '未指定技术栈')} · ${h(tools[config.tool])}</div>
-    <div class="between"><small>${rows.length} 项任务 · 本周 ${rows.filter(t=>taskWeek(t)===state.week).length} 项</small>
+    <div class="path">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${h([p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈')} · ${h(tools[config.tool])}</div>
+    <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
         ? button('profile-reopen','恢复项目','back','',data(p.id))
         : button('profile-archive','归档','archive','quiet',data(p.id))+button('project-open','进入项目','chevron','text',data(p.id))}</span></div></article>`;
@@ -141,10 +322,26 @@ function projectList() {
       <div class="cards">${archived.map(group).join('')}</div></details>`:''}
     ${empty}`;
 }
+/* One-line configuration summary: side chips + what each side points at. */
+function projectSummary(p, cfg) {
+  const sides = sidesOf(p);
+  const chips = sides.map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('');
+  const parts = [];
+  if (sides.includes('frontend')) parts.push([p.stack || cfg.stack, p.branch].filter(Boolean).join(' · '));
+  if (sides.includes('backend')) {
+    const repos = reposOf(p);
+    parts.push([backendOf(p).stack, repos.length ? `${repos.length} 个仓库 · ${repos.map(r => r.name).filter(Boolean).join('/')}` : '未登记仓库'].filter(Boolean).join(' · '));
+  }
+  return `<div class="project-summary">${chips}<span>${h(parts.filter(Boolean).join(' ｜ ') || '未填写技术栈')}</span>
+    <small>${h([tools[cfg.tool], cfg.model].filter(Boolean).join(' · '))}</small></div>`;
+}
 function showProject(id) {
   const p=projectById(id);
   if (!p) return showProfiles();
   openedProject=id;
+  projectRowFilter = 'current';
+  projectOpenPeriods = [];
+  projectPeriodsTouched = false;
   const cfg=inherited(p);
   const parent=projectById(p.parent_id);
   const status=p.status || '';
@@ -170,9 +367,9 @@ function showProject(id) {
       <small>${h(p.start || p.end ? projectPeriod(p) : '')}</small></div>
       ${parent?`<p class="parent-line">${icon('folder')}所属主项目
         <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button></p>`:''}
-      <p>${h([cfg.stack,tools[cfg.tool],cfg.model,cfg.branch,cfg.local_path].filter(Boolean).join(' · '))}</p></section>
+      ${projectSummary(p, cfg)}</section>
     <section class="settings stack small-gap"><div class="between"><h2>任务 · ${rows.length}</h2>
-       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="week-filter" aria-label="按周查看任务"><option value="">全部周次</option>${weeks.map(w=>`<option value="${h(w)}">${w===state.week?'本周 · ':''}${h(w)} 起</option>`).join('')}</select></div></div>
+       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
        <div id="project-rows"></div></section>
     ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length}${remote.length?'（含禅道关联）':''}</summary>
       <div class="between"><h2>需求</h2>${button('story','新建需求','plus','text')}</div>
@@ -182,28 +379,115 @@ function showProject(id) {
       ${remote.map(title=>`<div class="between project-line"><span>${h(title)}</span>${button('remote-story','查看关联任务','chevron','text',data(title))}</div>`).join('')}</details>`:''}</div>`;
   projectRows();
 }
-function projectRows(week='',story='') {
-  const rows=projectTasks(projectById(openedProject)).filter(t=>(!week || taskWeek(t)===week || t.weeks?.includes(week)) && (!story || t.story===story));
-  $('#project-rows').innerHTML=rows.sort((a,b)=>taskWeek(b).localeCompare(taskWeek(a))).map(t=>
-    `<button type="button" class="project-row" data-action="project-detail" ${data(t.key)}>
-      <small>${h(week || taskWeek(t) || '未设周次')}</small><span>${h(t.name)}<small>${h(t.story || (t.week?'禅道 #'+t.id:'本机任务'))}</small></span>
-      ${stageTag(t.stage)}${icon('chevron')}</button>`).join('') || '<p>暂无任务。点击「新建任务」，或在「我的任务」里同步禅道后把任务关联到本项目。</p>';
+/* Project task list, grouped by period (a Monday..Sunday week). Each group can be collapsed;
+   the group of the current week is open by default, earlier/later weeks start collapsed. */
+let projectRowFilter = 'current';
+let projectOpenPeriods = [];
+let projectPeriodsTouched = false;
+function projectRows(week, story='') {
+  const all = projectTasks(projectById(openedProject)).filter(t => (!story || t.story === story));
+  // week === undefined → use the dropdown; '' (全部周期) must not fall back to the stored filter.
+  const scope = week === undefined ? projectRowFilter : week;
+  const periodOf = t => taskWeek(t);
+  const rows = scope === 'current'
+    ? all.filter(t => periodOf(t) === state.week || TaskScope.scopeOf(t) === 'open')
+    : scope ? all.filter(t => periodOf(t) === scope || t.weeks?.includes(scope)) : all;
+  // A task listed in several weeks appears once per period it touched.
+  const expanded = new Set(projectOpenPeriods);
+  const periods = [...new Set(rows.flatMap(t => t.weeks?.length ? t.weeks : [periodOf(t)]))].sort().reverse();
+  if (!rows.length) {
+    $('#project-rows').innerHTML = '<p class="empty-line">这个周期没有任务。切换到「全部周期」可查看历史任务。</p>';
+    return;
+  }
+  const inPeriod = (t, w) => t.weeks?.length ? t.weeks.includes(w) : periodOf(t) === w;
+  const group = w => {
+    const items = rows.filter(t => inPeriod(t, w));
+    // Until the user folds anything, the current week (or the only group) is open; afterwards only the explicit set is.
+    const open = projectPeriodsTouched ? expanded.has(w) : (w === state.week || periods.length === 1);
+    const done = items.filter(t => TaskScope.scopeOf(t) === 'done').length;
+    return `<section class="period" data-period="${h(w)}">
+      <button type="button" class="period-head" data-action="period-toggle" ${data(w)} aria-expanded="${open}">
+        ${icon('chevron')}<strong>${h(weekLabel(w))}</strong>
+        <small>${w === state.week ? '当前周期 · ' : ''}${items.length} 项${done ? ` · 已完成 ${done}` : ''}</small>
+      </button>
+      <div class="period-body" ${open ? '' : 'hidden'}>${items.map(taskRowHTML).join('')}</div></section>`;
+  };
+  $('#project-rows').innerHTML = periods.map(group).join('');
+}
+function taskRowHTML(t) {
+  const s = TaskScope.scopeOf(t);
+  const label = {open: statusNames[t.status] || '进行中', done: '已完成', removed: '已删除'}[s];
+  const period = weekLabel(taskWeek(t));
+  const deadline = t.deadline && !t.deadline.startsWith('0000') ? t.deadline.slice(5) : '';
+  const late = deadline && t.deadline < state.today && s === 'open';
+  return `<button type="button" class="project-row ${h(t.status)}${s === 'done' ? ' finished' : ''}" data-action="project-detail" ${data(t.key)}>
+    <span class="status ${h(t.status)}">${h(label)}</span>
+    <span class="project-row-main">${h(t.name)}<small>${h(t.story || (t.week ? '禅道 #' + t.id : '本机任务'))}</small></span>
+    <span class="project-row-time"><small>${h(period.split(' · ')[1] || period)}</small>
+      ${deadline ? `<small class="${late ? 'late' : ''}">${h(deadline)} 截止${late ? ' · 已逾期' : ''}</small>` : ''}</span>
+    ${hoursCell(t)}${icon('chevron')}</button>`;
 }
 const mainProjects = () => state.profiles.filter(p => !p.parent_id);
 const subProjects = parent => state.profiles.filter(p => p.parent_id === parent);
+/* Sub projects inherit the main project's frontend checkout, stack, GitLab and conventions untouched;
+   the frontend block is folded away because it almost never changes. The backend side is where a sub
+   project differs: it picks a branch per inherited repository and may register repositories of its own
+   (services that only this sub project ships). */
+function subProjectBranches(p) {
+  const parent = projectById(p.parent_id) || {};
+  const sides = sidesOf(parent);
+  const own = backendOf(p);
+  const backendRepos = reposOf(parent).filter(r => r.local_path || r.gitlab);
+  const extra = (own.repos || []).filter(r => r && (r.local_path || r.gitlab));
+  const hint = '留空则沿用个人默认分支；任务里还可以单独指定。';
+  const repoName = (r, i) => r.name || r.local_path?.split('/').pop() || '仓库 ' + (i + 1);
+  return `<p class="hint">技术栈、本地目录、GitLab 和开发约定沿用主项目 <strong>${h(parent.project || '')}</strong>，不需要在这里重复填写。</p>
+    ${sides.includes('frontend')?`<details class="sub-frontend"><summary>前端分支 <small>沿用主项目，一般不用改</small></summary>
+      <div class="inline">${input('branch','前端目标分支',p.branch || '',baseBranch(parent,'frontend'),'list="sub-branches" maxlength="180"')}
+        <datalist id="sub-branches"></datalist>${button('sub-branches','读取分支','branch',data('frontend'))}</div><small class="hint">${hint}</small></details>`:''}
+    ${sides.includes('backend')?`<section class="cfg-section sub-backend"><h4>后端分支 <small>主项目的仓库</small></h4>
+      <div class="stack small-gap">${backendRepos.length
+        ? backendRepos.map((r, i) => `<div class="inline sub-repo-line"><span class="repo-label">${h(repoName(r, i))}</span>${input(`sub_repo_branch.${i}`, `${repoName(r, i)} 分支`, (own.repos || [])[i]?.branch || '', baseBranch(parent,'backend'),'maxlength="180"')}
+            ${button('sub-branches','读取分支','branch',data(String(i)))}</div>`).join('')
+        : '<p class="hint">主项目还没有登记后端仓库，可在主项目里添加，或在下面登记本子项目自己的仓库。</p>'}</div>
+      <div class="between repo-list-head"><h4>本子项目的仓库 <small>${extra.length} 个</small></h4>${button('sub-repo-add','添加仓库','plus','text')}</div>
+      <div id="sub-repos" class="stack small-gap">${extra.map((r, i) => repoRow(r, backendRepos.length + i, 'sub', {numbered: false})).join('') || '<p class="hint">仅本子项目才有的微服务在这里登记，会与主项目的仓库一起出现在任务的后端仓库下拉里。</p>'}</div>
+      </section>`:''}
+    ${!sides.includes('backend')?'<p class="hint">该主项目只涉及前端，子项目无需额外配置。</p>':''}`;
+}
+const baseBranch = (parent, side) => `默认 ${(side === 'frontend' ? state.defaults.branch : backendOf(state.defaults).branch) || '当前分支'}`;
+/* Collect the sub-project dialog: flat keys plus ``backend.repos``. The first entries line up with the
+   main project's repositories and carry only a branch; entries after that are the sub project's own
+   repositories (name / local_path / gitlab / branch) posted through ``sub_repos.N.*``. */
+function subProjectBody(form) {
+  const body = formData(form);
+  const backend = {repos: []};
+  const value = name => (form.elements[name]?.value || '').trim();
+  for (const el of form.querySelectorAll('[name^="sub_repo_branch."]')) {
+    backend.repos[+el.name.split('.')[1]] = {branch: el.value.trim()};
+  }
+  backend.repos = backend.repos.map(r => r || {branch: ''});
+  form.querySelectorAll('.repo-row[data-group="sub"]').forEach(row => {
+    const i = row.dataset.index;
+    backend.repos[i] = {branch: value(`sub_repos.${i}.branch`) || '', name: value(`sub_repos.${i}.name`),
+      local_path: value(`sub_repos.${i}.local_path`), gitlab: value(`sub_repos.${i}.gitlab`)};
+  });
+  return {...body, backend};
+}
 function editProfile(id, source={}) {
   const p=projectById(id) || {project:source.project,zentao_id:source.project_id,parent_id:source.parent_id || ''};
   const parents=mainProjects().filter(item => item.id !== id);
   const sub=Boolean(p.parent_id || source.parent_id);
-  pop(id?'项目设置':sub?'新建子项目':'新建项目',
-    `<div class="grid">${input('project',sub?'子项目名称':'项目名称',p.project,
+  const body=`<div class="grid">${input('project',sub?'子项目名称':'项目名称',p.project,
         sub?'例如：智算一体化 2.3':'主项目名称，如 SACP、Gridview、Fabricview','maxlength="200"')}
       ${select('parent_id','所属主项目',{'':sub?'':'无 · 作为主项目',...choiceMap(parents,item=>item.project)},p.parent_id)}</div>
     <div class="stack small-gap">${input('zentao_id','禅道项目',p.zentao_id,'粘贴禅道项目链接或编号，如 831','maxlength="200"')}
       <p class="hint">粘贴 project-task-831-unclosed.html 这类链接会自动提取编号；该项目下的禅道任务会归到这个子项目。</p></div>
     <div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期',p.end,'','type="date"')}</div>
-    ${sub?'':`<h3>项目开发配置</h3><p class="hint">留空沿用个人配置，子项目也会沿用这里的设置。</p>
-    ${configurationFields(p,inherited(),'project')}`}`,
+    ${sub?subProjectBranches(p):`<p class="hint">技术栈、Git、开发约定按「涉及端」分别填写，子项目会沿用这里的设置。</p>
+    ${projectConfiguration(p,inherited(p))}`}`;
+  // 项目配置项多，用宽抽屉展示：右侧滑出，摘要与编辑分开。
+  pop(id?'项目设置':sub?'新建子项目':'新建项目', body,
     (id?button('profile-delete','移除项目','trash','quiet',data(id)):'')+button('close','取消')+
      button('profile-save',sub?'保存子项目':'保存项目','check','primary',data(id||'')),'profile',true);
   const zt=$('#dialog-body [name=zentao_id]');
@@ -220,8 +504,101 @@ function editStory(id) {
     button('close','取消')+button('story-save','保存需求','check','primary',data(id||'')),'story',true);
 }
 async function projectAction(action,id) {
+  if (action === 'period-toggle') {
+    // First interaction materialises the currently-open set, then flips the clicked one.
+    if (!projectPeriodsTouched) {
+      projectOpenPeriods = $$('.period').filter(node => !$('.period-body', node)?.hidden).map(node => node.dataset.period);
+      projectPeriodsTouched = true;
+    }
+    projectOpenPeriods = projectOpenPeriods.includes(id)
+      ? projectOpenPeriods.filter(w => w !== id) : [...projectOpenPeriods, id];
+    projectRows();
+    return;
+  }
+  if (action==='sub-repo-add' || action==='sub-repo-remove') {
+    // Sub-project repositories are indexed after the main project's ones (``sub_repo_branch.N`` rows),
+    // so the first sub row starts at that offset instead of 0.
+    const list = $('#sub-repos', modal);
+    if (!list) return;
+    const parent = projectById($('#dialog-body [name=parent_id]')?.value);
+    const offset = reposOf(parent).filter(r => r.local_path || r.gitlab).length;
+    if (action === 'sub-repo-add') {
+      const count = list.querySelectorAll('.repo-row').length;
+      if (offset + count >= 12) return notice('后端最多登记 12 个仓库。', true);
+      list.insertAdjacentHTML('beforeend', repoRow({}, offset + count, 'sub', {numbered: false}));
+      list.querySelector('.hint')?.remove();
+      modalDirty = true;
+      return $(`[name="sub_repos.${offset + count}.name"]`, list)?.focus();
+    }
+    const row = $(`.repo-row[data-index="${id}"][data-group="sub"]`, list);
+    if (!row) return;
+    row.remove();
+    // Re-index the remaining sub rows so their field names stay contiguous after the offset.
+    $$('.repo-row[data-group="sub"]', list).forEach((node, i) => {
+      const old = node.dataset.index;
+      node.dataset.index = offset + i;
+      node.querySelector('legend').textContent = `${offset + i + 1}. ${$(`[name="sub_repos.${old}.name"]`, node).value || '新仓库'}`;
+      $$(`[name^="sub_repos."]`, node).forEach(el => el.name = el.name.replace(`sub_repos.${old}.`, `sub_repos.${offset + i}.`));
+      $$('[data-action]', node).forEach(el => el.dataset.id = offset + i);
+    });
+    if (!$$('.repo-row[data-group="sub"]', list).length)
+      list.innerHTML = '<p class="hint">仅本子项目才有的微服务在这里登记，会与主项目的仓库一起出现在任务的后端仓库下拉里。</p>';
+    modalDirty = true;
+    return;
+  }
+  if (action==='backend-repo-add' || action==='default-repo-add') {
+    const group = action.split('-')[0];
+    const list = $(`#${group}-repos`, group === 'default' ? document : modal);
+    const index = list.querySelectorAll('.repo-row').length;
+    if (index >= 12) return notice('后端最多登记 12 个仓库。', true);
+    list.insertAdjacentHTML('beforeend', repoRow({}, index, group));
+    list.querySelector('.hint')?.remove();
+    if (group !== 'default') {
+      // New rows always open the backend editor: a summary cannot collect the row's fields.
+      const block = list.closest('[data-side]');
+      if (block && !block.classList.contains('editing')) projectAction('side-edit', 'backend');
+    }
+    if (group !== 'default') modalDirty = true;
+    return $(`[name="${group === 'backend' ? 'repos' : 'default_repos'}.${index}.name"]`, list)?.focus();
+  }
+  if (action==='backend-repo-remove' || action==='default-repo-remove') {
+    const group = action.split('-')[0];
+    const scope = group === 'default' ? document : modal;
+    const prefix = group === 'backend' ? 'repos' : 'default_repos';
+    const row = $(`.repo-row[data-index="${id}"][data-group="${group}"]`, scope);
+    if (!row) return;
+    row.remove();
+    // Re-index the remaining rows so the field names stay contiguous.
+    $$(`.repo-row[data-group="${group}"]`, scope).forEach((node, i) => {
+      const old = node.dataset.index;
+      node.dataset.index = i;
+      node.querySelector('legend').textContent = `${i + 1}. ${$(`[name="${prefix}.${old}.name"]`, node).value || '新仓库'}`;
+      $$(`[name^="${prefix}."]`, node).forEach(el => el.name = el.name.replace(`${prefix}.${old}.`, `${prefix}.${i}.`));
+      $$('[data-action]', node).forEach(el => el.dataset.id = i);
+    });
+    if (!$$(`.repo-row[data-group="${group}"]`, scope).length)
+      $(`#${group}-repos`, scope).innerHTML = `<p class="hint">${group === 'default' ? '还没有登记后端仓库。添加后，项目和任务里可以直接选用。' : '还没有登记后端仓库。添加后，任务里可以按仓库选择要改的服务。'}</p>`;
+    if (group !== 'default') modalDirty = true;
+    return;
+  }
+  if (action==='sub-branches') {
+    // Read branches from the main project's checkout of that side / repository and fill the input next to the button.
+    const parent = projectById($('#dialog-body [name=parent_id]')?.value);
+    if (!parent) throw new Error('请先选择所属主项目。');
+    const localPath = id === 'frontend' ? parent.local_path : (reposOf(parent).filter(r => r.local_path || r.gitlab)[+id] || {}).local_path;
+    if (!localPath) throw new Error('主项目没有登记这一端的本地代码目录，无法读取分支。');
+    const result = await request('/api/work-tasks/repos?' + new URLSearchParams({local_path: localPath}));
+    const scope = $('.sub-branches', modal);
+    const field = id === 'frontend' ? $('[name=branch]', scope) : $(`[name="sub_repo_branch.${id}"]`, scope);
+    const list = $('[name=branch]', scope) ? $('#sub-branches', modal) : null;
+    if (list) list.innerHTML = result.versions.map(v=>`<option value="${h(v)}"></option>`).join('');
+    if (field && !field.value) field.value = result.current;
+    field?.focus();
+    modalDirty = true;
+    return;
+  }
   if (action==='defaults-save') {
-    const form=$('#defaults'), body=formData(form);
+    const form=$('#defaults'), body=defaultsBody(form);
     if (!library.error) body.selected=new FormData(form).getAll('selected');
     // The preferred tool (first in the order) becomes the personal default applied to every task.
     body.tool=(pending.tools ?? toolOrder())[0];
@@ -261,6 +638,27 @@ async function projectAction(action,id) {
   }
   if (action==='project-list') return showProfiles();
   if (action==='project-open') return showProject(id);
+  if (action==='side-edit') {
+    // 「编辑」 opens one side's form and hides its summary; the form stays open until 「完成」.
+    const block = $(`#dialog-body [data-side="${id}"]`);
+    if (!block) return;
+    block.classList.add('editing');
+    block.querySelector('.side-view').hidden = true;
+    const editor = $('.side-edit-body', block);
+    editor.hidden = false;
+    editor.querySelector('input, textarea')?.focus();
+    modalDirty = true;
+    return;
+  }
+  if (action==='side-done') {
+    const block = $(`#dialog-body [data-side="${id}"]`);
+    if (!block) return;
+    block.classList.remove('editing');
+    block.querySelector('.side-view').hidden = false;
+    $('.side-edit-body', block).hidden = true;
+    refreshSideSummary(id);
+    return;
+  }
   if (action==='group-toggle') {
     const block=$(`.project-group[data-project="${id}"] .sub-projects`);
     const btn=$(`.project-group[data-project="${id}"] .toggle`);
@@ -345,7 +743,12 @@ async function projectAction(action,id) {
   const p=projectById(story?openedProject:id);
   if (action==='profile-delete' && !confirm(`移除「${p.project}」及项目中的需求？本地代码和禅道数据不受影响。`)) return;
   if (action==='story-delete' && !confirm('确认移除该需求？不会删除任务。')) return;
-  const values=action.endsWith('-save') ? formData($('#dialog-body')) : {};
+  // The project dialog carries per-side blocks; collect them into the flat shape the API expects.
+  const dialog = $('#dialog-body');
+  const values = action === 'profile-save'
+    ? (dialog.querySelector('[name=sides]') ? projectConfigurationBody(dialog)
+      : dialog.querySelector('.sub-branches') ? subProjectBody(dialog) : formData(dialog))
+    : action.endsWith('-save') ? formData(dialog) : {};
   const result=await post(action,{...values,id:p?.id,revision:p?.revision,story_id:story?id:''});
   if (modal.open) closeModal(true);
   state=await load();
@@ -418,7 +821,40 @@ function taskIdentity(t) {
         <option value="">${h(loose || (t.week?'自动匹配':'不关联项目'))}</option>
         ${groups.filter(([,items])=>items.length).map(([label,items])=>`<optgroup label="${h(label)}">${options(choiceMap(items,projectLabel),t.profile_id)}</optgroup>`).join('')}</select></label>
       ${select('story_id','关联需求',{'':t.week&& !t.story_id ? t.story || '未关联':'可选',...choiceMap(project?.stories || [],s=>s.title)},t.story_id)}</div>
-      <div id="inherited-story"></div></div>`;
+      <div id="inherited-story"></div></div>
+    ${taskLabels(t)}`;
+}
+/* Task labels: 开发 / 修 Bug / 优化. ``dev`` and ``bug`` are exclusive (ticking one clears the other);
+   ``optimize`` combines with either or stands alone. No label = no special handling. A "?" marker
+   carries the rules as a tooltip and an inline line spells out the exclusivity. */
+const LABEL_INFO = {
+  dev: {name: '开发', help: '按需求和 UI 设计实现新功能。与「修 Bug」互斥。'},
+  bug: {name: '修 Bug', help: '关联禅道 Bug，按「定位分析 → 修复代码 → 提交改动 → 回写禅道」依次进行，每步保留处理记录。与「开发」互斥。'},
+  optimize: {name: '优化', help: '梳理并拆分代码，做更深入的代码改进。可单独使用，也可与开发 / 测试同时存在。'}
+};
+function taskLabels(t) {
+  const chosen = t.labels || [];
+  const marker = `<span class="label-help" tabindex="0" aria-label="标签说明" title="${h(Object.values(LABEL_INFO).map(x => x.name + '：' + x.help).join('\n'))}">?</span>`;
+  return `<div class="field"><span class="label">任务标签 ${marker}</span>
+    <div class="checks task-labels" id="task-labels">${Object.entries(LABEL_INFO).map(([id, x]) =>
+      `<label class="tick label-${id}" title="${h(x.help)}"><input type="checkbox" name="labels" value="${id}" ${chosen.includes(id) ? 'checked' : ''}>${x.name}</label>`).join('')}</div>
+    <small class="hint" id="label-hint">${labelHint(chosen)}</small></div>`;
+}
+function labelHint(chosen) {
+  if (!chosen.length) return '不选标签则按普通任务处理，不附加额外要求。';
+  return chosen.map(id => LABEL_INFO[id].name + '：' + LABEL_INFO[id].help).join(' ');
+}
+/* 涉及端 for a task: hidden when the project has a single side; a backend with several
+   repositories also offers the repository. Both default to what the task already carries. */
+function sidePicker(project, t) {
+  const sides = project ? sidesOf(project) : [];
+  const current = t.side && sides.includes(t.side) ? t.side : sides[0];
+  const repos = project && current === 'backend'
+    ? (t.repos?.length ? t.repos : effectiveRepos(project)) : [];
+  if (sides.length < 2 && repos.length < 2) return '';
+  return `<div class="grid" id="side-picker">${sides.length > 1
+      ? select('side', '涉及端', Object.fromEntries(sides.map(s => [s, SIDE_NAMES[s]])), current) : ''}
+    ${repos.length > 1 ? select('repo_index', '后端仓库', Object.fromEntries(repos.map((r, i) => [String(i), r.name || r.local_path || '仓库 ' + (i + 1)])), String(t.repo_index || 0)) : ''}</div>`;
 }
 function updateContext(changedProject=false) {
   const form=$('#task-form'), f=form.elements;
@@ -428,15 +864,28 @@ function updateContext(changedProject=false) {
   const story=stories.find(s=>s.id===f.story_id.value);
   $('#inherited-story').innerHTML=story ? `<details class="source"><summary>沿用项目需求 · ${h(story.title)}</summary>
     ${['requirement','acceptance','design'].map(k=>story[k]?`<p>${h(story[k])}</p>`:'').join('')}</details>`:'';
-  const base=inherited(p);
+  // 涉及端 / 后端仓库 pick which slice of the project configuration this task inherits.
+  const sides = p ? sidesOf(p) : [];
+  if (changedProject && $('#side-picker')) $('#side-picker').outerHTML = sidePicker(p, {side: sides[0], repo_index: 0});
+  const side = f.side?.value || sides[0] || 'frontend';
+  const repos = side === 'backend' && p ? effectiveRepos(p) : [];
+  const repo = repos[+f.repo_index?.value || 0] || {};
+  const base = {...inherited(p)};
+  if (side === 'backend') {
+    const backend = backendOf(p), defaults = backendOf(state.defaults), parent = backendOf(projectById(p.parent_id));
+    Object.assign(base, {stack: backend.stack || parent.stack || defaults.stack || STACKS.backend[0],
+      rules: backend.rules || parent.rules || defaults.rules || base.rules,
+      local_path: repo.local_path || '', branch: repo.branch || defaults.branch || '', gitlab: repo.gitlab || ''});
+  }
   const current=field=>f[field].value.trim() || base[field];
   const tool=current('tool');
-  const repo=f.repo?.value.trim();
-  $('#effective').textContent=[current('stack'),tools[tool],current('model'),f.local_path.value || repo || base.local_path || '未选择代码目录'].filter(Boolean).join(' · ');
+  const mapping=f.repo?.value.trim();
+  $('#effective').textContent=[SIDE_NAMES[side],current('stack'),tools[tool],current('model'),f.local_path.value || mapping || base.local_path || '未选择代码目录'].filter(Boolean).join(' · ');
   f.tool.options[0].textContent='沿用 · '+tools[base.tool];
   $('#tool-info',form).textContent=toolHint(tool);
   for (const key of ['stack','model','ide','branch','local_path','rules','gitlab','release','requirement','acceptance','design']) {
     const el=f[key];
+    if (!el) continue;
     el.dataset.original ??= el.placeholder;
     const value=story?.[key] || base[key];
     el.placeholder=value ? '沿用 · '+value.slice(0,120) : el.dataset.original;
@@ -444,7 +893,7 @@ function updateContext(changedProject=false) {
 }
 function setup(t) {
   const values=t.overrides || {};
-  return `<div class="source"><strong>当前开发配置</strong><p id="effective"></p></div>
+  return `${sidePicker(projectById(t.profile_id), t)}<div class="source"><strong>当前开发配置</strong><p id="effective"></p></div>
     <div><div class="between"><h3>${roles[currentRole()][0]} Skills</h3>${button('nav','管理规范','books','text',data('skills'))}</div>
     <div id="checks" class="checks">${skillChecks(t)}</div>
     ${button('reset-skills','恢复个人默认','','text')}</div>

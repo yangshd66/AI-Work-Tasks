@@ -6,21 +6,39 @@ from urllib.parse import urlsplit
 
 from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
 from .runtime import atomic, json_text, now
+from pathlib import Path
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
-from .project_settings import PROFILE, STORY, read_workspace, resolve, code_task
+from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
+                               sides_of, side_repos)
+from .workspace_labels import LABEL_NAMES, LABEL_RULES
+from .zentao_tasks import bug_id, Rejected as BugRejected
 
 ROLES = tuple(ai.INSTRUCTIONS)
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
 LABELS = dict(zip(STAGES, ('需求', '设计', '研发', '测试', '待发布', '已发布')))
 FIELDS = {**PROFILE, **STORY,
           'environment': 1000, 'evidence': 10000, 'feedback': 6000, 'name': 500, 'project': 200}
+# Bug-fix tasks run through these steps in order. ``triage`` and ``fix`` let the local AI read / edit
+# the code; ``commit`` hands the step's changes to Git from this program (the AI itself never commits);
+# ``resolve`` writes the handling record back to the ZenTao Bug. Each step leaves a record.
+BUG_STEPS = ('triage', 'fix', 'commit', 'resolve')
+BUG_STEP_NAMES = dict(zip(BUG_STEPS, ('定位分析', '修复代码', '提交改动', '回写禅道')))
+BUG_STEP_HINTS = {
+    'triage': '阅读 Bug 复现步骤，定位相关代码并说明根因。只读分析，不改代码。',
+    'fix': '按根因做最小修复，不顺手重构无关代码。运行本地检查并记录结果。',
+    'commit': '把本步修复的改动提交到当前分支，提交信息带 Bug 编号。',
+    'resolve': '把根因、改动和验证步骤写回禅道 Bug 备注并标记为已解决。',
+}
+# Steps the local AI performs; the others are done by this program.
+BUG_AI_STEPS = ('triage', 'fix')
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
           '/workspace.css': ('workspace.css', 'text/css'),
           '/theme.js': ('theme.js', 'text/javascript'),
+          '/task-scope.js': ('task-scope.js', 'text/javascript'),
           '/pwa.js': ('pwa.js', 'text/javascript'),
           '/sw.js': ('sw.js', 'text/javascript'),
           '/manifest.webmanifest': ('manifest.webmanifest', 'application/manifest+json'),
@@ -47,6 +65,95 @@ def profile(body):
     if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
         raise ValueError('请检查分支名称。')
     return values
+
+
+def backend_profile(body):
+    """Validate the backend side: shared stack/rules plus one entry per repository."""
+    if not isinstance(body, dict):
+        raise ValueError('请检查后端配置。')
+    values = {k: field(body, k, size) for k, size in BACKEND.items()}
+    raw = body.get('repos', [])
+    if not isinstance(raw, list) or len(raw) > 12:
+        raise ValueError('后端最多登记 12 个仓库。')
+    repos, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError('请检查后端仓库配置。')
+        repo = {k: field(item, k, size) for k, size in REPO.items()}
+        # A row with nothing but a name is a placeholder the user has not filled in yet; keep it so it is not lost.
+        if not any(repo.values()):
+            continue
+        verify_url(repo['gitlab'])
+        if repo['local_path']:
+            repo['local_path'] = str(local_project(repo['local_path'])[0])
+            if repo['local_path'] in seen:
+                raise ValueError(f'仓库 {repo["local_path"]} 重复登记。')
+            seen.add(repo['local_path'])
+        repos.append(repo)
+    values['repos'] = repos
+    return values
+
+
+def defaults_backend(body):
+    """Personal backend defaults: an optional branch (the fallback for every backend task) plus repositories."""
+    values = backend_profile(body)
+    values['branch'] = field(body, 'branch', 180)
+    if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
+        raise ValueError('请检查分支名称。')
+    return values
+
+
+def sides(body):
+    raw = body.get('sides', ['frontend'])
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not raw or any(s not in SIDES for s in raw):
+        raise ValueError('请至少选择一个涉及端（前端或后端）。')
+    return [s for s in SIDES if s in raw]
+
+
+def task_labels(body):
+    """Validate the label set: ``dev`` and ``bug`` never together; ``optimize`` combines freely."""
+    raw = body.get('labels', [])
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or any(x not in LABEL_NAMES for x in raw):
+        raise ValueError('请选择有效的任务标签。')
+    chosen = [x for x in LABEL_NAMES if x in raw]
+    if 'dev' in chosen and 'bug' in chosen:
+        raise ValueError('「开发」和「修 Bug」不能同时选择：一个任务要么是新功能，要么是修复。')
+    return chosen
+
+
+def commit_step(repo, baseline, message):
+    """Commit what changed since ``baseline`` (the HEAD recorded before the AI step ran).
+
+    The AI works inside the repository but never touches Git; this program owns the commit so the
+    message follows one format and the task record and the Git log stay in step. Only files that
+    differ from ``baseline`` (plus new untracked files) are staged, so unrelated work that was
+    already uncommitted before the step stays untouched. Returns the short hash, or ``''`` when
+    there was nothing to commit.
+    """
+    import subprocess
+    from .work_task_evidence import git
+    root = Path(git(repo, 'rev-parse', '--show-toplevel').strip()).resolve()
+    changed = git(root, '-c', 'core.quotePath=false', 'diff', '--name-only', '-z', baseline).split('\0')
+    untracked = git(root, '-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z').split('\0')
+    files = sorted({f for f in changed + untracked if f})
+    if not files:
+        return ''
+    # Fall back to a neutral identity only when the repository has none, so the commit never fails
+    # on "Please tell me who you are" — the user's own config always wins.
+    def configured(key):
+        try:
+            return git(root, 'config', '--get', key).strip()
+        except subprocess.SubprocessError:
+            return ''
+    identity = ['-c', 'user.name=' + (configured('user.name') or 'AI Work'),
+                '-c', 'user.email=' + (configured('user.email') or 'ai@local')]
+    git(root, 'add', '-A', '--', *files)
+    git(root, *identity, 'commit', '-q', '-m', message)
+    return git(root, 'rev-parse', '--short', 'HEAD').strip()
 
 
 def steps(body):
@@ -99,10 +206,17 @@ class Workspace:
     def view(self, local, data, key, week, task):
         work = task.get('workspace', {})
         item = {k: '' for k in FIELDS}
-        item.update(stage='dev', tool='codex', resources=[], routes=[], skills={}, cases=[],
+        item.update(stage='dev', tool='codex', resources=[], routes=[], skills={}, cases=[], labels=[],
                     archived=False, history=[], attachments=[])
         item.update({k: v for k, v in task.items() if k != 'workspace'})
         item.update(work)
+        # Bug-fix progress is shown as its own block; keep the raw records out of the form fields.
+        item['bugfix'] = work.get('bugfix') or {'bug': '', 'step': BUG_STEPS[0], 'records': []}
+        item['bug_steps'] = [{'id': s, 'name': BUG_STEP_NAMES[s], 'hint': BUG_STEP_HINTS[s],
+                             'ai': s in BUG_AI_STEPS} for s in BUG_STEPS]
+        item['bug_step_done'] = BUG_STEPS.index(item['bugfix'].get('step') or BUG_STEPS[0]) \
+            if item['bugfix'].get('step') in BUG_STEPS else len(BUG_STEPS)
+        # ``bug_step_done`` = number of steps already completed (the current step's index).
         item.update(self.summary(local, key, week, task))
         item.update(resolve(local, task))
         item['skills'] = {**local.get('defaults', {}).get('skills', {}), **item['skills']}
@@ -127,7 +241,10 @@ class Workspace:
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
-                    status=task.get('status', ''), stage=work.get('stage', 'dev'),
+                    status=task.get('status', ''), stage=work.get('stage', 'dev'), labels=work.get('labels', []),
+                    bug=(work.get('bugfix') or {}).get('bug', ''),
+                    estimate=task.get('estimate') or 0, consumed=task.get('consumed') or 0,
+                    remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
 
@@ -187,6 +304,8 @@ class Workspace:
             rows.append({'key': key, 'name': task.get('name', '') or work.get('name', ''),
                          'stage': work.get('stage', 'dev'), 'week': week,
                          'status': task.get('status', ''), 'updated': work.get('updated', '')[:10],
+                         'estimate': task.get('estimate') or 0, 'consumed': task.get('consumed') or 0,
+                         'remaining': task.get('remaining') or 0,
                          'project': config.get('project', task.get('project', '')),
                          'deadline': task.get('deadline', '')})
         hours = {}
@@ -278,6 +397,7 @@ class Workspace:
         for key in ('requirement', 'acceptance', 'design', 'evidence', 'feedback', 'environment'):
             fields[key] = field(body, key, FIELDS[key])
         fields['cases'] = steps(body)
+        fields['labels'] = task_labels(body) if 'labels' in body else task.get('workspace', {}).get('labels', [])
         ids = body.get('selected', [])
         fields['skills'] = dict(task.get('workspace', {}).get('skills', {}))
         if body.get('inherit_skills') or 'selected' not in body:
@@ -317,6 +437,16 @@ class Workspace:
         if not item['week'] and not work:
             work['stage'] = role
             history(work, role, '创建本机任务')
+        # Which side of the project this task touches; must be one the project actually configures.
+        project_sides = sides_of(project, local)
+        wanted = body.get('side', work.get('side'))
+        fields['side'] = wanted if wanted in project_sides else project_sides[0]
+        try:
+            index = int(body.get('repo_index', work.get('repo_index', 0)))
+        except (TypeError, ValueError):
+            index = 0
+        count = len(resolve(local, dict(task, workspace=dict(work, side=fields['side'])))['repos'])
+        fields['repo_index'] = min(max(index, 0), max(count - 1, 0))
         work.update(fields)
         current = resolve(local, task)
         current['mapping'] = task.get('mapping')
@@ -374,6 +504,124 @@ class Workspace:
         self.resolve_folder(item)
         return ai.inspect_git(item, item.get('baseline', ''))
 
+    # ---- bug-fix tasks ------------------------------------------------------------
+    @staticmethod
+    def bugfix(work):
+        """Bug-fix progress: which Bug, which step is next, and the record of every step."""
+        return work.setdefault('bugfix', {'bug': '', 'step': BUG_STEPS[0], 'records': []})
+
+    def bug_bind(self, work, task, body):
+        """Read the ZenTao Bug the user pointed at and attach it to the task. Resets progress."""
+        key = clean(body.get('bug', ''), 2000, 'Bug 链接过长。')
+        key = bug_id(key, self.root) if key else ''
+        if not key:
+            raise ValueError('请填写禅道 Bug 编号或详情链接。')
+        detail = connections.ZenTao(self.root).bug_details(key)
+        progress = self.bugfix(work)
+        # A different Bug starts the steps over. The same Bug keeps its progress, unless the progress
+        # is inconsistent (no records yet already past the first step) — then start clean too.
+        broken = not progress.get('records') and progress.get('step', BUG_STEPS[0]) != BUG_STEPS[0]
+        if progress['bug'] != key or broken:
+            progress.update(step=BUG_STEPS[0], records=[])
+            progress.pop('baseline', None)
+        progress.update(bug=key, detail=detail)
+        # A still-unnamed task (or the placeholder) takes the Bug's title.
+        if not task.get('name') or task['name'] in ('本机任务', '新建任务', ''):
+            task['name'] = f"修复 Bug #{key}：{detail['title'][:80]}"
+        history(work, 'dev', f'已关联禅道 Bug #{key}「{detail["title"][:60]}」')
+        return detail
+
+    def bug_step(self, work, item, role, body):
+        """Run one step of the fix. ``triage`` / ``fix`` start the local AI (after recording the
+        HEAD as this step's baseline); ``commit`` commits what changed since that baseline."""
+        progress = self.bugfix(work)
+        if not progress.get('bug'):
+            raise ValueError('请先关联禅道 Bug。')
+        target = body.get('step')
+        if target not in BUG_STEPS:
+            raise ValueError('请选择有效的修复步骤。')
+        if progress['step'] not in BUG_STEPS:
+            raise ValueError('这个 Bug 的修复步骤已全部完成，无需再执行。')
+        current = BUG_STEPS.index(progress['step'])
+        if BUG_STEPS.index(target) != current:
+            raise ValueError(f'请先完成「{BUG_STEP_NAMES[progress["step"]]}」。')
+        if role != 'dev':
+            raise ValueError('修 Bug 在研发阶段进行，请切换到研发角色。')
+        if target not in BUG_AI_STEPS:
+            message = self.bug_commit(item, progress, role)
+            history(work, role, message)
+            return message
+        if not item['local_path']:
+            raise ValueError('请先选择本地代码目录。')
+        # Remember where this step started so the commit only picks up what the AI changed.
+        check = self.inspect(item)
+        progress['baseline'] = check['head']
+        text = ai.bug_prompt(self.root, item, progress, target)
+        if item['tool'] == 'cli':
+            self.runs.start(item, 'dev', text, kind='bug:' + target)
+            message = f'已启动本机 Codex CLI 执行「{BUG_STEP_NAMES[target]}」。'
+        else:
+            message = ai.launch_desktop(self.root, item, 'dev', text)
+            message = message.replace('此次任务说明', f'「{BUG_STEP_NAMES[target]}」说明')
+        history(work, role, message)
+        return message
+
+    def bug_accept(self, work, item, body):
+        """Store the AI's report for the current step (after the user reviewed it) and move on."""
+        progress = self.bugfix(work)
+        step = progress['step']
+        if step not in BUG_AI_STEPS:
+            raise ValueError(f'「{BUG_STEP_NAMES[step]}」不需要采纳 AI 结果。')
+        result = clean(body.get('result', ''), 20000, '结果过长，请精简后再采纳。')
+        if not result.strip():
+            raise ValueError('AI 没有返回可采纳的结果。')
+        progress['records'].append({'step': step, 'time': now().isoformat(timespec='seconds'),
+                                    'summary': result[:20000]})
+        # Triage findings become the task's own evidence so the fix prompt and the ZenTao record can use them.
+        if step == 'triage':
+            work['evidence'] = (work.get('evidence', '') + '\n\n' if work.get('evidence') else '') + result[:10000]
+        progress['step'] = BUG_STEPS[BUG_STEPS.index(step) + 1]
+        history(work, 'dev', f'已采纳「{BUG_STEP_NAMES[step]}」结果。')
+        return f'已采纳「{BUG_STEP_NAMES[step]}」结果，下一步：{BUG_STEP_NAMES[progress["step"]]}。'
+
+    def bug_commit(self, item, progress, role):
+        """Commit the fix produced by the ``fix`` step and advance to ``resolve``."""
+        baseline = progress.get('baseline') or item.get('baseline', '')
+        if not baseline:
+            raise ValueError('还没有记录修复前的代码位置，请先执行「修复代码」。')
+        title = progress['detail']['title'][:72]
+        message = commit_step(item['local_path'], baseline, f'fix(bug #{progress["bug"]}): {title}')
+        if not message:
+            raise ValueError('自修复步骤开始以来没有代码改动，无需提交。')
+        record = {'step': 'commit', 'time': now().isoformat(timespec='seconds'), 'commit': message,
+                  'summary': f'fix(bug #{progress["bug"]}): {title}'}
+        progress['records'].append(record)
+        progress['step'] = 'resolve'
+        return f'已提交改动 {message}，提交信息：fix(bug #{progress["bug"]}): {title}'
+
+    def bug_resolve(self, work, progress, body):
+        """Write the handling record back to the ZenTao Bug and mark it resolved."""
+        commits = [r['commit'] for r in progress['records'] if r.get('commit')]
+        comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
+        if not comment and not commits:
+            raise ValueError('请填写处理记录（根因、改动、验证）后再回写禅道。')
+        text = comment or '已修复并提交。'
+        if commits:
+            text += '\n\n提交：' + '、'.join(commits)
+        row = {'resolution': body.get('resolution') or 'fixed',
+               'resolvedBuild': clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk',
+               'assignedTo': clean(body.get('assignedTo', ''), 64, '指派人过长。'),
+               'comment': text}
+        try:
+            connections.ZenTao(self.root).bug_resolve(progress['bug'], row)
+        except BugRejected as error:
+            raise ValueError(str(error)) from error
+        record = {'step': 'resolve', 'time': now().isoformat(timespec='seconds'), 'comment': text}
+        progress['records'].append(record)
+        progress['step'] = 'done'
+        history(work, 'dev', f'已回写禅道 Bug #{progress["bug"]} 并标记为已解决。')
+        return f'已回写禅道 Bug #{progress["bug"]}。'
+
     def run(self, name, work, item, role, body):
         if role == 'dev':
             self.resolve_folder(item)
@@ -404,7 +652,7 @@ class Workspace:
 
     def check_pending_sources(self, before, after):
         for week in self.store.read().values():
-            for draft in week['days'].values():
+            for draft in (week.get('days') or {}).values():
                 for row in draft['rows']:
                     if row.get('mode') != 'finish' or row['status'] not in ('draft', 'sending'):
                         continue
@@ -462,6 +710,11 @@ class Workspace:
                 values['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, body['selected'])]
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
+            # The backend side of the personal defaults (stack / rules / repositories / fallback branch).
+            if 'backend' in body:
+                values['backend'] = defaults_backend(body['backend'])
+            elif previous.get('backend'):
+                values['backend'] = previous['backend']
             local['defaults'] = dict(values, revision=serial())
             return {}
         if ident and (not old or old['revision'] != body.get('revision')):
@@ -503,10 +756,51 @@ class Workspace:
                 raise ValueError('请检查项目起止日期。')
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
+            # Branches belong to sub projects and tasks: a main project only registers repositories.
+            # Sub projects keep a branch per side (frontend flat, backend per repository) and inherit everything else.
+            if not parent:
+                values['branch'] = ''
+            if 'sides' in body:
+                chosen = sides(body)
+            elif parent:
+                # Sub projects do not decide sides: they follow their main project (``sides_of`` resolves it).
+                chosen = old.get('sides') or sides_of(profiles[parent], local)
+            else:
+                chosen = sides_of(old, local)
+            # Fields of a side that is no longer selected are dropped, not hidden, so nothing stale leaks.
+            # Only the main-project dialog decides sides; sub projects keep their own flat fields.
+            if 'sides' in body and 'frontend' not in chosen:
+                values.update({k: '' for k in ('local_path', 'branch', 'gitlab')})
+            # Sub projects post no ``backend`` block: keep whatever they already had.
+            if parent and 'backend' in body:
+                # A sub project keeps one entry per main-project repository (branch only) and may append
+                # repositories of its own (name / local_path / gitlab / branch) for services only it ships.
+                backend = {'repos': []}
+                for r in body['backend'].get('repos', []):
+                    if not isinstance(r, dict):
+                        continue
+                    repo = {k: field(r, k, size) for k, size in REPO.items()}
+                    repo['branch'] = field(r, 'branch', 180)
+                    if repo['branch'] and not re.fullmatch(r'[\w./-]+', repo['branch']):
+                        raise ValueError('请检查后端仓库分支名称。')
+                    if repo['local_path']:
+                        repo['local_path'] = str(local_project(repo['local_path'])[0])
+                    if repo['gitlab']:
+                        verify_url(repo['gitlab'])
+                    backend['repos'].append(repo)
+                # Entries that only carry a name are placeholders for inherited rows; drop the name so
+                # the row reads as "branch only" and the repository itself still comes from the parent.
+                for repo in backend['repos']:
+                    if repo['name'] and not (repo.get('local_path') or repo.get('gitlab')):
+                        repo.pop('name', None)
+            else:
+                backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
+            if 'sides' in body and 'backend' not in chosen:
+                backend = {}
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
-                                   status=old.get('status', ''))
+                                   status=old.get('status', ''), sides=chosen, backend=backend)
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':
@@ -564,6 +858,14 @@ class Workspace:
 
     def action(self, name, body, *, staged=None):
         if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores'):
+            return connections.action(self.root, name, body)
+        if name == 'zentao-competence':
+            # Company-wide data: admin only, checked here so the handler itself stays read-only.
+            local = self.read()
+            if local['role'] != 'admin' or body.get('role') != 'admin':
+                raise FileExistsError('仅管理员可查看能力视图。')
+            if not connections.settings(self.root).get('zentao_ready'):
+                raise ValueError('尚未连接禅道，请先在「公司设置」保存禅道连接。')
             return connections.action(self.root, name, body)
         if name == 'stop':
             self.runs.cancel(field(body, 'id', 40))
@@ -635,7 +937,7 @@ class Workspace:
                 work.pop('inspection', None)
             if name == 'preview':
                 return self.run(name, work, item, role, body)
-            if name in ('transition', 'archive', 'launch', 'task-delete') and any(
+            if name in ('transition', 'archive', 'launch', 'task-delete', 'bug-step') and any(
                     job['task'] == key and job['state'] == 'running' for job in self.runs.state(summary=True)):
                 raise ValueError('当前任务的 AI 仍在运行，请等待结束或先停止运行。')
 
@@ -665,6 +967,20 @@ class Workspace:
                 work['inspection'] = self.inspect(item)
             elif name == 'launch':
                 result.update(self.run(name, work, item, role, body))
+            elif name in ('bug-bind', 'bug-step', 'bug-accept', 'bug-resolve'):
+                # Bug-fix tasks only. Each action validates the step order and leaves a record.
+                if 'bug' not in (work.get('labels') or []):
+                    raise ValueError('只有「修 Bug」标签的任务才能关联禅道 Bug。')
+                if name == 'bug-bind':
+                    result['bug'] = self.bug_bind(work, task, body)
+                    result['message'] = '已读取禅道 Bug。'
+                elif name == 'bug-step':
+                    result['message'] = self.bug_step(work, item, role, body)
+                elif name == 'bug-accept':
+                    result['message'] = self.bug_accept(work, item, body)
+                else:
+                    progress = self.bugfix(work)
+                    result['message'] = self.bug_resolve(work, progress, body)
             elif name == 'attachment-add' and staged:
                 file, pending = staged
                 with self.store.materials.install(task['id'], file, pending):

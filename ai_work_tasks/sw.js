@@ -1,12 +1,14 @@
-// AI Work service worker: network-first for pages and API, cache as offline fallback.
-// Static assets are stale-while-revalidate so updates arrive on the next load.
-const VERSION = 'aiwork-v1';
+// AI Work service worker: network-first for everything, cache only as the offline fallback.
+// The app runs from a local server that is always fresh, so serving a stale cached script
+// after a code update (the old stale-while-revalidate behaviour) only caused confusion.
+const VERSION = 'aiwork-v13';
 const SHELL = [
   '/workspace',
   '/workspace.js',
   '/workspace-projects.js',
   '/workspace.css',
   '/theme.js',
+  '/task-scope.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png'
@@ -39,7 +41,7 @@ self.addEventListener('fetch', event => {
     return;
   }
   if (SHELL.includes(url.pathname) || DAILY.includes(url.pathname)) {
-    event.respondWith(staleWhileRevalidate(request));
+    event.respondWith(networkFirst(request));
   }
 });
 
@@ -51,24 +53,14 @@ async function networkFirst(request, fallback) {
     return fresh;
   } catch (error) {
     const cached = await cache.match(request);
-    return cached || fallback();
+    return cached || (fallback ? fallback() : Response.error());
   }
-}
-
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(VERSION);
-  const cached = await cache.match(request);
-  const network = fetch(request).then(fresh => {
-    if (fresh && fresh.ok) cache.put(request, fresh.clone());
-    return fresh;
-  }).catch(() => cached);
-  return cached || network;
 }
 
 function offlinePage(url) {
   const daily = url.pathname.startsWith('/daily');
   const html = daily
-    ? '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">连接服务器后即可继续填写每日工时。</p></div></body></html>'
+    ? '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">连接服务器后即可继续填写工时。</p></div></body></html>'
     : '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>离线 · AI Work</title><body style="font-family:system-ui;display:grid;place-items:center;height:100vh;margin:0;color:#334"><div style="text-align:center"><h2>当前处于离线状态</h2><p style="color:#889">请检查网络连接，连接恢复后刷新页面即可继续工作。</p></div></body></html>';
   return new Response(html, {status: 200, headers: {'Content-Type': 'text/html; charset=utf-8'}});
 }

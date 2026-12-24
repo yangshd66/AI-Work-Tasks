@@ -1,5 +1,8 @@
 'use strict';
 
+/* Shared week/scope rules (also used by the 工时明细 page). */
+const {isFinished, shiftDay, mondayOf, label: weekLabel} = TaskScope;
+
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const h = (text = '') => String(text ?? '').replace(/[&<>"']/g, c =>
@@ -32,7 +35,7 @@ function knownPaths() {
   const roots = state.connections?.git_roots || (state.connections?.git_root ? [state.connections.git_root] : []);
   return roots;
 }
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置', score:'能力评分'};
+const pages = {home:'工作台', tasks:'本周任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置', score:'能力评分', competence:'能力视图'};
 const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
@@ -42,6 +45,7 @@ const icons = {
   search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0ZM16 16l5 5',
   tasks:'M4 5a2 2 0 0 1 2-2h12q2 0 2 2v14q0 2-2 2H6q-2 0-2-2ZM7 9l1.5 1.5L11 7m2 2h4M7 15h10',
   clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
+  chart:'M4 20V10m5 10V4m5 16v-7m5 7V8',
   folder:'M3 7V5q0-1 1-1h5l2 3h9q1 0 1 1v10q0 2-2 2H5q-2 0-2-2ZM3 10h18',
   archive:'M3 4h18v5H3zM5 9v10q0 1 1 1h12q1 0 1-1V9m-9 4h4',
   books:'M4 4h4v16H4zM11 4v16M14 5l4-1 3 15-4 1z',
@@ -98,10 +102,14 @@ function external(url, label) {
 }
 const search = placeholder => `<label class="search">${icon('search')}<input type="search" id="search" value="${h(query)}" aria-label="${placeholder}" placeholder="${placeholder}"></label>`;
 
-let state, task, library, selectedRole, preview, page='home', tab='', query='', filter='', project='', scope='';
+let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open';
+/* Week being viewed (a Monday). Defaults to the current week; the picker / arrows change it. */
+let viewWeek = '';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
 let rowLimit=80, searchTimer;
 let board = null, overview = null, scores = null, scorePeriod = 'quarter', scoreLoading = false;
+// Task page "本周工时": this week's rows/logs for the open task, keyed by task so stale renders are dropped.
+let weekState = null;
 // Detail-page filters: whose score, and which custom range. Empty account = me.
 let scoreAccount = '', scoreRange = {start: '', end: ''}, scoreDraft = null;
 const currentRole = () => state.role;
@@ -314,7 +322,12 @@ async function request(url, payload) {
   return result;
 }
 const post = (action, body={}) => request(workURL + action, {role:currentRole(), ...body});
-const load = () => request('/api/workspace?summary=1');
+const load = async () => {
+  const result = await request('/api/workspace?summary=1');
+  // Keep the viewed week in sync on first load / after a reload (e.g. the week rolled over).
+  if (!viewWeek || !page) viewWeek = result.week;
+  return result;
+};
 function notice(text, error=false) {
   clearTimeout(noticeTimer);
   const node = $('#notice');
@@ -328,7 +341,8 @@ function notice(text, error=false) {
   noticeTimer = setTimeout(() => { node.hidden = true; }, error ? 9000 : 3200);
 }
 function pop(title, body, actions, type='', wide=false) {
-  modal.className = wide ? 'wide' : '';
+  // ``wide`` dialogs open as a right-side drawer: many fields, needs room. Project settings is the widest.
+  modal.className = wide ? 'drawer' : '';
   modal.dataset.type = type;
   modal.innerHTML = `<header><h2 id="dialog-title">${h(title)}</h2>${mini('close','关闭','close')}</header>
     <form id="dialog-body">${body}</form><footer><div class="warning" role="alert"></div><div class="actions">${actions}</div></footer>`;
@@ -384,133 +398,8 @@ function rolePicker() {
   </div>`;
 }
 
-function shell() {
-  const role = currentRole();
-  if (!role || page === 'roles') return rolePicker();
-  const active = state.tasks.filter(t => !t.archived).length;
-  const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
-    class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
-  const list = isList();
-  const missing = missingCore();
-  const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
-  const headerActions = {
-    home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
-    tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
-    archive:button('nav','我的任务','back','',data('tasks')),
-    profiles:button('profile','新建项目','plus','primary'),
-    defaults:button('defaults-save','保存个人配置','check','primary'),
-    skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
-    settings:button('connections-save','保存设置','check','primary'),
-    overview:button('admin-refresh','刷新总览','sync','quiet'),
-    company:button('connections-save','保存公司设置','check','primary'),
-  };
-  app.innerHTML = `<div class="shell"><aside>${brand}
-    ${isAdmin() ? `<nav>
-      <small>管理视角</small>
-      ${nav('overview','tasks')}
-      ${nav('profiles','folder')}
-      ${nav('company','link')}
-      <small>个人</small>
-      ${nav('skills','books')}
-    </nav>` : `<nav>
-      <small>工作台</small>
-      ${nav('home','home')}
-      ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
-      ${nav('profiles','folder')}
-      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}每日工时</a>
-      ${nav('archive','archive')}
-      <small>工作空间</small>
-      ${nav('defaults','code') + nav('skills','books')}
-    </nav>`}
-    <div class="bottom">${nav('settings','settings',settingsDot)}
-      ${themePicker()}
-      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
-        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已设定'}</small></span>${icon('switch')}
-      </button>
-    </div>
-  </aside>
-  <main><header class="page-head"><h1>${pages[page]}</h1><div class="actions">${headerActions[page] || ''}</div></header>
-  <div id="content" class="${list ? 'split' : 'scroll'}"></div></main></div>`;
-}
-function resetFilters() {
-  query = filter = scope = project = '';
-  rowLimit=80;
-}
-async function navigate(next, key='', creating=false) {
-  clearTimeout(searchTimer);
-  generation++;
-  const previous = page;
-  if (page !== next) resetFilters();
-  page = next;
-  task = null;
-  markDirty(false);
-  shell();
-  if (!currentRole() || page === 'roles') return;
-  if (creating) return;
-  if (isList()) return showList(key);
-  if (page === 'home' || page === 'overview') {
-    if (isAdmin()) {
-      $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
-      try { await loadOverview(); } catch (error) { notice(error.message, true); }
-      if (page === 'home' || page === 'overview') showOverview();
-      return;
-    }
-    if (page === 'overview') return navigate('home');
-    $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
-    try { await loadBoard(); } catch (error) { notice(error.message, true); }
-    if (page === 'home') {
-      // Paint the dashboard first so the score card shows its own loading state; the score request can take up to ~90s.
-      showHome();
-      if (!scoreLoading && !scores) {
-        try { await loadScores(); } catch (error) { scores = {error: error.message}; }
-        if (page === 'home') showHome();
-      }
-    }
-    return;
-  }
-  if (page === 'company') return showCompany();
-  if (page === 'score') {
-    if (!state.connections.zentao_ready) return showScore();
-    // Coming from another page (the home card) means "my score"; drop any filter kept from a previous visit.
-    const fresh = previous !== 'score';
-    if (fresh) { scoreAccount = ''; scorePeriod = 'quarter'; }
-    // The home card already holds my quarterly score, so reuse it instead of asking ZenTao again.
-    const cached = scores && !scores.error && scores.account === (state.connections.zentao_user || '') && !scores.custom;
-    if (!cached && (fresh || scoreLoading || !scores || scores.error)) {
-      showScore();
-      try { await loadScores(); } catch (error) { scores = {error: error.message}; }
-      if (page === 'score') showScore();
-      return;
-    }
-    return showScore();
-  }
-  if (page === 'defaults') return showDefaults();
-  if (page === 'profiles') return showProfiles();
-  if (page === 'settings') return showSettings();
-  if (page === 'skills') {
-    $('#content').innerHTML = '<div class="blank">正在读取规范…</div>';
-    await readLibrary();
-    if (page === 'skills') showSkills();
-  }
-}
-function stageTag(stage) {
-  return `<span class="tag ${stage}">${stages[stage]}</span>`;
-}
-function greeting() {
-  const hour = new Date().getHours();
-  return hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
-}
-function dateLabel(day) {
-  const d = new Date(day + 'T00:00:00');
-  return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
-}
 const pad2 = n => String(n).padStart(2, '0');
 const localDay = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-function shiftDay(day, offset) {
-  const d = new Date(day + 'T00:00:00');
-  d.setDate(d.getDate() + offset);
-  return localDay(d);  // toISOString() would shift to the previous day in GMT+8.
-}
 /* 近 7 天工时柱状图：全部为零时给出空态 */
 function weekBars(hours, days) {
   const values = days.map(d => hours[d] || 0);
@@ -556,40 +445,192 @@ function stageDonut(rows) {
       <b>${counts[stage] || 0}</b><small>${total ? Math.round((counts[stage] || 0) / total * 100) : 0}%</small></li>`).join('')}</ul></div>`;
 }
 function todoList(rows) {
-  const mine = rows.filter(row => isMine(row.stage) && !['done','closed','cancel'].includes(row.status)).slice(0, 6);
-  if (!mine.length) return '<p class="empty-line">当前阶段没有待你处理的任务。</p>';
+  const mine = rows.filter(row => !isFinished(row)).slice(0, 6);
+  if (!mine.length) return `<p class="empty-line">${rows.length ? '本周任务都已完成。' : '本周还没有任务。'}</p>`;
   return `<ul class="todo-list">${mine.map(row => `<li><button type="button" class="todo-row" data-action="nav" data-id="tasks" data-key="${h(row.key)}">
-    ${stageTag(row.stage)}<span class="clip">${h(row.name)}</span><small>${h(statusNames[row.status] || '未开始')}</small></button></li>`).join('')}</ul>`;
+    <span class="tag ${h(row.status)}">${h(statusNames[row.status] || '未开始')}</span><span class="clip">${h(row.name)}</span>${hoursCell(row)}</button></li>`).join('')}</ul>`;
+}
+function taskHoursList(rows) {
+  const open = rows.filter(r => !isFinished(r));
+  const done = rows.filter(isFinished);
+  if (!rows.length) return '<p class="empty-line">本周还没有任务。</p>';
+  const line = row => `<li class="hours-row ${isFinished(row) ? 'finished' : ''}"><button type="button" class="clip" data-action="nav" data-id="tasks" data-key="${h(row.key)}" title="${h(row.name)}">${h(row.name)}</button>${hoursCell(row)}</li>`;
+  return `<ul class="hours-list">${open.map(line).join('')}${done.map(line).join('')}</ul>`;
 }
 function showHome() {
-  const rows = board?.tasks?.rows || board?.rows || [], hours = board?.tasks?.hours || board?.hours || {};
-  const days = Array.from({length: 7}, (_, i) => shiftDay(state.today, i - 6));
+  // Dashboard follows the same Monday–Sunday week as the task page (viewWeek), not a rolling 7 days.
+  const start = viewWeek || state.week;
+  const allRows = board?.tasks?.rows || board?.rows || [], hours = board?.tasks?.hours || board?.hours || {};
+  // Same set as the task page's 全部 for this week: the week's tasks + carried-over unfinished ones
+  // + finished history up to this week (what 已完成 shows there).
+  const rows = allRows.filter(r => inWeekView(r, start));
+  // The "本周任务工时" tile is about this week only; earlier finished tasks are not listed there.
+  const thisWeek = rows.filter(r => taskWeekOf(r) === start || taskScope(r) === 'open');
+  const days = Array.from({length: 7}, (_, i) => shiftDay(start, i));
   const sum = list => Math.round(list.reduce((total, d) => total + (hours[d] || 0), 0) * 10) / 10;
   const weekHours = sum(days), lastWeek = sum(days.map(d => shiftDay(d, -7))), todayHours = hours[state.today] || 0;
   const trend = !lastWeek ? (weekHours ? '上周无记录' : '') : Math.abs(weekHours - lastWeek) < 0.05 ? '与上周持平'
     : `较上周${weekHours > lastWeek ? '+' : '-'}${Math.round(Math.abs(weekHours - lastWeek) / lastWeek * 100)}%`;
-  const mine = rows.filter(r => isMine(r.stage));
+  const mine = rows.filter(r => !isFinished(r));
   const missing = missingCore();
   const metrics = [
-    ['tasks','进行中任务', rows.length, `${mine.length} 项在${roles[currentRole()][0]}阶段`, 'tasks'],
+    ['tasks','进行中任务', mine.length, `${weekLabel(start).split(' · ')[0]} · 含上周遗留`, 'tasks'],
     ['hours','本周工时', weekHours + 'h', `今天 ${todayHours}h · ${trend || '暂无对比'}`, 'clock'],
-    ['wait','待发布', rows.filter(r => r.stage === 'release').length, `${rows.filter(r => r.stage === 'qa').length} 项在测试`, 'box'],
-    ['done','已完成', rows.filter(r => r.status === 'done' || r.stage === 'done').length, `累计 ${rows.length} 项任务`, 'check'],
+    ['done','已完成', rows.filter(r => isFinished(r)).length, `截至本周累计 ${rows.length} 项`, 'check'],
+    ['wait','待推进', mine.filter(r => !r.remaining || Number(r.remaining) > 0).length, '有剩余工时的任务', 'box'],
   ];
   const homeMetrics = [...metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
       <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join(''), scoreMetric()];
   $('#content').innerHTML = `<div class="page home-page">
     <section class="hero"><div><p class="eyebrow">${dateLabel(state.today)} · 研发视角</p>
-      <h2>${greeting()}，今天有 ${mine.length} 项任务等你推进</h2>
+      <h2>${rows.length ? `${greeting()}，今天有 ${mine.length} 项任务等你推进` : `${greeting()}，本周还没有任务`}</h2>
       <p>${missing.length ? `还有 ${missing.length} 项核心配置未完成：${missing.join('、')}。完成后可以同步禅道、归集 Git 工时。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'}</p></div>
     </section>
     <section class="metrics-grid">${homeMetrics.join('')}</section>
     <div class="home-grid">
-      <section class="tile"><div class="between"><h3>工时趋势 · 近 7 天</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
-      <section class="tile"><div class="between"><h3>我的任务阶段分布</h3><small>${rows.length} 项任务</small></div>${stageDonut(rows)}</section>
+      <section class="tile"><div class="between"><h3>工时趋势 · 周一到周日</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
+      <section class="tile"><div class="between"><h3>${h(weekLabel(start))}</h3><small>${thisWeek.length} 项任务</small></div>${taskHoursList(thisWeek)}</section>
     </div>
     <section class="tile"><div class="between"><h3>待我处理</h3>${button('nav','查看全部','tasks','text',data('tasks'))}</div>${todoList(rows)}</section>
   </div>`;
+}
+const taskScope = t => TaskScope.scopeOf(t);
+const inWeekView = (t, week) => TaskScope.inWeekView(t, week);
+const openTaskCount = week => TaskScope.openCount(state.tasks, week || state.week);
+const taskWeekOf = t => TaskScope.weekOf(t, state.week);
+function shell() {
+  const role = currentRole();
+  if (!role || page === 'roles') return rolePicker();
+  const active = openTaskCount(state.week);
+  const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
+    class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
+  const list = isList();
+  const missing = missingCore();
+  const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
+  const headerActions = {
+    home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入本周任务','tasks','primary',data('tasks')),
+    tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
+    archive:button('nav','本周任务','back','',data('tasks')),
+    profiles:button('profile','新建项目','plus','primary'),
+    defaults:button('defaults-save','保存个人配置','check','primary'),
+    skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
+    settings:button('connections-save','保存设置','check','primary'),
+    overview:button('admin-refresh','刷新总览','sync','quiet'),
+    competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
+    company:button('connections-save','保存公司设置','check','primary'),
+  };
+  app.innerHTML = `<div class="shell"><aside>${brand}
+    ${isAdmin() ? `<nav>
+      <small>管理视角</small>
+      ${nav('overview','tasks')}
+      ${nav('competence','chart')}
+      ${nav('profiles','folder')}
+      ${nav('company','link')}
+      <small>个人</small>
+      ${nav('skills','books')}
+    </nav>` : `<nav>
+      <small>工作台</small>
+      ${nav('home','home')}
+      ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
+      ${nav('profiles','folder')}
+      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}工时明细</a>
+      ${nav('archive','archive')}
+      <small>工作空间</small>
+      ${nav('defaults','code') + nav('skills','books')}
+    </nav>`}
+    <div class="bottom">${nav('settings','settings',settingsDot)}
+      ${themePicker()}
+      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
+        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已设定'}</small></span>${icon('switch')}
+      </button>
+    </div>
+  </aside>
+  <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
+  <div id="content" class="${list ? 'split' : 'scroll'}"></div></main></div>`;
+}
+function resetFilters(keepWeek=false) {
+  query = project = '';
+  scope = page === 'archive' ? '' : 'open';
+  if (!keepWeek) viewWeek = state.week;
+  rowLimit=80;
+}
+async function navigate(next, key='', creating=false) {
+  clearTimeout(searchTimer);
+  generation++;
+  const previous = page;
+  if (page !== next) resetFilters(true);
+  page = next;
+  task = null;
+  markDirty(false);
+  // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
+  discardTaskDrawer();
+  shell();
+  if (!currentRole() || page === 'roles') return;
+  if (creating) return;
+  if (isList()) return showList(key);
+  if (page === 'home' || page === 'overview') {
+    if (isAdmin()) {
+      $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
+      try { await loadOverview(); } catch (error) { notice(error.message, true); }
+      if (page === 'home' || page === 'overview') showOverview();
+      return;
+    }
+    if (page === 'overview') return navigate('home');
+    $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
+    try { await loadBoard(); } catch (error) { notice(error.message, true); }
+    if (page === 'home') {
+      // Paint the dashboard first so the score card shows its own loading state; the score request can take up to ~90s.
+      showHome();
+      if (!scoreLoading && !scores) {
+        try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+        if (page === 'home') showHome();
+      }
+    }
+    return;
+  }
+  if (page === 'company') return showCompany();
+  if (page === 'competence') {
+    // The capability view is heavy (one ZenTao request per period, up to ~90s): keep what we
+    // already have and only re-read when the user explicitly refreshes or changes the period.
+    $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
+    if (!competence || competence.error) await loadCompetence();
+    if (page === 'competence') showCompetence();
+    return;
+  }
+  if (page === 'score') {
+    if (!state.connections.zentao_ready) return showScore();
+    // Coming from another page (the home card) means "my score"; drop any filter kept from a previous visit.
+    const fresh = previous !== 'score';
+    if (fresh) { scoreAccount = ''; scorePeriod = 'quarter'; }
+    // The home card already holds my quarterly score, so reuse it instead of asking ZenTao again.
+    const cached = scores && !scores.error && scores.account === (state.connections.zentao_user || '') && !scores.custom;
+    if (!cached && (fresh || scoreLoading || !scores || scores.error)) {
+      showScore();
+      try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+      if (page === 'score') showScore();
+      return;
+    }
+    return showScore();
+  }
+  if (page === 'defaults') return showDefaults();
+  if (page === 'profiles') return key && projectById(key) ? showProject(key) : showProfiles();
+  if (page === 'settings') return showSettings();
+  if (page === 'skills') {
+    $('#content').innerHTML = '<div class="blank">正在读取规范…</div>';
+    await readLibrary();
+    if (page === 'skills') showSkills();
+  }
+}
+function stageTag(stage) {
+  return `<span class="tag ${stage}">${stages[stage]}</span>`;
+}
+function greeting() {
+  const hour = new Date().getHours();
+  return hour < 6 ? '夜深了' : hour < 12 ? '上午好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+}
+function dateLabel(day) {
+  const d = new Date(day + 'T00:00:00');
+  return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
 }
 function showOverview() {
   const today = overview?.today || state.today;
@@ -664,36 +705,442 @@ function showCompany() {
       <p class="hint">在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。仅保存在本机，发布前仍需人工确认。</p></section>
     <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存公司设置','check','primary')}</div></form>`;
 }
+/* ---- 能力视图 · 管理员看全公司（排名 / 按角色 / 按项目 / 趋势 / 个人明细） ---- */
+/* Data comes from one ZenTao scoring request that already carries everybody, so ranking and the
+   per-role / per-project breakdowns need no extra round trips. Only a person's own metric detail
+   is fetched on demand (it is a second endpoint that costs 1–3s each). */
+let competence = null, competenceLoading = false, competencePeriod = 'quarter';
+let competenceTab = 'overview', competenceQuery = '', competenceRole = '', competenceDetail = null, competenceDetailLoading = false;
+/* Filters shared by every tab (the same set ZenTao's team page offers): period type, which period
+   ("current" = the one still running, month-to-date etc.), project scope and role. */
+let competenceScope = 'latest', competenceProject = '', competenceProjectList = [], competenceProjectName = '';
+const competenceTabs = [['overview','总览'],['roles','按角色'],['projects','按项目'],['trend','趋势'],['person','个人明细']];
+const ROLE_NAMES = {Development:'研发', Product:'产品', Test:'测试', UI:'UI', Dev:'研发', QA:'测试', PM:'项目经理', TD:'技术总监', top:'高管', others:'其他'};
+const roleLabel = role => ROLE_NAMES[role] || role || '未分组';
+const pct = (part, whole) => whole ? Math.round(part / whole * 100) : 0;
+const fmt1 = value => typeof value === 'number' && isFinite(value) ? value.toFixed(1) : '—';
+/* ZenTao returns metric values as "1.2", "98%" or "/"; keep only what parses as a number. */
+const num = value => {
+  if (typeof value === 'number') return isFinite(value) ? value : null;
+  const match = String(value ?? '').match(/^\s*(-?[\d.]+)\s*%?\s*$/);
+  return match ? Number(match[1]) : null;
+};
+/* A closed period is scored by ZenTao; the still-running one is a locally computed reference. */
+async function loadCompetence(options = {}) {
+  if (competenceLoading) return competence;
+  const period = options.period || competencePeriod;
+  const scope = options.scope || competenceScope;
+  const project = options.project !== undefined ? options.project : competenceProject;
+  competenceLoading = true;
+  try {
+    const result = await post('zentao-competence', {period, trend: 4, project: project || undefined, current: scope === 'current' || undefined});
+    competence = result && result.error ? result : Object.assign(result, {loaded: Date.now()});
+    competencePeriod = period; competenceScope = scope; competenceProject = project || '';
+    if (competence && !competence.error) {
+      competenceDetail = null;
+      // The project list (id → name) comes with every full response; keep it for the filter dropdown.
+      if (Array.isArray(competence.projects)) {
+        competenceProjectList = competence.projects.map(p => [String(p.id), p.name]);
+        competenceProjectName = competenceProject ? (competence.projects.find(p => String(p.id) === competenceProject) || {}).name || '' : '';
+      }
+    }
+  } catch (error) {
+    competence = {error: error.message};
+  } finally {
+    competenceLoading = false;
+  }
+  return competence;
+}
+/* Metric keys in display order, with the Chinese names ZenTao gives them (fallback when absent). */
+const METRIC_NAMES = {TaskCompletionPerUnitTime:'任务完成效率', TaskCompletionGrowthRate:'任务按时完成率', TaskOnTimeCompletionRate:'任务按时完成率',
+  TaskReworkRate:'任务返工率', CodingDefectRate:'代码缺陷密度', BugNonOneTimeResolutionRate:'Bug 非一次性解决率', AIAssistedTaskRate:'AI 辅助任务率'};
+function competenceMetrics(view) {
+  // Prefer the union the backend merged across roles; fall back to the first person's metadata.
+  if (Array.isArray(view.metrics) && view.metrics.length) {
+    return view.metrics.map(m => ({key: m.key, name: m.name || METRIC_NAMES[m.key] || m.key, dimension: m.dimension || '',
+      roles: m.roles || {}, scored: m.scored !== false}));
+  }
+  const order = view.metric_order || Object.keys(METRIC_NAMES);
+  const sample = (view.people || []).find(p => p.metrics && Object.keys(p.metrics).length);
+  return order.map(key => {
+    const metric = sample && sample.metrics[key] || {};
+    return {key, name: metric.name || METRIC_NAMES[key] || key, dimension: metric.dimension || ''};
+  });
+}
+/* Bars for one row of metric scores: each cell is a thin track with the value printed centred. */
+function metricBarCell(score, max = 100) {
+  if (typeof score !== 'number' || score <= 0) return '<div class="cv-bar na"><span>—</span></div>';
+  const lvl = scoreLevel(score);
+  return `<div class="cv-bar ${lvl[2]}" title="${fmt1(score)}"><i style="width:${Math.max(score, 3)}%"></i><span>${fmt1(score)}</span></div>`;
+}
+function levelChip(score) {
+  const lvl = scoreLevel(score);
+  return `<span class="cv-level ${lvl[2]}">${lvl[1]}</span>`;
+}
+/* One compact filter bar for every tab, mirroring ZenTao's team page: period type (月/季/年),
+   which period (latest closed ones + "本期" = the running one, computed to date), project scope
+   and a 查询 button. Changing anything marks the bar dirty; 查询 re-reads. */
+function competenceHead() {
+  const view = competence && !competence.error ? competence : null;
+  const period = view ? view.period : null;
+  const periods = [['month','月度'],['quarter','季度'],['year','年度']];
+  const closed = view && !view.custom ? period : null;
+  const scopeOptions = [['current', `本期（进行中）${period && view.custom ? ' · 至 ' + (view.period.end || '').slice(5).replace('-', '/') : ''}`],
+                        ['latest', closed ? scoreLabel(period) : '最近已出分周期']];
+  const projectOptions = [['', '全部项目']].concat(competenceProjectList);
+  return `<nav class="crumbs" aria-label="面包屑"><button type="button" data-action="nav" ${data('home')}>${icon('home')}项目总览</button>
+    <span class="sep">/</span><span class="current">能力视图</span></nav>
+    <div class="between score-page-head"><div><p class="eyebrow">${h(period ? scoreLabel(period) + (view && view.custom ? ' · 参考分' : '') : '能力视图')}</p>
+      <h2>团队能力视图</h2></div></div>
+    <form class="cv-filters" data-form="competence" onsubmit="return false">
+      <label class="cv-filter"><small>周期类型</small><div class="scopes cv-seg" role="tablist">${periods.map(([id, label]) =>
+        button('competence-period', label, '', id === competencePeriod ? 'current' : '', data(id) + (competenceLoading ? ' disabled' : ''))).join('')}</div></label>
+      <label class="cv-filter"><small>周期</small><select class="cv-select" data-action="competence-scope" aria-label="选择周期" ${competenceLoading ? 'disabled' : ''}>${scopeOptions.map(([id, label]) =>
+        `<option value="${id}" ${id === competenceScope ? 'selected' : ''}>${h(label)}</option>`).join('')}</select></label>
+      <label class="cv-filter"><small>项目</small><select class="cv-select" data-action="competence-project" aria-label="选择项目" ${competenceLoading ? 'disabled' : ''}>${projectOptions.map(([id, label]) =>
+        `<option value="${h(id)}" ${id === competenceProject ? 'selected' : ''}>${h(label)}</option>`).join('')}</select></label>
+      <label class="cv-filter"><small>角色</small><select class="cv-select" data-action="competence-role" aria-label="选择角色"><option value="">全部角色</option>${Object.keys(view ? view.role_totals : {}).sort().map(r =>
+        `<option value="${h(r)}" ${r === competenceRole ? 'selected' : ''}>${h(roleLabel(r))}</option>`).join('')}</select></label>
+      ${button('competence-apply', competenceLoading ? '读取中…' : '查询', 'search', 'primary', competenceLoading ? 'disabled' : '')}
+    </form>
+    ${competenceLoading ? `<div class="score-loading"><span class="spinner"></span><span>正在读取${competenceScope === 'current' ? '本期实时数据（逐人读取，约 1–2 分钟）' : '全公司评分'}…</span></div>` : ''}
+    ${view && view.custom ? `<p class="hint cv-partial">本期尚未结束，禅道未正式出分。以下为按 ${h(scoreLabel(view.baseline_period || view.period))} 基线计算的<b>参考分</b>（${h(view.period.start)} 至 ${h(view.period.end)}），不参与正式排名。</p>` : ''}`;
+}
+function competenceTotals(view) {
+  const t = view.totals;
+  return `<div class="cv-totals">
+    <div class="cv-total"><small>全公司均分</small><strong>${fmt1(t.score)}</strong><em>${t.people} 人</em></div>
+    ${[['excellent','优秀',t.excellent],['good','良好',t.good],['average','一般',t.average],['poor','待提升',t.poor]].map(([id, label, count]) =>
+      `<div class="cv-total ${id}"><small>${label}</small><strong>${count}</strong><em>${pct(count, t.people)}%</em></div>`).join('')}
+    <div class="cv-total ai"><small>使用 AI 辅助</small><strong>${t.ai_users}</strong><em>${pct(t.ai_users, t.people)}% 的员工</em></div>
+  </div>
+  <div class="cv-dist" role="img" aria-label="等级分布">${[['excellent',t.excellent],['good',t.good],['average',t.average],['poor',t.poor]].map(([id, count]) =>
+    `<i class="${id}" style="width:${pct(count, t.people)}%" title="${scoreLevels.find(l => l[2] === id)[1]} ${count} 人"></i>`).join('')}</div>`;
+}
+function competenceOverview(view) {
+  const roles = Object.entries(view.role_totals || {}).sort((a, b) => b[1].score - a[1].score);
+  const dims = Object.entries(view.dimension_totals || {});
+  const top = (view.people || []).slice(0, 10);
+  return `<div class="cv-grid-2">
+    <section class="tile cv-card"><div class="between"><h3>等级分布</h3><small>${view.totals.people} 人</small></div>${competenceTotals(view)}</section>
+    <section class="tile cv-card"><div class="between"><h3>各角色均分</h3><small>按角色</small></div>
+      <div class="cv-role-list">${roles.map(([role, bucket]) => `<button type="button" class="cv-role" data-action="competence-role" ${data(role)}>
+        <span class="cv-role-name">${h(roleLabel(role))}<small>${bucket.count} 人</small></span>
+        ${metricBarCell(bucket.score)}${levelChip(bucket.score)}</button>`).join('') || '<p class="empty-line">暂无角色数据</p>'}</div>
+      <p class="hint">点击角色可查看该角色的维度对比。</p></section>
+  </div>
+  <section class="tile cv-card"><div class="between"><h3>维度均分</h3><small>全公司</small></div>
+    <div class="cv-dims">${dims.map(([dim, slot]) => `<div class="cv-dim"><small>${h(dim)}</small>${metricBarCell(slot.score)}<em>${slot.count} 人有数据</em></div>`).join('') || '<p class="empty-line">暂无维度数据</p>'}</div></section>
+  <section class="tile cv-card"><div class="between"><h3>前十名</h3>${button('competence-tab','查看全部排名','arrow','text',data('person'))}</div>
+    <ol class="cv-top">${top.map(p => `<li><button type="button" data-action="competence-person" ${data(p.account)}>
+      <span class="cv-rank ${p.rank <= 3 ? 'medal' : ''}">${p.rank}</span><span class="cv-avatar">${h((p.name || '?').slice(-2))}</span>
+      <span class="cv-name">${h(p.name)}<small>${h(roleLabel(p.role))}${p.projects.length ? ' · ' + h(p.projects.slice(0, 2).join('、')) + (p.projects.length > 2 ? ` 等 ${p.projects.length} 个项目` : '') : ''}</small></span>
+      <b class="cv-score ${scoreLevel(p.score)[2]}">${fmt1(p.score)}</b>${levelChip(p.score)}</button></li>`).join('')}</ol></section>`;
+}
+function competenceRoles(view) {
+  const metrics = competenceMetrics(view);
+  const roles = Object.entries(view.role_totals || {}).sort((a, b) => b[1].score - a[1].score);
+  const dims = [...new Set(metrics.map(m => m.dimension).filter(Boolean))];
+  // The role × dimension matrix ZenTao draws as red bars: mean score per metric within the role.
+  const matrix = dims.map(dim => {
+    const cells = metrics.filter(m => m.dimension === dim);
+    return `<div class="cv-matrix-row"><div class="cv-matrix-label">${h(dim)}</div>
+      ${roles.map(([role, bucket]) => {
+        const scores = cells.filter(m => !m.roles || m.roles[role]).map(m => bucket.metrics[m.key]?.score).filter(s => typeof s === 'number');
+        const mean = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
+        return `<div class="cv-matrix-cell" title="${h(roleLabel(role))} · ${h(dim)}"><small>${h(roleLabel(role))} · ${bucket.count} 人</small>${metricBarCell(mean)}</div>`;
+      }).join('')}</div>`;
+  }).join('');
+  const focus = competenceRole && view.role_totals[competenceRole] ? competenceRole : (roles[0] || [])[0] || '';
+  const focusBucket = view.role_totals[focus] || {metrics: {}, count: 0, score: 0};
+  // Each role has its own metric set; compare only the metrics the focused role actually scores,
+  // and skip reference metrics (weight 0) which never have a score.
+  const rolesMetrics = metrics.filter(m => !(m.roles && Object.keys(m.roles).length) || m.roles[focus]);
+  const scoredMetrics = rolesMetrics.filter(m => m.scored !== false);
+  return `<section class="tile cv-card"><div class="between"><h3>角色能力得分</h3><small>维度 × 角色 · 均分</small></div>
+    <div class="cv-matrix-head"><div></div>${roles.map(([role, bucket]) => `<div><strong>${h(roleLabel(role))}</strong><small>${bucket.count} 人 · 均分 ${fmt1(bucket.score)}</small></div>`).join('')}</div>
+    ${matrix || '<p class="empty-line">暂无角色数据</p>'}</section>
+  <div class="cv-grid-2">
+    <section class="tile cv-card"><div class="between"><h3>角色指标对比</h3>
+      <select class="cv-select" data-action="competence-role" aria-label="选择角色">${roles.map(([role]) => `<option value="${h(role)}" ${role === focus ? 'selected' : ''}>${h(roleLabel(role))}</option>`).join('')}</select></div>
+      <div class="cv-metric-rows">${scoredMetrics.map(m => `<div class="cv-metric-row"><small title="${h(m.name)}"><b>${h(m.name.replace(/（.*$/, ''))}</b><em>${h(m.dimension)}</em></small>
+        ${roles.map(([role, bucket]) => `<div class="cv-metric-col" title="${h(roleLabel(role))}">${metricBarCell(bucket.metrics[m.key]?.score)}</div>`).join('')}</div>`).join('')}</div>
+      <p class="hint">每行是一个指标，每列是一个角色；条形长度为该角色在此指标上的均分。</p></section>
+    <section class="tile cv-card"><div class="between"><h3>${h(roleLabel(focus))} · 维度构成</h3><small>${focusBucket.count} 人</small></div>
+      ${dims.map(dim => {
+        const scores = metrics.filter(m => m.dimension === dim).map(m => focusBucket.metrics[m.key]?.score).filter(s => typeof s === 'number');
+        const mean = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
+        return `<div class="cv-dim"><small>${h(dim)}</small>${metricBarCell(mean)}</div>`;
+      }).join('')}
+      ${competenceRole ? `<p class="hint">${button('competence-persons','查看该角色成员','arrow','text',data(competenceRole))}</p>` : ''}</section>
+  </div>`;
+}
+function competenceProjects(view) {
+  const projects = view.projects || [];
+  const people = view.people || [];
+  const metrics = competenceMetrics(view);
+  const dims = [...new Set(metrics.map(m => m.dimension).filter(Boolean))];
+  const scoped = !!competenceProject;
+  // Per project, the "项目综合能力" cards show one representative metric per dimension
+  // (the same choice ZenTao makes) with the mean current value across the project's people.
+  const projectMetric = (project, dim) => {
+    // Prefer a scored metric shared by the most roles (e.g. 任务完成效率), never a weight-0 reference.
+    const candidates = metrics.filter(m => m.dimension === dim && m.scored !== false);
+    const key = (candidates.find(m => /PerUnitTime/.test(m.key)) || candidates[0] || {}).key;
+    if (!key) return null;
+    const members = people.filter(p => p.projects.includes(project.name));
+    const values = members.map(p => num(p.metrics[key]?.value)).filter(v => v !== null);
+    const scores = members.map(p => p.metrics[key]?.score).filter(v => typeof v === 'number' && v > 0);
+    return {key, name: metrics.find(m => m.key === key).name, value: values.length ? values.reduce((a, b) => a + b, 0) / values.length : null,
+            score: scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null, count: values.length};
+  };
+  const unit = key => /Rate|Growth/.test(key) && ! /PerUnitTime/.test(key) ? '%' : '';
+  const nameOf = p => `<button type="button" class="cv-link" data-action="competence-project-open" ${data(String(p.id))} title="查看 ${h(p.name)} 的能力视图">${h(p.name)}</button>`;
+  return `<section class="tile cv-card"><div class="between"><h3>项目综合能力</h3><small>按项目参与人员均分${scoped ? ' · 已筛选' : ''}</small></div>
+    <div class="cv-project-cards">${projects.slice(0, 12).map(project => `<article class="cv-project${String(project.id) === competenceProject ? ' is-current' : ''}">
+      <header><strong>${nameOf(project)}</strong><small>${project.count} 人 · 均分 <b>${fmt1(project.score)}</b></small></header>
+      ${dims.map(dim => { const m = projectMetric(project, dim); if (!m) return '';
+        return `<div class="cv-pm"><small>${h(m.name.replace(/（.*$/, ''))}</small><strong>${m.value === null ? '—' : (Math.round(m.value * 100) / 100) + unit(m.key)}</strong>${metricBarCell(m.score)}</div>`; }).join('')}
+    </article>`).join('') || '<p class="empty-line">暂无项目数据</p>'}</div>
+    <p class="hint">点击项目名称可只看该项目成员；每个维度显示该维度第一个指标的当前均值。</p></section>
+  <section class="tile cv-card"><div class="between"><h3>项目排名</h3><small>${projects.length} 个项目</small></div>
+    <div class="ov-table" role="table">${projects.map((p, i) => `<div class="ov-row cv-project-row${String(p.id) === competenceProject ? ' is-current' : ''}" role="row">
+      <div class="ov-name"><strong>${i + 1}. ${nameOf(p)}</strong><small>${p.count} 人参与</small></div>
+      <div class="ov-progress"><div class="stage-track"><i class="${scoreLevel(p.score)[2]}" style="width:${Math.max(p.score, 3)}%"></i></div><small>${fmt1(p.score)}</small></div>
+      <div class="cv-project-people">${people.filter(x => x.projects.includes(p.name)).slice(0, 6).map(x => `<button type="button" class="cv-person-chip" data-action="competence-person" ${data(x.account)} title="${h(x.name)} · ${fmt1(x.score)}">${h(x.name)}</button>`).join('')}${p.count > 6 ? `<small>等 ${p.count} 人</small>` : ''}</div>
+    </div>`).join('')}</div></section>`;
+}
+function competenceTrend(view) {
+  const points = view.trend || [];
+  const metrics = competenceMetrics(view);
+  const dims = [...new Set(metrics.map(m => m.dimension).filter(Boolean))];
+  if (points.length < 2) return `<section class="tile cv-card"><p class="empty-line">趋势至少需要两个周期，禅道目前只返回了 ${points.length} 个。</p></section>`;
+  const labels = points.map(p => scoreLabel(p.period));
+  // Scores cluster in 50–100; start the Y axis at 50 so a 2-point move is visible.
+  const floor = 50;
+  const line = (values, cls) => {
+    const pts = values.map((v, i) => `${(i / (values.length - 1)) * 100},${100 - (typeof v === 'number' ? Math.max(v, floor) - floor : 0) * (100 / (100 - floor))}`).join(' ');
+    return `<polyline class="${cls}" points="${pts}" vector-effect="non-scaling-stroke"/>`;
+  };
+  const meanSeries = points.map(p => p.totals.score);
+  const dimSeries = dims.map(dim => ({dim, values: points.map(p => p.dimensions[dim]?.score ?? null)}));
+  return `<section class="tile cv-card"><div class="between"><h3>总分与维度走势</h3><small>${h(labels[0])} → ${h(labels[labels.length - 1])}</small></div>
+    <div class="cv-trend">
+      <div class="cv-trend-chart"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="趋势图">
+        ${[60, 70, 80, 90].map(y => `<line class="grid" x1="0" x2="100" y1="${(100 - y) * 2}" y2="${(100 - y) * 2}"/>`).join('')}
+        ${line(meanSeries, 'mean')}${dimSeries.map((d, i) => line(d.values, `dim d${i}`)).join('')}
+      </svg><div class="cv-trend-y">${[100, 90, 80, 70, 60, 50].map(v => `<span>${v}</span>`).join('')}</div><div class="cv-trend-x">${labels.map(l => `<span>${h(l.replace(/^\d{4} 年/, ''))}</span>`).join('')}</div></div>
+      <div class="cv-legend"><span class="mean">全公司均分</span>${dims.map((d, i) => `<span class="d${i}">${h(d)}</span>`).join('')}</div>
+    </div></section>
+  <section class="tile cv-card"><div class="between"><h3>逐期数据</h3></div>
+    <div class="cv-trend-table"><div class="cv-trend-row head"><span>周期</span><span>均分</span><span>人数</span><span>优秀</span>${dims.map(d => `<span>${h(d)}</span>`).join('')}</div>
+      ${points.map(p => `<div class="cv-trend-row"><span>${h(scoreLabel(p.period))}</span><b>${fmt1(p.totals.score)}</b><span>${p.totals.people}</span><span>${p.totals.excellent}</span>${dims.map(d => `<span>${fmt1(p.dimensions[d]?.score)}</span>`).join('')}</div>`).join('')}</div></section>`;
+}
+function competencePersons(view) {
+  const people = view.people || [];
+  const needle = competenceQuery.trim().toLowerCase();
+  const role = competenceRole;
+  const project = competenceProject ? (competence.projects || []).find(p => String(p.id) === competenceProject) : null;
+  const rows = people.filter(p => (!role || p.role === role) &&
+    (!needle || [p.name, p.account, p.role, ...p.projects].join(' ').toLowerCase().includes(needle)));
+  const shown = rows.slice(0, 200);
+  return `<section class="tile cv-card">
+    <div class="between cv-list-head"><div class="cv-list-title"><h3>${project ? h(project.name) + ' · ' : ''}个人明细</h3><small>${rows.length} 人${rows.length > shown.length ? `<span class="cv-more">，显示前 ${shown.length}</span>` : ''}</small></div>
+      <div class="cv-list-tools">${search('搜索姓名、账号或项目')}</div></div>
+    <div class="cv-table" role="table"><div class="cv-row head" role="row"><span>#</span><span>姓名</span><span>角色</span><span>项目</span><span>总分</span><span>等级</span></div>
+      ${shown.map(p => `<button type="button" class="cv-row" role="row" data-action="competence-person" ${data(p.account)}>
+        <span class="cv-rank ${p.rank <= 3 ? 'medal' : ''}">${p.rank}</span><span class="cv-name"><b>${h(p.name)}</b><small>${h(p.account)}</small></span>
+        <span>${h(roleLabel(p.role))}</span><span class="cv-clip" title="${h(p.projects.join('、'))}">${h(p.projects.slice(0, 2).join('、'))}${p.projects.length > 2 ? ` 等 ${p.projects.length} 个` : ''}</span>
+        <b class="cv-score ${scoreLevel(p.score)[2]}">${fmt1(p.score)}</b>${levelChip(p.score)}</button>`).join('') || '<p class="empty-line">没有符合条件的人员。</p>'}</div>
+  </section>`;
+}
+/* Per-person detail: 7 metric cards with value / μ / σ / Z / direction and the calculation prose.
+   Reuses the existing zentao-scores endpoint (one request per person, cached per account). */
+/* Keyed by the filter set so switching period / project never shows a stale detail. */
+const competenceDetailCache = {};
+async function loadCompetencePerson(account) {
+  const key = `${competencePeriod}|${competenceProject}|${competenceScope}`;
+  const cache = competenceDetailCache[key] ||= {};
+  competenceDetailLoading = true;
+  competenceDetail = cache[account] || null;
+  if (page === 'competence') showCompetence();
+  const person = competence.people.find(p => p.account === account);
+  // The running period is not scored by ZenTao, so the per-person endpoint has nothing newer than
+  // the last closed period. Show the reference metrics we already computed for the list instead.
+  if (competence.custom) {
+    cache[account] = {person, detail: {custom: true, metrics: Object.entries(person.metrics).map(([key, m]) => ({
+      field: key, name: m.name, dimension: m.dimension, value: m.value, score: m.score, weight: m.weight, direction: m.direction,
+      mu: null, sigma: null, z: null, formula: '', process: '', steps: m.steps || []}))}};
+  } else {
+    try {
+      const result = await post('zentao-scores', {period: competencePeriod, account});
+      cache[account] = {person, detail: result};
+    } catch (error) {
+      cache[account] = {person, detail: {error: error.message}};
+    }
+  }
+  competenceDetailLoading = false;
+  competenceDetail = cache[account];
+  if (page === 'competence') showCompetence();
+}
+function competencePersonView() {
+  const person = competenceDetail?.person, detail = competenceDetail?.detail;
+  if (!person) return competencePersons(competence);
+  const applied = detail && !detail.error ? detail : null;
+  const head = `<div class="between cv-person-head"><div>
+    <button type="button" class="text" data-action="competence-tab" ${data('person')}>${icon('back')}返回列表</button>
+    <h3>${h(person.name)} <small>${h(person.account)} · ${h(roleLabel(person.role))}${competence.custom ? ' · 参考分（本期）' : ` · 第 ${person.rank} 名`}</small></h3>
+    <p class="hint">${person.projects.length ? '参与项目：' + h(person.projects.join('、')) : '暂无参与项目'}</p></div>
+    <div class="cv-person-score"><strong class="${scoreLevel(person.score)[2]}">${fmt1(person.score)}</strong>${levelChip(person.score)}</div></div>`;
+  if (competenceDetailLoading && !applied && !(detail && detail.error)) return head + '<div class="score-loading"><span class="spinner"></span><span>正在读取该同事的指标明细…</span></div>';
+  if (!applied) return head + `<p class="empty-line">${h(detail && detail.error || '暂未查到明细')}</p>`;
+  const valid = applied.metrics.filter(m => m.weight > 0 && typeof m.score === 'number' && m.score > 0);
+  const weakest = valid.length ? valid.reduce((low, m) => (100 - m.score) * m.weight > (100 - low.score) * low.weight ? m : low, valid[0]) : null;
+  const cards = applied.metrics.filter(m => m.weight > 0).map(m => {
+    const s = typeof m.score === 'number' && m.score > 0 ? m.score : null;
+    const lvl = s === null ? null : scoreLevel(s);
+    const z = m.z;
+    const zText = z !== null && z !== undefined ? (z > 0 ? '+' : '') + Number(z).toFixed(2) + 'σ' : '—';
+    const steps = m.steps && m.steps.length
+      ? m.steps.filter(x => x.value !== undefined && x.value !== null && x.value !== '').map(x => `<li>${h(String(x.value))} · ${h(x.desc || '')}</li>`).join('')
+      : (m.process || '').split(/(?=\d\.\s)/).filter(x => x.trim()).slice(0, 5).map(x => `<li>${h(x.trim())}</li>`).join('');
+    return `<section class="tile score-detail ${lvl ? lvl[2] : 'na'}"><div class="between"><div><small>${h(m.dimension)} · 权重 ${Math.round(m.weight * 100)}%</small><h3>${h(m.name.replace(/（.*$/, ''))}</h3></div>
+        <div class="score-detail-value"><strong>${s === null ? '—' : s.toFixed(1)}</strong><small>${lvl ? lvl[1] : '未计分'}</small></div></div>
+      <div class="score-track">${lvl ? `<i class="${lvl[2]}" style="width:${Math.max(s, 3)}%"></i>` : ''}</div>
+      <dl class="score-facts"><div><dt>指标值</dt><dd>${h(String(m.value ?? '—'))}</dd></div><div><dt>基线 μ / σ</dt><dd>${m.mu ?? '—'} / ${m.sigma ?? '—'}</dd></div>
+        <div><dt>标准化 Z</dt><dd>${zText}</dd></div><div><dt>方向</dt><dd>${m.direction === 'Negative' ? '越低越好' : m.direction === 'Positive' ? '越高越好' : '—'}</dd></div></dl>
+      <details><summary>计算规则</summary><p>${h(m.formula)}</p></details>
+      ${steps ? `<details><summary>本次计算过程</summary><ol class="score-steps">${steps}</ol></details>` : ''}</section>`;
+  }).join('');
+  return head + `<div class="cv-person-meta">${weakest ? `<p class="hint">最大拉分项：${h(weakest.name.replace(/（.*$/, ''))}，拉低总分 ${((100 - weakest.score) * weakest.weight).toFixed(1)} 分</p>` : ''}
+    ${!applied.custom && applied.rank ? `<p>全公司同角色 <b>${applied.rank}</b> / ${applied.total}</p><p>同项目同事 <b>${applied.peer_rank ?? '-'}</b> / ${applied.peer_total}</p>` : ''}
+    ${applied.custom ? `<p>参考分 = 各指标按最近已出分周期的 μ/σ 基线折算后加权；本期结束后以禅道正式评分为准。</p>` : ''}</div>
+    <div class="score-grid">${cards}</div>
+    ${applied.total_process ? `<section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(applied.total_process)}</p></details></section>` : ''}`;
+}
+function showCompetence() {
+  const view = competence && !competence.error ? competence : null;
+  const head = competenceHead();
+  if (!state.connections.zentao_ready) {
+    $('#content').innerHTML = `<div class="page competence-page">${head}<section class="tile"><p class="empty-line">尚未连接禅道。${button('nav','去公司设置','link','text',data('company'))}</p></section></div>`;
+    return;
+  }
+  if (competenceLoading && !view) {
+    $('#content').innerHTML = `<div class="page competence-page">${head}<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div></div>`;
+    return;
+  }
+  if (!view) {
+    $('#content').innerHTML = `<div class="page competence-page">${head}<section class="tile"><p class="empty-line">${h(competence && competence.error || '暂未查到数据')}</p>
+      <div class="actions">${button('competence-refresh','再次读取','sync','primary')}</div></section></div>`;
+    return;
+  }
+  const tabs = `<div class="scopes cv-tabs" role="tablist">${competenceTabs.map(([id, label]) =>
+    button('competence-tab', label, '', competenceTab === id ? 'current' : '', data(id))).join('')}</div>`;
+  const body = competenceTab === 'roles' ? competenceRoles(view)
+    : competenceTab === 'projects' ? competenceProjects(view)
+    : competenceTab === 'trend' ? competenceTrend(view)
+    : competenceTab === 'person' ? competencePersonView()
+    : competenceOverview(view);
+  const fresh = competence.loaded ? `更新于 ${new Date(competence.loaded).toTimeString().slice(0, 5)}` : '';
+  $('#content').innerHTML = `<div class="page competence-page${competenceLoading ? ' is-refreshing' : ''}">${head}
+    <div class="between cv-toolbar"><div>${tabs}<small class="cv-fresh">${h(fresh)}</small></div></div>${body}</div>`;
+}
+/* CSV export of the ranking table. Values are quoted; a leading = + - @ is neutralised so Excel
+   does not treat a name as a formula. */
+function competenceCSV() {
+  const view = competence && !competence.error ? competence : null;
+  if (!view) return '';
+  const metrics = competenceMetrics(view);
+  const cell = value => { let v = String(value ?? ''); if (/^[=+\-@]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; };
+  const header = ['排名', '姓名', '账号', '角色', '总分', '等级', '参与项目数', '参与项目', ...metrics.map(m => m.name + ' 得分'), ...metrics.map(m => m.name + ' 当前值')];
+  const rows = view.people.map(p => [p.rank, p.name, p.account, roleLabel(p.role), fmt1(p.score), scoreLevel(p.score)[1], p.projects.length, p.projects.join('、'),
+    ...metrics.map(m => fmt1(p.metrics[m.key]?.score)), ...metrics.map(m => p.metrics[m.key]?.value ?? '')]);
+  return '\ufeff' + [header, ...rows].map(row => row.map(cell).join(',')).join('\r\n');
+}
+function downloadCompetence() {
+  if (!competence || competence.error) return notice('暂无可导出的数据。', true);
+  const blob = new Blob([competenceCSV()], {type: 'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url; link.download = `能力视图-${(competence.period?.id || '').replace(/[^0-9A-Za-z-]/g, '')}.csv`;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notice('已导出 CSV。');
+}
+/* ---- Week口径：固定周一到周日（规则见 task-scope.js） ---- */
+/* The week a task belongs to: ZenTao tasks carry their Monday; local tasks fall back to the
+   last-updated day normalised to its Monday. */
+/* Single-person view: one list of "this week's tasks", no stage filter.
+   Range = tasks of the viewed week + unfinished tasks carried over from earlier weeks.
+   Default scope is 进行中; finished tasks only show under 已完成. */
 function filtered() {
   const needle = query.toLowerCase().trim();
-  return state.tasks.filter(t => t.archived === (page === 'archive') &&
-    (!scope || (scope === 'mine' ? isMine(t.stage) : t.week === state.week)) &&
-    (!filter || t.stage === filter) && (!project || t.project === project) &&
+  const want = page === 'archive' ? 'removed' : scope;
+  // 已删除 = 本机已归档的任务 (ZenTao-deleted tasks never reach the workbench; local hard delete is permanent).
+  return state.tasks.filter(t => (want ? taskScope(t) === want : !t.archived) &&
+    (want === 'removed' || inWeekView(t, viewWeek)) &&
+    (!project || t.project === project) &&
     [t.name, t.project, t.release, t.week ? '#' + t.id : '本机'].join(' ').toLowerCase().includes(needle));
+}
+function weekPicker() {
+  // Every week from the earliest task up to next week, so empty weeks are reachable too.
+  const present = [...new Set(state.tasks.filter(t => !t.archived).map(taskWeekOf).filter(Boolean))];
+  const latest = shiftDay(state.week, 7);
+  let cursor = present.length ? present.sort()[0] : state.week;
+  const all = [];
+  while (cursor <= latest) { all.push(cursor); cursor = shiftDay(cursor, 7); }
+  if (!all.includes(viewWeek)) all.push(viewWeek);
+  all.sort().reverse();
+  return `<select id="week-select" aria-label="按周查看">${all.map(w =>
+    `<option value="${h(w)}" ${w === viewWeek ? 'selected' : ''}>${h(weekLabel(w))}</option>`).join('')}</select>`;
+}
+function syncWeekCaption() {
+  const node = $('.page-head .week-caption');
+  if (node) node.textContent = weekLabel(viewWeek) + (viewWeek === state.week ? ' · 本周' : '');
 }
 function listControls() {
   const projects = [...new Set(state.tasks.filter(t=>t.project && t.archived === (page === 'archive')).map(t=>t.project))];
   if (!projects.includes(project)) project = '';
+  // 全部 first, but 进行中 stays the default selection (scope='open').
+  const scopes = page === 'archive' ? [['','全部']] : [['','全部'], ['open','进行中'], ['done','已完成'], ['removed','已删除']];
   return `<div class="filters">${search('搜索任务、项目或编号')}
     <div class="inline">
-      <select aria-label="按阶段筛选" id="filter">${options({'':'全部阶段', ...stages}, filter)}</select>
+      <div class="week-nav">${button('week-prev','‹','','mini','prev')}${weekPicker()}${button('week-next','›','','mini','next')}</div>
       <select aria-label="按项目筛选" id="project">${options({'':'全部项目', ...Object.fromEntries(projects.map(p=>[p,p]))}, project)}</select>
     </div>
-    <div class="scopes">${[['','全部'], ['mine','待我处理'], ['week','本周禅道']].map(([id,label]) =>
+    <div class="scopes">${scopes.map(([id,label]) =>
       button('scope',label,'',id === scope ? 'current':'',data(id))).join('')}</div></div>`;
+}
+/* Hours progress for the list row: consumed / estimate, plus what is left. */
+function hoursCell(t) {
+  const estimate = Number(t.estimate ?? t.consumed ?? 0) || 0;
+  const consumed = Number(t.consumed) || 0;
+  const remaining = Math.max(0, estimate - consumed);
+  const percent = estimate ? Math.min(100, Math.round(consumed / estimate * 100)) : 0;
+  return `<span class="hours-bar" title="预计 ${h(String(estimate))}h · 已消耗 ${consumed}h · 剩余 ${remaining}h"><i style="width:${percent}%"></i><b>${consumed}<small>/${estimate}h</small></b></span>`;
+}
+/* Empty-state copy that tells "nothing this week" apart from "filtered out". */
+function listEmptyText() {
+  if (query.trim() || project) return '没有符合条件的任务，试试清空搜索或项目筛选。';
+  const any = state.tasks.filter(t => !t.archived && inWeekView(t, viewWeek));
+  if (!any.length) return viewWeek === state.week ? '本周还没有任务。可以同步禅道、导入任务或新建本机任务。' : '这一周没有任务记录。';
+  if (scope === 'open') return any.some(t => taskScope(t) === 'done') ? '本周任务都已完成。' : '没有进行中的任务。';
+  if (scope === 'done') return '这一周还没有已完成的任务。';
+  return '没有符合条件的任务。';
 }
 function refreshList() {
   if (!$('#rows')) return;
   const rows = filtered();
-  $('#task-count').textContent = state.tasks.filter(t => !t.archived).length || '';
+  $('#task-count').textContent = openTaskCount(state.week) || '';
   const node = $('#rows');
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
-  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''}" type="button" data-action="detail" ${data(t.key)}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span>${stageTag(t.stage)}</div>
+  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}" type="button" data-action="detail" ${data(t.key)}>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}</div>
     <strong>${h(t.name)}</strong>
-    <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span>${h(t.deadline.slice(5))} 截止</span>`:''}</div>
-    </button>`).join('') || '<div class="nothing">没有符合条件的任务</div>';
+    ${hoursCell(t)}
+    <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
+    </button>`).join('') || `<div class="nothing">${h(listEmptyText())}</div>`;
   if (rows.length > shown.length) node.insertAdjacentHTML('beforeend',button('more',`继续加载（剩余 ${rows.length-shown.length} 项）`,'','text'));
   node.scrollTop = position;
 }
@@ -708,7 +1155,7 @@ function applyFilters() {
     if (!rows.length) {
       generation++;
       task=null;
-      $('#detail').innerHTML=blank('没有匹配的任务','请调整左侧的搜索条件。',button('reset','清空筛选'));
+      $('#detail').innerHTML=blank('没有匹配的任务', h(listEmptyText()), button('reset','清空筛选'));
     } else {
       try { await openTask(rows[0].key); }
       catch (error) { notice(error.message,true); }
@@ -719,7 +1166,7 @@ function blank(title, sub, buttons='', role=currentRole()) {
   return `<div class="blank ${role}">${art(role)}<h2>${h(title)}</h2><p>${h(sub)}</p><div class="actions">${buttons}</div></div>`;
 }
 function welcome() {
-  if (page === 'archive') return blank('还没有归档任务','归档只收起本机任务，随时可以恢复。', button('nav','返回我的任务','back','',data('tasks')));
+  if (page === 'archive') return blank('还没有归档任务','归档只收起本机任务，随时可以恢复。', button('nav','返回本周任务','back','',data('tasks')));
   const ready = state.connections.zentao_ready;
   return blank(ready ? '同步本周的禅道任务' : '从一项任务开始',
     ready ? '读取指派给你的任务和工时，保留已补充的本机资料。' : '连接禅道，获取指派给你的任务。也可以先建一项本机任务。',
@@ -735,11 +1182,14 @@ async function showList(key) {
   refreshList();
   const first = filtered().find(t => t.key === key) || filtered()[0];
   if (first) await openTask(first.key);
-  else $('#detail').innerHTML = blank('没有匹配的任务','请调整左侧的搜索条件。',button('reset','清空筛选'));
+  else $('#detail').innerHTML = blank('没有匹配的任务', h(listEmptyText()), button('reset','清空筛选'));
 }
 async function openTask(key,profile_id='',story_id='') {
   const version = ++generation;
   markDirty(false);
+  // The drawer may still hold the previous task's form. Drop it *before* rebuilding #detail so no
+  // input (labels, conditions, configuration) of one task can survive into another task's drawer.
+  discardTaskDrawer();
   task = null;
   tab = '';
   if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
@@ -836,6 +1286,79 @@ function caseRow(c={}) {
     ${mini('remove-case','移除用例','close')}</div>
     <textarea rows="1" maxlength="2000" aria-label="实际结果" class="actual" placeholder="记录实际结果或复现步骤">${h(c.actual)}</textarea></div>`;
 }
+/* Bug-fix tab: the ZenTao Bug, the four steps in order, the current step's action and every record. */
+const BUG_STEP_DONE = {triage:'已定位', fix:'已修复', commit:'已提交', resolve:'已回写'};
+function bugfixPanel(t) {
+  const fx = t.bugfix || {bug:'', step:'triage', records:[]};
+  const bug = fx.detail || {};
+  const steps = t.bug_steps || [];
+  const done = t.bug_step_done || 0;
+  const current = steps[done] || null;
+  const run = state.runs.find(r => r.task === t.key && r.kind === 'bug:' + (current?.id || ''));
+  return `${bugCard(fx, bug)}
+    <section class="bug-steps" aria-label="修复步骤"><ol class="bug-step-bar">${steps.map((s, i) => {
+      const state = i < done ? 'done' : i === done ? 'current' : 'todo';
+      return `<li class="bug-step ${state}" title="${h(s.hint)}"><i>${i < done ? '✓' : i + 1}</i><span>${h(s.name)}</span></li>`;
+    }).join('')}</ol>
+    ${current ? `<p class="hint bug-step-hint">${h(current.hint)}</p>` : '<p class="hint">这个 Bug 的修复步骤已全部完成。</p>'}</section>
+    ${current ? currentStepCard(t, current, run) : ''}
+    <section class="stack small-gap"><h3>处理记录</h3>
+      ${fx.records.length ? fx.records.map(recordCard).join('') : '<p class="hint">每个步骤完成后，记录会保留在这里，并随「回写禅道」一起写进 Bug 备注。</p>'}</section>`;
+}
+function bugCard(fx, bug) {
+  if (!fx.bug) return `<section class="stack small-gap"><h3>禅道 Bug</h3>
+    <div class="inline">${input('bug','Bug 编号或详情链接','','粘贴 bug-view-123.html 链接或编号','maxlength="2000"')}
+      ${button('bug-bind','读取 Bug','link','primary')}</div>
+    <p class="hint">读取后会把标题、复现步骤、严重程度和处理动态带进来，后续步骤按这个 Bug 进行。</p></section>`;
+  const facts = [['严重程度', bug.severity], ['优先级', bug.pri], ['状态', bug.status], ['产品', bug.product],
+                 ['模块', bug.module], ['创建人', bug.opened_by], ['创建日期', bug.opened_at]].filter(([, v]) => v);
+  return `<section class="bug-card stack small-gap"><div class="between">
+      <h3><span class="bug-id">Bug #${h(fx.bug)}</span> ${h(bug.title || '')}</h3>
+      <span class="actions">${bug.url ? `<a class="button text" href="${h(bug.url)}" target="_blank" rel="noopener">${icon('link')} 禅道</a>` : ''}
+        ${button('bug-rebind','换一个 Bug','pen','text')}</span></div>
+    <div class="task-facts bug-facts">${facts.map(([k, v]) => `<span class="fact"><small>${h(k)}</small>${h(v)}</span>`).join('')}</div>
+    ${bug.steps ? `<details class="source" open><summary>复现步骤</summary><p>${h(bug.steps)}</p></details>` : ''}
+    ${(bug.upstream_links || []).length ? `<p class="hint">相关：${bug.upstream_links.map(l => `<a href="${h(l)}" target="_blank" rel="noopener">${h(l.replace(/^https?:\/\//, '').slice(0, 48))}</a>`).join(' · ')}</p>` : ''}
+    ${(bug.history || []).length ? `<details class="source"><summary>禅道处理动态 · ${bug.history.length}</summary>
+      ${bug.history.map(e => `<p><small>${h(e.when)} ${h(e.who)} ${h(e.action)}</small>${e.note ? `<br>${h(e.note)}` : ''}</p>`).join('')}</details>` : ''}
+    <div id="bug-rebind-row" hidden>${input('bug','新的 Bug 编号或链接','','粘贴 bug-view-123.html 链接或编号','maxlength="2000"')}
+      ${button('bug-bind','读取','check','primary')}</div></section>`;
+}
+function currentStepCard(t, step, run) {
+  const running = run?.state === 'running';
+  const primary = step.ai
+    ? button('bug-step', running ? `AI 正在${step.name}` : `运行 AI · ${step.name}`, 'ai', 'primary', `${data(step.id)}${running ? ' disabled' : ''}`)
+    : step.id === 'commit'
+      ? button('bug-step', '提交本步改动', 'check', 'primary', data('commit'))
+      : button('bug-resolve', '回写禅道并标记已解决', 'external', 'primary');
+  return `<section class="bug-current stack small-gap" data-step="${h(step.id)}">
+    <div class="between"><strong>当前步骤 · ${h(step.name)}</strong>
+      ${running ? button('stop','停止运行','','',data(run.id)) : ''}</div>
+    ${step.ai ? `<div id="report">${runReport(task)}</div>` : ''}
+    ${step.id === 'resolve' ? resolveForm(t) : ''}
+    ${step.id === 'commit' ? commitHint(t) : ''}
+    <div class="between"><span class="actions">${primary}${step.ai && run?.state === 'finished' ? button('bug-accept', `采纳为「${step.name}」记录`, 'enter') : ''}</span>
+      <small>${h(step.hint)}</small></div></section>`;
+}
+function commitHint(t) {
+  const proof = t.inspection;
+  return proof ? `<div class="source"><strong>将提交自「修复代码」以来的改动</strong>
+    <pre>${h([proof.status, proof.stat].filter(Boolean).join('\n') || '未发现代码变更')}</pre></div>` :
+    '<p class="hint">提交前会先检查本地改动。提交信息格式：fix(bug #编号): 标题。AI 不会自己执行 Git 提交。</p>';
+}
+function resolveForm(t) {
+  const commits = (t.bugfix?.records || []).filter(r => r.commit).map(r => r.commit);
+  return `<div class="stack small-gap">${area('bug_comment','处理记录（写入禅道备注）','',
+      '根因、改动文件、验证步骤。留空则只写提交记录。', 5, 6000)}
+    <div class="grid">${input('bug_build','解决版本','trunk','如 trunk / 2.3.1','maxlength="100"')}
+      ${select('bug_resolution','解决方案',{fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'},'fixed')}</div>
+    ${commits.length ? `<p class="hint">将附带提交记录：${commits.map(h).join('、')}</p>` : ''}</div>`;
+}
+function recordCard(r) {
+  const names = {triage:'定位分析', fix:'修复代码', commit:'提交改动', resolve:'回写禅道'};
+  return `<div class="event bug-record"><div class="between"><strong>${h(names[r.step] || r.step)}</strong><small>${h(r.time.slice(0,19).replace('T',' '))}</small></div>
+    ${r.commit ? `<p><code>${h(r.commit)}</code></p>` : ''}${r.summary ? `<pre>${h(r.summary)}</pre>` : ''}${r.comment ? `<p>${h(r.comment)}</p>` : ''}</div>`;
+}
 function verification(t) {
   const proof = t.inspection;
   return `<div id="report">${runReport(t)}</div>
@@ -860,62 +1383,288 @@ function timeline(t) {
       '<p>暂时没有流转记录。</p>'}`;
 }
 function footerActions(t) {
+  // Single-person flow: no hand-off buttons. Keep archive/delete/save; config lives in the drawer.
   if (t.archived) return button('restore','恢复任务','back','primary');
   let result = !t.key ? button('cancel-new','取消','','quiet') : '';
   result += button('save',t.key?'保存':'创建任务','',t.key?'':'primary');
-  if (!t.key) return result;
-  if (t.stage !== 'product') result += button('back','退回','','quiet');
-  if (isMine(t.stage)) result += button('advance', {product:'交给 UI',ui:'交给研发',dev:'提交测试',qa:'验收通过',release:'记录发布'}[t.stage],'','primary');
-  else if (t.stage !== 'done') result += button('switch-stage',`切换至${roles[t.stage]?.[0] || '测试'}`,'switch','quiet');
   return result;
+}
+/* Hero action bar for a saved task: finish (if still open), develop, config, AI. */
+function heroActions(t) {
+  if (t.archived || !t.key) return '';
+  const actions = [];
+  if (!isFinished(t)) actions.push(button('finish', '完成', 'check', 'primary finish-hero'));
+  actions.push(button('develop','开发','code'));
+  actions.push(button('config','配置与资料','settings'));
+  return actions.join('');
+}
+function deadlineLabel(t) {
+  if (!t.deadline || t.deadline.startsWith('0000')) return '';
+  const late = t.deadline < state.today && !isFinished(t);
+  return `<span class="fact ${late ? 'late' : ''}">${h(t.deadline.slice(5))} 截止${late ? ' · 已逾期' : ''}</span>`;
 }
 function renderTask(keepPosition=false) {
   const t = task;
-  const tabs = {requirement:'需求与设计', setup:currentRole()==='dev'?'任务设置':'AI 与规范',
-    verify:currentRole()==='qa'?'测试验收':'自测与验收', history:'流转记录'};
-  if (!tab) tab = currentRole() === 'qa' && t.key ? 'verify' : 'requirement';
   const detail = $('#detail');
-  const top = keepPosition ? $('.form-scroll', detail)?.scrollTop : 0;
-  const role = currentRole();
-  const buttons = t.archived ? '' : button('preview',roles[role][2],'ai','ai-button');
-  detail.innerHTML = `<div class="detail-head">
-    ${pipeline(t.stage)}
+  const editing = !t.key;
+  // First layer: what the task is, where it stands, and the one action that matters this week.
+  const hero = `<div class="task-hero${isFinished(t) ? ' finished' : ''}">
     <div class="between title">
       <div><div class="byline">${t.week ? (external(t.url,'禅道 #' + t.id) || '禅道 #'+h(t.id)) : '本机任务'}<span>·</span>${h(t.project || '未分配项目')} ${h(t.release)}</div>
       <h2>${h(t.name || '新建任务')}${t.profile_id ? button('goto-project','查看项目','folder','text',data(t.profile_id)):''}</h2></div>
-      <div class="actions">${buttons}${t.key && !t.archived ? mini('archive','归档任务','archive')+mini('task-delete','删除任务','trash'):''}</div></div>
-    <div class="tabs">${Object.entries(tabs).map(([key,name])=>button('tab',name,'',tab===key?'current':'',data(key))).join('')}</div>
+      <div class="actions">${t.key && !t.archived ? mini('archive','归档任务','archive')+mini('task-delete','删除任务','trash'):''}</div></div>
+    ${editing ? '' : `<div class="task-facts">
+      <span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>
+      ${(t.labels || []).map(id => `<span class="fact task-label label-${h(id)}" title="${h(LABEL_INFO[id]?.help || '')}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}
+      ${t.bugfix?.bug ? `<a class="fact bug-tag" href="${h(t.bugfix.detail?.url || '#')}" target="_blank" rel="noopener" title="${h(t.bugfix.detail?.title || '')}">Bug #${h(t.bugfix.bug)}${t.bugfix.detail?.severity ? ' · ' + h(t.bugfix.detail.severity) : ''}</a>` : ''}
+      ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
+      ${deadlineLabel(t)}
+      ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
+      ${t.week && Number(t.remaining) ? `<span class="fact">剩余 <b>${h(String(t.remaining))}</b> 小时</span>` : ''}
     </div>
-    <form id="task-form" class="form-scroll">
-      <fieldset ${t.archived?'disabled':''}>
-        <div data-panel="requirement" class="stack" ${tab!=='requirement'?'hidden':''}>
-        ${taskIdentity(t)}
-        ${requirement(t)}</div>
-        <div data-panel="setup" class="stack" ${tab!=='setup'?'hidden':''}>${setup(t)}</div>
-        <div data-panel="verify" class="stack" ${tab!=='verify'?'hidden':''}>${verification(t)}</div>
-      </fieldset>
-      <div data-panel="history" class="stack" ${tab!=='history'?'hidden':''}>${timeline(t)}</div>
-    </form>
+    <div class="task-hero-actions">${heroActions(t)}</div>`}
+  </div>`;
+  detail.innerHTML = `${hero}<div class="form-scroll" id="task-form-wrap" ${editing ? '' : 'hidden'}>${taskFormHTML(t)}</div>
+    <section class="task-week" id="task-week" ${editing ? 'hidden' : ''}>
+      <div class="between"><h3>工时记录 <small class="week-caption">${h(weekLabel(task.week || state.week))}</small></h3><span class="basis" id="week-hours-hint"></span></div>
+      <div id="task-week-rows" class="stack small-gap"><div class="blank small">正在读取工时…</div></div>
+      <div class="inline week-actions">
+        ${button('week-add','＋ 记一笔工时','','quiet')}
+        ${button('week-save','保存草稿','','', 'hidden')}
+        ${button('week-submit','写入禅道','check','primary','hidden')}
+      </div>
+      <p class="warning" id="week-feedback" role="status" aria-live="polite" hidden></p>
+    </section>
     <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
   updateContext();
-  $('.form-scroll').scrollTop = top || 0;
-  if (!library || library.role !== role) {
-    readLibrary().then(()=>{
-      if (task === t && $('#checks')) $('#checks').innerHTML = skillChecks(t);
-    });
+  if (editing) {
+    $('[name=name]')?.focus();
+    return;
   }
+  // Drawer content is rendered lazily on open; the form is built once and re-used so unsaved input survives tab switches.
+  if (!library || library.role !== currentRole()) readLibrary();
+  loadTaskWeek();
+}
+/* Finish / develop reuse the dialogs that already live on the work-tasks page (deep link, then return). */
+function finishFromTask() {
+  if (dirty && !leave()) return;
+  location.href = '/daily/tasks?from=workspace&finish=' + encodeURIComponent(task.id);
+}
+function developFromTask() {
+  if (dirty && !leave()) return;
+  location.href = '/daily/tasks?from=workspace&develop=' + encodeURIComponent(task.id);
+}
+function taskFormHTML(t) {
+  const bugfix = (t.labels || []).includes('bug');
+  // New tasks start on the requirement tab (name lives there); the drawer for saved tasks opens on config.
+  // Bug-fix tasks get a dedicated tab that carries the Bug and the fix steps.
+  const tabs = {bugfix:'修 Bug', config:'配置与资料', requirement:'需求与设计', verify:currentRole()==='qa'?'测试验收':'自测与验收', history:'流转记录'};
+  if (!tab || !tabs[tab]) tab = t.key ? (bugfix ? 'bugfix' : 'config') : 'requirement';
+  return `<div class="detail-head drawer-tabs"><div class="tabs">${Object.entries(tabs).filter(([key]) => key !== 'bugfix' || bugfix).map(([key,name]) =>
+    button('tab',name,'',tab===key?'current':'',data(key))).join('')}</div></div>
+    <form id="task-form" class="form-scroll">
+      <fieldset ${t.archived?'disabled':''}>
+        <div data-panel="bugfix" class="stack" ${tab!=='bugfix'?'hidden':''}>${bugfix ? bugfixPanel(t) : ''}</div>
+        <div data-panel="config" class="stack" ${tab!=='config'?'hidden':''}>${setup(t)}</div>
+        <div data-panel="requirement" class="stack" ${tab!=='requirement'?'hidden':''}>
+        ${taskIdentity(t)}
+        ${requirement(t)}</div>
+        <div data-panel="verify" class="stack" ${tab!=='verify'?'hidden':''}>${verification(t)}</div>
+      </fieldset>
+      <div data-panel="history" class="stack" ${tab!=='history'?'hidden':''}>${timeline(t)}</div>
+    </form>`;
+}
+/* Second layer: the configuration drawer. The #task-form node is moved between the page (new task)
+   and the drawer (saved task) so unsaved input survives closing and re-opening. */
+function openTaskDrawer(panel='config') {
+  const drawer = $('#task-drawer');
+  if (!drawer || !task?.key) return;
+  if (modal.open) closeModal(true);
+  // Unsaved edits belong to the task shown in this form. Re-opening the drawer keeps them; switching
+  // tasks goes through openTask(), which discards the drawer, so edits never leak across tasks.
+  if (dirty && !confirm('有未保存的修改，继续编辑？')) return;
+  // Only the current task's form may live in the drawer; remove any stale copy first.
+  $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
+  $('#drawer-body').appendChild($('#task-form-wrap'));
+  $('#task-form-wrap').hidden = false;
+  switchTab(panel);
+  $('#drawer-title').textContent = task.name;
+  $('#drawer-subtitle').textContent = `#${task.id} · ${task.project || '未分配项目'}`;
+  if (!drawer.open) drawer.showModal();
+  if (!library || library.role !== currentRole()) readLibrary().then(() => { if ($('#checks')) $('#checks').innerHTML = skillChecks(task); });
+}
+function closeTaskDrawer() {
+  const drawer = $('#task-drawer');
+  if (!drawer?.open) return;
+  // No ``busy`` check here: the button path runs inside guarded() which has already set ``busy``.
+  if (dirty && !confirm('有未保存的修改，仍然关闭？')) return;
+  // Closing with unsaved edits means "discard": rebuild the form from the saved task so the next
+  // open shows this task's own configuration instead of what was just abandoned. The stale form is
+  // removed first; ``parkTaskForm`` (bound to the dialog's async ``close`` event) would otherwise
+  // rescue it back into #detail.
+  const discard = dirty;
+  drawer.close();
+  if (discard) {
+    $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
+    markDirty(false);
+    renderTask(true);
+  }
+}
+/* Switching tasks: close the drawer without prompting and drop the previous task's form entirely.
+   Called from openTask() before #detail is rebuilt, so the drawer can never keep a stale form. */
+function discardTaskDrawer() {
+  const drawer = $('#task-drawer');
+  if (!drawer) return;
+  if (drawer.open) drawer.close();
+  $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
+}
+/* When the drawer closes, park the form back in the page (hidden) so re-opening keeps its state. */
+function parkTaskForm() {
+  const wrap = $('#task-form-wrap');
+  const host = $('#detail');
+  if (wrap && host && !host.contains(wrap)) host.insertBefore(wrap, $('#task-week'));
+  if (wrap) wrap.hidden = true;
+}
+/* Hours are tracked per task-week: a task from last week is logged against that week, not this one. */
+const openTaskWeek = () => task?.week || state.week;
+function loadTaskWeek() {
+  const host = $('#task-week-rows');
+  if (!host || !task?.key) return;
+  const key = task.key;
+  request('/api/work-tasks/task-week', {task_id: task.id, date: openTaskWeek()})
+    .then(data => {
+      if (!task || task.key !== key || !$('#task-week-rows')) return;
+      weekState = data;
+      renderTaskWeek();
+    })
+    .catch(error => {
+      if (!$('#task-week-rows')) return;
+      host.innerHTML = `<p class="warning">${h(error.message)}</p>`;
+    });
+}
+/* ---- 本周工时（任务页第一层） ---- */
+const weekDayLabel = day => `${Number(day.slice(5, 7))}/${Number(day.slice(8))} 周${'日一二三四五六'[new Date(day + 'T00:00:00').getDay()]}`;
+const weekStatusText = {written: '已写入', sending: '待核对', draft: '草稿'};
+function hourText(value) {
+  const n = Number(value) || 0;
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+function weekEntry(day) {
+  return (weekState?.days || []).find(item => item.day === day);
+}
+function renderTaskWeek() {
+  const host = $('#task-week-rows');
+  if (!host || !weekState || !task) return;
+  const start = openTaskWeek(), today = state.today;
+  const days = Array.from({length: 7}, (_, i) => shiftDay(start, i));
+  const sum = pred => (weekState.days || []).reduce((total, d) => total + d.rows.filter(pred).reduce((s, r) => s + Number(r.hours || 0), 0), 0);
+  const written = sum(r => r.status === 'written'), draft = sum(r => r.status === 'draft');
+  $('#week-hours-hint').textContent = weekState.days.length
+    ? `已写入 ${hourText(written)}h${draft ? ` · 草稿 ${hourText(draft)}h` : ''} · 任务累计 ${hourText(weekState.consumed)}h`
+    : '这一周没有工时记录';
+  const future = day => day > today;
+  const locked = isFinished(task) || task.archived;
+  const block = day => {
+    const entry = weekEntry(day), rows = entry?.rows || [], logs = entry?.logs || [];
+    const isToday = day === today;
+    // Hours already written on a later day lock this (earlier) day for this task.
+    const writtenLater = (weekState?.latest_written || '') > day;
+    const editable = !future(day) && !locked && !writtenLater;
+    const pending = rows.some(r => r.status === 'sending');
+    const header = `<div class="week-day-head"><span class="week-day${isToday ? ' today' : ''}">${weekDayLabel(day)}</span>${isToday ? '<small>今天</small>' : ''}${future(day) ? '<small>未到</small>' : ''}</div>`;
+    const writtenRows = logs.map(log => `<div class="week-row written"><span class="hours-num">${hourText(log.hours)}h</span><span class="clip">${h(log.work)}</span><span class="week-state">已写入</span></div>`).join('');
+    const draftRows = rows.map(row => weekRowHTML(row, editable)).join('');
+    const addable = editable && !pending;
+    return `<div class="week-day-block${isToday ? ' today' : ''}" data-day="${day}">${header}${writtenRows}${draftRows}
+      ${addable ? `<button type="button" class="text week-add-day" data-action="week-add" ${data(day)}>＋ 记一笔</button>` : ''}
+      ${writtenLater && !locked ? '<p class="hint">更晚的日期已写入工时，这一天不能再补录。</p>' : ''}
+      ${pending ? '<p class="warning">有待核对的写入结果，请到「工时明细」核对。</p>' : ''}
+    </div>`;
+  };
+  // Current week: today first so the common case needs no scrolling. Other weeks: natural order.
+  const order = days.includes(today) ? [today, ...days.filter(d => d !== today)] : days;
+  host.innerHTML = order.map(block).join('');
+  updateWeekControls();
+}
+function weekRowHTML(row, editable) {
+  if (row.status !== 'draft' || !editable) {
+    const label = weekStatusText[row.status] || row.status;
+    return `<div class="week-row ${h(row.status)}"><span class="hours-num">${hourText(row.hours)}h</span><span class="clip">${h(row.work)}</span><span class="week-state">${label}</span></div>`;
+  }
+  return `<div class="week-row editable draft" data-row-id="${h(row.id)}">
+    <input type="number" name="hours" min="1" max="24" step="1" value="${hourText(row.hours)}" aria-label="小时" required>
+    <input type="text" name="work" maxlength="600" value="${h(row.work)}" aria-label="工作内容" placeholder="做了什么" required>
+    <span class="week-state">草稿</span>
+    ${mini('week-remove','移除','trash',data(row.id))}
+  </div>`;
+}
+function collectWeekRows(day) {
+  return $$(`.week-day-block[data-day="${day}"] .week-row.editable`).map(rowEl => ({
+    id: rowEl.dataset.rowId || undefined, task_id: task.id, mode: 'log',
+    hours: $('[name=hours]', rowEl).value, work: $('[name=work]', rowEl).value,
+  }));
+}
+function weekDirtyDays() {
+  return $$('.week-day-block').filter(block => block.querySelector('.week-row.editable')).map(block => block.dataset.day);
+}
+function updateWeekControls() {
+  const dirty = weekDirtyDays().length > 0;
+  const drafts = (weekState?.days || []).some(d => d.rows.some(r => r.status === 'draft'));
+  const save = $('#week-save'), submit = $('#week-submit');
+  if (save) { save.hidden = !dirty; save.disabled = busy; }
+  if (submit) { submit.hidden = dirty || !drafts; submit.disabled = busy; }
+}
+function weekFeedback(text = '', warning = false) {
+  const node = $('#week-feedback');
+  if (!node) return;
+  node.hidden = !text;
+  node.textContent = text;
+  node.classList.toggle('error', !!warning);
+}
+async function weekSave() {
+  for (const day of weekDirtyDays()) {
+    const rows = collectWeekRows(day);
+    if (rows.some(row => !row.work.trim())) throw new Error('请填写每条工时的工作内容。');
+    if (rows.some(row => !(Number(row.hours) >= 1))) throw new Error('工时需为 1–24 的整数小时。');
+    const version = weekEntry(day)?.version || '';
+    const result = await request('/api/work-tasks/task-save', {task_id: task.id, day, version, rows});
+    weekState = result.task;
+  }
+  const fresh = await load();
+  state.tasks = fresh.tasks;
+  renderTaskWeek();
+  refreshList();
+  weekFeedback('草稿已保存。核对后可写入禅道。');
+}
+async function weekSubmit() {
+  const result = await request('/api/work-tasks/task-submit', {task_id: task.id, date: openTaskWeek(), confirmed: true});
+  weekState = result.task;
+  const fresh = await load();
+  state.tasks = fresh.tasks;
+  task = {...task, status: result.task.status, consumed: result.task.consumed, remaining: result.task.remaining};
+  renderTaskWeek();
+  refreshList();
+  const warning = (result.warnings || []).join('\n');
+  weekFeedback(warning || '已写入禅道。', !!warning);
 }
 function switchTab(id) {
   tab = id;
   $$('.tabs button').forEach(b=>b.classList.toggle('current', b.dataset.id === id));
   $$('[data-panel]').forEach(div=>div.hidden = div.dataset.panel !== id);
-  $('.form-scroll').scrollTop = 0;
+  const scroller = $('#task-form-wrap');
+  if (scroller) scroller.scrollTop = 0;
+  // The drawer re-renders its own body on save; keep the form inside it if it is open.
+  const drawer = $('#task-drawer');
+  if (drawer?.open && !$('#drawer-body').contains($('#task-form-wrap'))) $('#drawer-body').appendChild($('#task-form-wrap'));
 }
 function taskData() {
   const form = $('#task-form');
   const values = formData(form);
-  const selected = !library || library.error ? task.skills[currentRole()] || [] : new FormData(form).getAll('selected');
+  const data = new FormData(form);
+  const selected = !library || library.error ? task.skills[currentRole()] || [] : data.getAll('selected');
+  // Labels are multi-valued (开发 / 修 Bug / 优化); FormData keeps only the last one under fromEntries.
+  values.labels = data.getAll('labels');
   const resources = $$('.resource', form).map(row=>({label:$('.res-name',row).value,value:$('.res-value',row).value}));
   const cases = $$('.case',form).map(row=>({title:$('.case-title',row).value,status:$('.case-status',row).value,actual:$('.actual',row).value}));
   const inheritedSkills=task.inherit_skills && !$('#checks').dataset.changed;
@@ -931,7 +1680,15 @@ function acceptTask(result, keepPosition=true) {
     $('#content').innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
   } else $('.filters').outerHTML = listControls();
   refreshList();
+  const drawerOpen = $('#task-drawer')?.open;
   renderTask(keepPosition);
+  // A save while the drawer is open re-renders the detail pane; move the fresh form back in and
+  // drop the previous copy so the drawer never carries two forms (or another task's input).
+  if (drawerOpen && $('#task-form-wrap')) {
+    $$('#drawer-body > #task-form-wrap').forEach(stale => stale.remove());
+    $('#drawer-body').appendChild($('#task-form-wrap'));
+    $('#task-form-wrap').hidden = false;
+  }
   if (result.warning) notice(result.warning,true);
 }
 async function saveIfNeeded(force=false) {
@@ -1073,7 +1830,7 @@ function handoff() {
   pop('核对交接单',
     `<p>只复制下方内容。请检查正文和链接中是否有敏感信息。本机附件需单独交接，代码目录、凭据设置和执行工具不会自动带出。</p>
     <textarea id="prompt" readonly rows="15" aria-label="交接单">${h(JSON.stringify(data,null,2))}</textarea>
-    <p>接收方在「我的任务 → 导入任务 → 接收交接单」粘贴。双方已导入同一禅道任务时可以合并资料。</p>`,
+    <p>接收方在「本周任务 → 导入任务 → 接收交接单」粘贴。双方已导入同一禅道任务时可以合并资料。</p>`,
     button('close','关闭')+button('copy','复制交接单','copy','primary'),'handoff',true);
 }
 async function receiveHandoff() {
@@ -1189,10 +1946,12 @@ function runReport(t) {
   const run = state.runs.find(r=>r.task===t.key);
   if (!run) return '';
   const stateText = {running:'运行中',finished:'已返回结果',error:'运行失败',stopped:'已停止'};
+  // Bug-fix runs are adopted through the fix panel's own button, not the generic one.
+  const isBug = run.kind?.startsWith('bug:');
   return `<section class="source stack small-gap"><div class="between"><strong>Codex CLI · ${roles[run.role][0]} · ${stateText[run.state]}</strong>
     ${run.state==='running' ? button('stop','停止运行','','',data(run.id)) : ''}</div>
     ${run.result ? `<pre>${h(run.result)}</pre>` : ''}
-    ${run.state==='finished' ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明',admin:'需求说明'})[run.role],'enter','text') : ''}
+    ${run.state==='finished' && !isBug ? button('use-result','将结果填入'+({dev:'自测记录',qa:'待执行用例',product:'需求说明',ui:'设计说明',admin:'需求说明'})[run.role],'enter','text') : ''}
     <small>结果仅保留至本次退出或再次运行。请审核后保存。</small></section>`;
 }
 function scheduleRuns() {
@@ -1247,6 +2006,34 @@ async function taskAction(action,id,b) {
     case 'cancel-new': if (leave()) await navigate('tasks'); break;
     case 'detail': if ((!task || id!==task.key || dirty) && leave()) await openTask(id); break;
     case 'tab': switchTab(id); break;
+    case 'drawer-save': await saveIfNeeded(true); break;
+    case 'drawer-close': closeTaskDrawer(); break;
+    case 'config': openTaskDrawer('config'); break;
+    case 'week-add': {
+      const day = id || state.today;
+      const block = $(`.week-day-block[data-day="${day}"]`);
+      if (!block) break;
+      const add = $('.week-add-day', block);
+      const row = document.createElement('div');
+      row.className = 'week-row editable draft';
+      row.innerHTML = `<input type="number" name="hours" min="1" max="24" step="1" value="1" aria-label="小时" required>
+        <input type="text" name="work" maxlength="600" aria-label="工作内容" placeholder="做了什么" required>
+        <span class="week-state">草稿</span>${mini('week-remove','移除','trash')}`;
+      add?.before(row);
+      $('[name=hours]', row).focus();
+      updateWeekControls();
+      break;
+    }
+    case 'week-remove':
+      b.closest('.week-row').remove();
+      updateWeekControls();
+      break;
+    case 'week-save': await weekSave(); break;
+    case 'week-submit':
+      if (confirm('把本任务的工时草稿写入禅道？写入后会逐条核对。')) await weekSubmit();
+      break;
+    case 'finish': await finishFromTask(b); break;
+    case 'develop': await developFromTask(b); break;
     case 'goto-project':
       if (leave()) { await navigate('profiles'); showProject(id); }
       break;
@@ -1297,6 +2084,53 @@ async function taskAction(action,id,b) {
       await mutate('inspect');
       notice(task.inspection.issue?'发现空白符问题，请核对。':'已读取 Git 变更。',!!task.inspection.issue);
       break;
+    case 'bug-rebind': {
+      const row = $('#bug-rebind-row');
+      row.hidden = false;
+      $('[name=bug]', row).focus();
+      break;
+    }
+    case 'bug-bind': {
+      const value = $('[data-panel=bugfix] [name=bug]')?.value.trim();
+      if (!value) throw new Error('请粘贴禅道 Bug 链接或填写编号。');
+      await saveIfNeeded();
+      await mutate('bug-bind', {bug: value});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(`已读取 Bug #${task.bugfix.bug}「${task.bugfix.detail?.title || ''}」。`);
+      break;
+    }
+    case 'bug-step': {
+      await saveIfNeeded();
+      const step = b.dataset.id;
+      await mutate('bug-step', {step});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已执行。');
+      scheduleRuns();
+      break;
+    }
+    case 'bug-accept': {
+      const job = state.runs.find(r => r.task === task.key && r.state === 'finished' && r.kind?.startsWith('bug:'));
+      if (!job) throw new Error('AI 还没有返回结果。');
+      await mutate('bug-accept', {result: job.result});
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已采纳。');
+      break;
+    }
+    case 'bug-resolve': {
+      const panel = $('[data-panel=bugfix]');
+      await mutate('bug-resolve', {
+        comment: $('[name=bug_comment]', panel)?.value || '',
+        resolvedBuild: $('[name=bug_build]', panel)?.value || '',
+        resolution: $('[name=bug_resolution]', panel)?.value || 'fixed',
+      });
+      tab = 'bugfix';
+      renderTask(true);
+      notice(task.history[0]?.text || '已回写禅道。');
+      break;
+    }
     case 'from-acceptance': appendCases([task.story_verify || '',...$('[name=acceptance]').value.split('\n')]); break;
     case 'case':
       if ($$('.case').length>=80) throw new Error('最多 80 条用例。');
@@ -1395,6 +2229,55 @@ async function dispatch(b) {
       board = overview = null;
       await navigate(isAdmin() ? 'overview' : 'home');
       break;
+    case 'competence-period':
+      // Period type only edits the filter; the user presses 查询 to apply it (same as the score page).
+      if (!id || id === competencePeriod || competenceLoading) break;
+      competencePeriod = id;
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-apply':
+      if (competenceLoading) break;
+      competenceDetail = null;
+      try { await loadCompetence(); } catch (error) { competence = {error: error.message}; }
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-project-open':
+      // Clicking a project name anywhere scopes the whole view to that project and re-reads.
+      if (competenceLoading) break;
+      competenceProject = id ? String(id) : '';
+      competenceDetail = null;
+      try { await loadCompetence(); } catch (error) { competence = {error: error.message}; }
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-refresh':
+      if (competenceLoading) break;
+      competenceDetail = null;
+      try { await loadCompetence(); } catch (error) { competence = {error: error.message}; }
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-tab':
+      competenceTab = id || 'overview';
+      competenceDetail = null;
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-role':
+      // Clicked as a button (overview role list) or with an explicit id; '' clears the filter.
+      if (typeof id === 'string') competenceRole = id;
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-persons':
+      competenceRole = id || '';
+      competenceTab = 'person';
+      if (page === 'competence') showCompetence();
+      break;
+    case 'competence-person':
+      if (!id || competenceDetailLoading) break;
+      competenceTab = 'person';
+      await loadCompetencePerson(id);
+      break;
+    case 'competence-export':
+      downloadCompetence();
+      break;
     case 'score-period':
       // Switching a period only edits the draft; the user presses 查询 to apply it. This keeps the
       // filter bar and the numbers below from ever disagreeing about which range is shown.
@@ -1433,6 +2316,13 @@ async function dispatch(b) {
       break;
     case 'retry': await initialize(); break;
     case 'close': closeModal(); break;
+    case 'week-prev': case 'week-next':
+      viewWeek = shiftDay(viewWeek, action === 'week-prev' ? -7 : 7);
+      rowLimit=80;
+      $('.filters').outerHTML = listControls();
+      syncWeekCaption();
+      refreshList();
+      break;
     case 'scope':
       scope=id;
       $$('.scopes button').forEach(item=>item.classList.toggle('current',item===b));
@@ -1474,9 +2364,12 @@ async function dispatch(b) {
     }
     case 'branches': await branches(b.closest('form')); break;
     case 'defaults-save':
-    case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
+    case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
+    case 'backend-repo-add': case 'backend-repo-remove': case 'default-repo-add': case 'default-repo-remove': case 'sub-branches':
+    case 'sub-repo-add': case 'sub-repo-remove':
+    case 'side-edit': case 'side-done':
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
@@ -1514,7 +2407,7 @@ async function dispatch(b) {
 async function connectFirst() {
   if (leave()) {
     await navigate('settings');
-    notice('请先保存禅道地址、账号和登录凭据，再回到「我的任务」同步。');
+    notice('请先保存禅道地址、账号和登录凭据，再回到「本周任务」同步。');
     $('[name=zentao_url]').focus();
   }
 }
@@ -1527,7 +2420,7 @@ async function guarded(fn, b) {
   try {
     if (modal.open) $('.warning',modal).textContent='';
     const result=fn();
-    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance'].includes(b?.dataset.action)) {
+    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove','bug-rebind'].includes(b?.dataset.action)) {
       form.inert=true;
     }
     await result;
@@ -1585,22 +2478,69 @@ document.addEventListener('input',event=>{
     query=el.value;
     if (isList()) applyFilters();
     else if (page==='profiles') projectList();
+    else if (page==='competence') {
+      // Re-render only the list so the caret in the search box is not lost.
+      competenceQuery = el.value;
+      const card = $('.competence-page .cv-card');
+      if (card && competenceTab === 'person') card.outerHTML = competencePersons(competence);
+      const again = $('#search');
+      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+    }
     else cards();
     return;
   }
-  if (el.id==='filter' || el.id==='project') {
-    if (el.id==='filter') filter=el.value;
-    else project=el.value;
+  if (el.id==='project') {
+    project=el.value;
     applyFilters();
+    return;
+  }
+  if (el.id==='week-select') {
+    viewWeek=el.value;
+    rowLimit=80;
+    syncWeekCaption();
+    refreshList();
     return;
   }
   if (el.id==='files') return;
   if (el.closest('#dialog-body')) modalDirty=true;
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
-  if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo'].includes(el.name)) updateContext(el.name==='profile_id');
+  if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo','side','repo_index'].includes(el.name)) {
+    // Switching the side re-renders the backend repository list for that side.
+    if (el.name === 'side') $('#side-picker').outerHTML = sidePicker(projectById(el.form.elements.profile_id.value), {side: el.value, repo_index: 0});
+    updateContext(el.name==='profile_id');
+  }
   if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || defaultTool());
   if (el.id==='week-filter') projectRows(el.value);
+  if (el.name==='sides' && el.closest('#dialog-body')) {
+    // Toggling a side shows or hides its configuration block in the project dialog.
+    const form = el.form;
+    const chosen = [...form.querySelectorAll('[name=sides]:checked')].map(box => box.value);
+    form.querySelectorAll('[data-side]').forEach(block => block.hidden = !chosen.includes(block.dataset.side));
+    let warn = $('.side-warning', form);
+    if (!chosen.length) {
+      warn ||= form.querySelector('.side-checks').insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {className:'hint side-warning'}));
+      warn.textContent = '请至少选择一个涉及端，否则无法保存。';
+    } else warn?.remove();
+  }
+  if (el.name==='labels' && el.checked) {
+    // 开发 and 修 Bug are exclusive: ticking one clears the other. 优化 combines freely.
+    const other = el.value === 'dev' ? 'bug' : el.value === 'bug' ? 'dev' : '';
+    if (other) {
+      const twin = el.form.querySelector(`[name=labels][value="${other}"]`);
+      if (twin?.checked) twin.checked = false;
+    }
+  }
+  if (el.name==='labels') {
+    const chosen = [...el.form.querySelectorAll('[name=labels]:checked')].map(box => box.value);
+    const hint = $('#label-hint', el.form);
+    if (hint) hint.textContent = labelHint(chosen);
+  }
+  if (el.name && /^(repos|default_repos)\.\d+\.name$/.test(el.name)) {
+    const row = el.closest('.repo-row');
+    if (row) $('legend', row).textContent = `${+row.dataset.index + 1}. ${el.value.trim() || '新仓库'}`;
+    if (row?.dataset.group === 'default') markDirty();
+  }
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
 document.addEventListener('change',e=>{
@@ -1609,7 +2549,29 @@ document.addEventListener('change',e=>{
     e.target.value='';
     guarded(()=>upload(files));
   }
+  // Filter selects on the capability view: role filters the list immediately; scope (period) and
+  // project only edit the filter, the user presses 查询 to apply them.
+  if (e.target.matches && e.target.matches('select[data-action="competence-role"]')) {
+    competenceRole = e.target.value;
+    if (page === 'competence') showCompetence();
+  }
+  if (e.target.matches && e.target.matches('select[data-action="competence-scope"]')) {
+    competenceScope = e.target.value;
+    if (page === 'competence') showCompetence();
+  }
+  if (e.target.matches && e.target.matches('select[data-action="competence-project"]')) {
+    competenceProject = e.target.value;
+    if (page === 'competence') showCompetence();
+  }
 });
+const taskDrawer = $('#task-drawer');
+if (taskDrawer) {
+  taskDrawer.addEventListener('close', parkTaskForm);
+  taskDrawer.addEventListener('cancel', e=>{
+    e.preventDefault();
+    closeTaskDrawer();
+  });
+}
 modal.addEventListener('cancel',e=>{
   e.preventDefault();
   if (!busy) closeModal();
@@ -1623,9 +2585,28 @@ window.addEventListener('beforeunload',e=>{
 async function initialize() {
   try {
     state=await load();
-    const destination=location.hash.slice(1);
-    const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' || isAdmin());
-    await navigate(allowed || destination==='roles' ? destination : 'home');
+    // ?week=YYYY-MM-DD (any day of the wanted week) opens the tasks page on that week.
+    const wanted = new URLSearchParams(location.search).get('week');
+    if (wanted && /^\d{4}-\d{2}-\d{2}$/.test(wanted)) viewWeek = mondayOf(wanted);
+
+    // #tasks/new opens a fresh local task directly (also handy as a bookmark).
+    // #tasks/<key> and #profiles/<id> deep-link into a task / a sub project (also handy as bookmarks).
+    const [destination, ...rest] = location.hash.slice(1).split('/');
+    const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' && destination !== 'competence' || isAdmin());
+    const linked = rest[0] && rest[0] !== 'new' ? rest[0] : '';
+    await navigate(allowed || destination==='roles' ? destination : 'home', destination === 'profiles' ? linked : (!isAdmin() ? linked : ''));
+    // Deep-linked scope is applied after navigate(), which would otherwise reset it to 进行中.
+    const wantedScope = new URLSearchParams(location.search).get('scope');
+    if (page === 'tasks' && wantedScope !== null && ['open','done','removed',''].includes(wantedScope) && wantedScope !== scope) {
+      scope = wantedScope || '';
+      $('.filters').outerHTML = listControls();
+      refreshList();
+    }
+    if (destination === 'tasks' && rest[0] === 'new' && page === 'tasks') await openTask('');
+    if (destination === 'tasks' && rest[0] && rest[0] !== 'new' && page === 'tasks' && !isAdmin()) {
+      const target = state.tasks.find(t => t.key === rest[0]);
+      if (target) { await openTask(target.key); if (rest[1] === 'config') openTaskDrawer('config'); }
+    }
     if (state.runs.length) await updateRuns();
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');

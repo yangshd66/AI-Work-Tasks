@@ -35,13 +35,14 @@ async function loadSidebar() {
   try {
     const response = await fetch('/api/workspace?summary=1');
     if (!response.ok) return;
-    const {role, tasks} = await response.json();
+    const {role, tasks, week} = await response.json();
     if (role === 'admin') {
       // 管理员没有工时视角，统一回管理总览，避免出现半残缺的每日工时页。
       location.replace('/workspace#overview');
       return;
     }
-    byId('active-task-count').textContent = tasks.filter(task => !task.archived).length || '';
+    // Same rule as the workspace sidebar (task-scope.js), so the two badges never disagree.
+    byId('active-task-count').textContent = TaskScope.openCount(tasks, week) || '';
     if (!Object.hasOwn(roles, role)) return;
     const [title, symbol] = roles[role];
     byId('role-link').classList.add(role);
@@ -499,6 +500,15 @@ function routeCell(task) {
   const control = button(routes.length ? '编辑' : '＋', () => openConfiguration(task, control, true));
   control.setAttribute('aria-label', '编辑 #' + task.id + ' 的页面路由');
   if (routes.length) cell.append(routeList(routes, 'route-list'));
+  // Sibling tasks that share every route cannot be told apart by route when a commit is assigned;
+  // the draft then falls back to task names and folders, which is less exact. Say so once per task.
+  const twins = (state.tasks || []).filter(other => other.id !== task.id && other.active &&
+    routes.length && [...(other.routes || [])].sort().join('\n') === [...routes].sort().join('\n') &&
+    (other.mapping?.repo || other.local_path) === (task.mapping?.repo || task.local_path));
+  if (twins.length) {
+    const note = el('p', '与 #' + twins.map(other => other.id).join('、#') + ' 的路由相同，提交按任务名和目录归属；如需更准确，请为各任务填写各自的页面路由。', 'hint route-twins');
+    cell.append(note);
+  }
   cell.append(control);
   return cell;
 }
@@ -858,8 +868,14 @@ function editableRow(row = {}) {
   taskSelect.name = 'task_id';
   taskSelect.required = true;
   taskSelect.add(new Option('选择任务', ''));
+  const locked = new Set(state.locked_tasks || []);
   for (const task of tasksInWeek()) {
-    taskSelect.add(new Option('#' + task.id + ' ' + task.name, task.id));
+    const option = new Option('#' + task.id + ' ' + task.name, task.id);
+    if (locked.has(task.id)) {
+      option.disabled = true;
+      option.textContent += '（更晚日期已写入工时，不能再补录）';
+    }
+    taskSelect.add(option);
   }
   taskSelect.value = row.task_id || '';
   const hours = el('input');
@@ -938,19 +954,22 @@ function updateDraftControls() {
   byId('logged-hours').textContent = hourFormat.format(logged);
   byId('draft-hours').textContent = hourFormat.format(draftHours);
   byId('total-hours').textContent = hourFormat.format(total);
-  const reachedTarget = total >= 8;
-  byId('supplement-draft').disabled = busy || reachedTarget;
-  byId('supplement-control').tabIndex = reachedTarget ? 0 : -1;
-  byId('supplement-tooltip').hidden = !reachedTarget;
+  // 8h is the reference load; supplementing stays available up to the 10h ceiling.
+  const reachedCeiling = total >= 10;
+  byId('supplement-draft').disabled = busy || reachedCeiling;
+  byId('supplement-control').tabIndex = reachedCeiling ? 0 : -1;
+  byId('supplement-tooltip').hidden = !reachedCeiling;
   const hint = byId('hours-hint');
   hint.textContent = total < 8 ? '距 8 小时还差 ' + hourFormat.format(8 - total) + ' 小时。可补充工时并核对工作内容。' :
-    (total > 10 ? '合计超过 10 小时，请核对是否有重复工时。' : '合计在每日 8–10 小时参考范围内。');
+    (total < 10 ? '已达到 8 小时。如仍有实际工作，可继续补充，每日最多 10 小时。' :
+      total == 10 ? '已达每日 10 小时上限，不可再补充。' : '合计超过 10 小时，请核对是否有重复工时。');
   hint.dataset.tone = total > 10 || (total > 0 && total < 8) ? 'warning' : '';
   byId('draft-empty').hidden = Boolean(rows.length || locked.length);
   const blocked = new Set([...locked, ...rows].filter(row => row.mode === 'finish' || row.status === 'sending')
     .map(row => row.task_id));
+  const writtenLater = new Set(state.locked_tasks || []);
   byId('add-row').disabled = busy || rows.length >= 30 || rows.some(row => !row.task_id) ||
-    tasksInWeek().every(task => blocked.has(task.id));
+    tasksInWeek().every(task => blocked.has(task.id) || writtenLater.has(task.id));
   byId('save-draft').disabled = busy || !dirty;
   byId('submit-draft').disabled = busy || dirty || !rows.length;
   byId('submit-draft').textContent = rows.some(row => row.mode === 'finish') ? '确认写入禅道并完成任务' : '确认写入禅道';
@@ -1091,8 +1110,9 @@ async function mutate(action, options, success, target = 'message') {
       if (state.hours_gap > 0) {
         if (action === 'supplement' && !warning) details.push('当前可分配的任务工时不足。');
         details.push('距 8 小时还差 ' + hourFormat.format(state.hours_gap) + ' 小时。');
-      } else if (action === 'supplement' && !state.supplemented && state.hours_gap === 0) {
-        details.push('已达到 8 小时。');
+      } else if (action === 'supplement' && !state.supplemented) {
+        const total = Number(byId('total-hours').textContent) || 0;
+        details.push(total >= 10 ? '已达每日 10 小时上限，无需补充。' : '已达到 8 小时；没有可继续补充的任务工时。');
       }
       message = details.join('\n') || '没有新增草稿。';
     }
@@ -1373,6 +1393,14 @@ window.addEventListener('beforeunload', event => {
 });
 
 loadSidebar();
+// Deep links from the workspace task page: ?finish=<id> opens the finish dialog, ?develop=<id> the
+// Codex drawer. ?from=workspace returns to the task page when the dialog closes.
+const deepLink = {finish: params.get('finish'), develop: params.get('develop'), from: params.get('from')};
+function backToWorkspace() {
+  if (deepLink.from !== 'workspace') return;
+  deepLink.from = '';
+  location.href = '/workspace#tasks';
+}
 load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(loaded => {
   if (!loaded || params.get('generate') !== '1') return;
   const url = new URL(location.href);
@@ -1380,4 +1408,21 @@ load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(
   history.replaceState(null, '', url);
   byId('draft-section').scrollIntoView({block: 'start'});
   return mutate('generate', {version: state.draft.version}, '', 'draft-feedback');
+}).then(() => {
+  if (!state) return;
+  const target = deepLink.finish || deepLink.develop;
+  const task = tasksInWeek().find(item => item.id === target);
+  if (!task) return;
+  const url = new URL(location.href);
+  url.searchParams.delete('finish');
+  url.searchParams.delete('develop');
+  history.replaceState(null, '', url);
+  if (deepLink.finish) openFinish(task, byId('finish-all'));
+  else if (deepLink.develop) {
+    byId('development-drawer').addEventListener('close', backToWorkspace, {once: true});
+    openDevelopment(task, byId('finish-all'));
+  }
+});
+byId('finish-dialog').addEventListener('close', () => {
+  if (deepLink.from === 'workspace' && !finishQueue.length) backToWorkspace();
 });

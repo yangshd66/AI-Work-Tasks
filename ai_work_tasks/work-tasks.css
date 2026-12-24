@@ -77,6 +77,8 @@ tbody tr:hover td, #tasks-table tr:hover td:last-child { background: var(--canva
 .mapping-button small { line-height: 1.4; }
 .routes-cell { min-width: 86px; max-width: 240px; }
 .routes-cell li { overflow-wrap: anywhere; }
+.routes-cell .route-twins { margin: 6px 0 0; padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+  color: #7a5a12; background: #fff7e0; border: 1px solid #f1d99a; }
 .route-list { list-style: none; margin: 0 0 6px; padding: 0; }
 .route-list li + li { margin-top: 3px; }
 .mapping-add { font-size: 18px; padding: 2px 13px; }

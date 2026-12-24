@@ -1,5 +1,6 @@
 """Exercise the local workspace with temporary files and a loopback-only ZenTao."""
 from contextlib import contextmanager
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -16,9 +17,11 @@ from urllib.request import Request, urlopen
 from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
-from ai_work_tasks.runtime import now
-from ai_work_tasks.workspace import Workspace
+from ai_work_tasks.runtime import TZ, now
+from ai_work_tasks.workspace import Workspace, commit_step
+from ai_work_tasks.work_task_evidence import git
 from ai_work_tasks.workspace_ai import Runs
+from ai_work_tasks.workspace_labels import LABEL_RULES
 
 
 @contextmanager
@@ -53,6 +56,9 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
             self.server.created.append(fields)
             return self.reply({'result': 'success', 'id': 62720, 'locate': '/task-view-62720.html'})
+        if self.path.startswith('/bug-resolve-'):
+            self.server.resolved.append({k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()})
+            return self.reply({'result': 'success', 'locate': '/bug-view-77.html'})
         self.reply({'result': 'fail'})
 
     def do_GET(self):
@@ -65,7 +71,17 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             return self.reply("<form id='dataform' method='post'>"
                               "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
                               "<input name='name'><select name='type'></select></form>")
-        if self.path.startswith('/my-task-assignedTo-'):
+        if self.path == '/bug-resolve-77.html?onlybody=yes':
+            return self.reply("<form id='dataform' method='post'><select name='resolution'></select>"
+                              "<textarea name='comment'></textarea></form>")
+        if self.path == '/bug-view-77.json':
+            data = dict(bug=dict(id=77, title='登录后白屏', steps='<p>输入账号密码后<br/>页面一片空白</p>'
+                                                      '<a href="https://zentao.test/file/77.png">截图</a>',
+                                 severity=2, pri=1, status='active', openedBy='bob', assignedTo='alice',
+                                 openedDate='2026-12-20 10:00:00', moduleTitle='登录'),
+                        users=dict(bob='鲍勃', alice='爱丽丝'), product=dict(name='智算平台'),
+                        actions=[dict(actor='bob', action='opened', date='2026-12-20 10:00:00', comment='')])
+        elif self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
@@ -196,6 +212,123 @@ class WorkspaceTests(unittest.TestCase):
         self.switch('qa')
         self.assertNotIn('新版内容',self.call('preview',task)['prompt'])
 
+    def test_task_labels_validate_and_shape_the_prompt(self):
+        # No label = plain task, nothing extra in the prompt.
+        plain = self.create()
+        self.assertEqual((plain['labels'], '## 任务标签' in self.call('preview', plain)['prompt']), ([], False))
+        # Unknown labels and the dev / bug pair are rejected; optimize combines with either or stands alone.
+        with self.assertRaises(ValueError):
+            self.create(labels=['urgent'])
+        with self.assertRaises(ValueError):
+            self.create(labels=['dev', 'bug'])
+        dev = self.create(labels=['dev', 'optimize'])
+        bug = self.create(labels=['bug'])
+        self.assertEqual((dev['labels'], bug['labels']), (['dev', 'optimize'], ['bug']))
+        # Order is normalised so the same set always reads the same (each save feeds the next revision).
+        bug = self.call('save', bug, name='修复', labels=['bug'])['task']
+        self.assertEqual(bug['labels'], ['bug'])
+        # The rules of the chosen labels — and only those — are injected into the AI prompt.
+        dev_prompt, bug_prompt = self.call('preview', dev)['prompt'], self.call('preview', bug)['prompt']
+        self.assertIn('## 任务标签 · 开发、优化', dev_prompt)
+        self.assertIn(LABEL_RULES['dev'], dev_prompt)
+        self.assertIn(LABEL_RULES['optimize'], dev_prompt)
+        self.assertNotIn(LABEL_RULES['bug'], dev_prompt)
+        self.assertIn('## 任务标签 · 修 Bug', bug_prompt)
+        self.assertIn(LABEL_RULES['bug'], bug_prompt)
+        self.assertNotIn(LABEL_RULES['dev'], bug_prompt)
+        # Saving without ``labels`` keeps what the task had (other edits do not wipe the label).
+        self.assertEqual(self.call('save', bug, name='改名')['task']['labels'], ['bug'])
+        # Labels are exposed in the task list summary.
+        self.assertIn(bug['key'], [t['key'] for t in self.ws.state(summary=True)['tasks'] if t.get('labels')])
+
+    def test_bug_fix_task_binds_zentao_bug_and_steps_in_order(self):
+        # Only a task labelled ``bug`` may bind a ZenTao Bug.
+        plain = self.create()
+        with self.assertRaisesRegex(ValueError, '修 Bug'):
+            self.call('bug-bind', plain, bug='77')
+        task = self.create(labels=['bug'], tool='cli')
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'), \
+             patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')), \
+             patch.object(self.ws, 'inspect', return_value={'head': 'abc123', 'status': '', 'stat': '', 'issue': ''}):
+            task = self.call('save', task, name='本机任务', tool='cli', local_path='/tmp/bugfix-repo')['task']
+            fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '上游标题', [], []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            # Bind by id and by detail link; the task is renamed after the Bug.
+            result = self.call('bug-bind', task, bug=address + '/bug-view-77.html')
+            task = result['task']
+            self.assertEqual(result['bug']['title'], '登录后白屏')
+            self.assertEqual((result['bug']['severity'], result['bug']['status'], result['bug']['opened_by']),
+                             ('严重', '激活', '鲍勃'))
+            self.assertEqual(result['bug']['upstream_links'], ['https://zentao.test/file/77.png'])
+            self.assertEqual(task['bugfix']['bug'], '77')
+            self.assertEqual(task['bugfix']['step'], 'triage')
+            self.assertTrue(task['name'].startswith('修复 Bug #77'))
+            self.assertIn('已关联禅道 Bug #77', task['history'][0]['text'])
+            # Steps must run in order: no skipping ahead.
+            with self.assertRaisesRegex(ValueError, '请先完成「定位分析」'):
+                self.call('bug-step', task, step='commit')
+            with self.assertRaisesRegex(ValueError, '请选择有效的修复步骤'):
+                self.call('bug-step', task, step='deploy')
+            # Triage starts the local AI (mocked) with the Bug and the step rule in the prompt.
+            launched = {}
+            with patch.object(self.ws.runs, 'start', side_effect=lambda item, role, text, kind='task': launched.update(text=text, kind=kind, role=role)), \
+                 patch('ai_work_tasks.workspace.ai.launch_desktop', return_value='已请求打开 Codex'):
+                done = self.call('bug-step', task, step='triage')['task']
+            self.assertEqual(launched['kind'], 'bug:triage')
+            self.assertIn('修复禅道 Bug #77', launched['text'])
+            self.assertIn('只读分析', launched['text'])
+            self.assertIn('输入账号密码后', launched['text'])
+            # The AI's report is reviewed before it becomes the step's record; triage feeds the evidence.
+            with self.assertRaisesRegex(ValueError, '没有返回可采纳的结果'):
+                self.call('bug-accept', done, result='   ')
+            accepted = self.call('bug-accept', done, result='根因：token 过期后未跳转登录页，router 守卫抛错。')['task']
+            self.assertEqual(accepted['bugfix']['step'], 'fix')
+            self.assertEqual([r['step'] for r in accepted['bugfix']['records']], ['triage'])
+            self.assertIn('token 过期', accepted['evidence'])
+            # The fix prompt carries the confirmed root cause.
+            with patch.object(self.ws.runs, 'start', side_effect=lambda item, role, text, kind='task': launched.update(text=text)):
+                fixed = self.call('bug-step', accepted, step='fix')['task']
+            self.assertIn('已确认的根因分析', launched['text'])
+            self.assertIn('不要执行 Git 提交', launched['text'])
+            fixed = self.call('bug-accept', fixed, result='已修改 router/index.js 的守卫逻辑；npm test 通过。')['task']
+            self.assertEqual(fixed['bugfix']['step'], 'commit')
+            # Committing without any code change since the step's baseline is refused.
+            with patch('ai_work_tasks.workspace.commit_step', return_value=''), \
+                 self.assertRaisesRegex(ValueError, '没有代码改动'):
+                self.call('bug-step', fixed, step='commit')
+            # Resolve writes the record back to ZenTao and finishes the steps.
+            result = self.call('bug-resolve', fixed, comment='根因：守卫未处理 token 过期。\n改动：router/index.js。\n验证：登录过期后正确跳转。', resolvedBuild='2.3.1')
+            task = result['task']
+            self.assertEqual(task['bugfix']['step'], 'done')
+            self.assertEqual(task['bugfix']['records'][-1]['step'], 'resolve')
+            sent = fixture.resolved[0]
+            self.assertEqual((sent['resolution'], sent['resolvedBuild'], sent['assignedTo']), ('fixed', '2.3.1', ''))
+            self.assertIn('router/index.js', sent['comment'])
+            self.assertEqual(task['summary']['bug'] if 'summary' in task else task['bug'], '77')
+            # A finished fix cannot be stepped again.
+            with self.assertRaisesRegex(ValueError, '已全部完成'):
+                self.call('bug-step', task, step='commit')
+
+    def test_bug_fix_commit_only_takes_changes_since_the_step_baseline(self):
+        # A real repository: unrelated work committed before the step must stay untouched, and the
+        # commit message carries the Bug id.
+        repo = self.root / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'base')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'unrelated.txt').write_text('already dirty before the step', encoding='utf-8')
+        message = commit_step(repo, base, 'fix(bug #77): 登录后白屏')
+        # The unrelated file was not part of the diff from baseline, but it is untracked: it IS
+        # picked up. That is intended — the commit step shows the user the file list first.
+        self.assertTrue(message)
+        self.assertIn('fix(bug #77)', git(repo, 'log', '-1', '--format=%s'))
+        self.assertEqual(git(repo, 'show', '--name-only', '--format=', 'HEAD').strip(), 'unrelated.txt')
+        # Nothing new since the baseline: nothing to commit.
+        self.assertEqual(commit_step(repo, git(repo, 'rev-parse', 'HEAD').strip(), 'x'), '')
+
     def test_profile_revision_and_delete(self):
         self.call('profile-save', project='项目',release='2.0',stack='Python',tool='cli',model='local')
         current = self.ws.state(summary=True)['profiles'][0]
@@ -209,6 +342,8 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_main_and_sub_projects(self):
         main = self.call('profile-save', project='SACP', stack='Vue', branch='dev')['id']
+        # A main project registers repositories only; the branch it posted is not kept.
+        self.assertEqual(self.ws.read()['profiles'][main]['branch'], '')
         sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main, zentao_id='7')['id']
         profiles = self.ws.read()['profiles']
         self.assertEqual((profiles[sub]['parent_id'], profiles[main].get('parent_id', '')), (main, ''))
@@ -225,8 +360,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('profile-delete', **profiles[main])
         self.call('profile-delete', **profiles[sub])
-        # Sub project inherits unset fields from the main project.
-        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7')['id']
+        # Sub project inherits unset fields from the main project; its own branch is kept (branches are per sub project / task).
+        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7', branch='dev')['id']
         task = self.call('save', name='子项目任务', profile_id=sub)['task']
         self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
         # A pasted ZenTao project link is reduced to its numeric id.
@@ -247,9 +382,11 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_project_inheritance_and_weekly_hours(self):
         with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
-            self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor')
+            self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor', branch='dev')
         pid = self.call('profile-save', project='平台', zentao_id='42', branch='dev')['id']
         project = self.ws.read()['profiles'][pid]
+        # Branches live on sub projects / tasks / personal defaults, never on a main project.
+        self.assertEqual(project['branch'], '')
         self.call('story-save', id=pid, revision=project['revision'], title='查询', requirement='按名称筛选',
                   acceptance='可清空')
         story = self.ws.read()['profiles'][pid]['stories'][0]
@@ -257,7 +394,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((task['requirement'], task['stack'], task['tool']), ('按名称筛选', 'Vue', 'cli'))
         self.assertIn('可清空', self.call('preview', task)['prompt'])
         defaults = self.ws.read()['defaults']
-        self.call('defaults-save', revision=defaults['revision'], stack='Java', tool='codex')
+        self.call('defaults-save', revision=defaults['revision'], stack='Java', tool='codex', branch='dev',
+                  backend=dict(branch='master'))
         refreshed = self.call('detail', key=task['key'])['task']
         self.assertEqual((refreshed['stack'], refreshed['tool']), ('Java', 'cli'))
         data = {}
@@ -272,6 +410,83 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(daily['tasks'][0]['local_path'], str(self.root))
         self.assertEqual(self.call('detail', key='zt-80')['task']['branch'], 'dev')
         self.assertNotIn('local_path', self.ws.store.task_for(self.ws.store.read(), now().date(), '80'))
+
+    def test_project_sides_split_frontend_and_backend_configuration(self):
+        # Legacy projects have no ``sides``: they count as frontend-only and keep working.
+        legacy = self.call('profile-save', project='旧项目', stack='Vue')['id']
+        self.assertEqual(self.ws.read()['profiles'][legacy]['sides'], ['frontend'])
+        self.assertEqual(self.call('save', name='旧任务', profile_id=legacy)['task']['side'], 'frontend')
+
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            full = self.call('profile-save', project='全栈', sides=['frontend', 'backend'], stack='Vue',
+                             local_path='/tmp/web', gitlab='http://git.example.test/a/web', branch='dev',
+                             backend=dict(stack='Java', rules='ACX 约定', repos=[
+                                 dict(name='acx-auth', local_path='/tmp/acx-auth', branch='1.0/dev'),
+                                 dict(name='acx-gateway', gitlab='http://git.example.test/a/gateway'),
+                                 dict(name='空行')]))['id']
+            project = self.ws.read()['profiles'][full]
+            self.assertEqual(project['sides'], ['frontend', 'backend'])
+            # A main project registers repositories only: branches posted for it are dropped.
+            self.assertEqual((project['branch'], [r.get('branch') for r in project['backend']['repos']]),
+                             ('', [None, None, None]))
+            self.assertEqual([r['name'] for r in project['backend']['repos']], ['acx-auth', 'acx-gateway', '空行'])
+            # Invalid input is rejected as a whole.
+            with self.assertRaises(ValueError):
+                self.call('profile-save', project='坏', sides=['mobile'])
+            with self.assertRaises(ValueError):
+                self.call('profile-save', **dict(project, revision=project['revision'],
+                                                 backend=dict(repos=[dict(local_path='/tmp/a'), dict(local_path='/tmp/a')])))
+
+        # Personal defaults carry a backend side too: a fallback branch plus the usual stack / rules.
+        self.call('defaults-save', revision=self.ws.read().get('defaults', {}).get('revision'), stack='Vue', tool='codex',
+                  backend=dict(branch='master', repos=[]))
+        self.assertEqual(self.ws.read()['defaults']['backend']['branch'], 'master')
+        # Sub projects choose a branch per side; everything else comes from the main project.
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            sub = self.call('profile-save', project='全栈 2.3', parent_id=full, branch='feature/x',
+                            backend=dict(repos=[dict(branch='1.0/sub'), dict(branch='')]))['id']
+            self.assertEqual(self.ws.read()['profiles'][sub]['branch'], 'feature/x')
+            self.assertEqual([r['branch'] for r in self.ws.read()['profiles'][sub]['backend']['repos']], ['1.0/sub', ''])
+
+        # Frontend task sees the frontend checkout; backend task picks one of the repositories.
+        front = self.call('save', name='页面', profile_id=full, side='frontend')['task']
+        back = self.call('save', name='鉴权接口', profile_id=full, side='backend', repo_index=1)['task']
+        gate = self.call('save', name='网关接口', profile_id=full, side='backend', repo_index=0)['task']
+        self.assertEqual((front['stack'], front['local_path'], front['gitlab']), ('Vue', '/tmp/web', 'http://git.example.test/a/web'))
+        self.assertEqual((back['stack'], back['rules'], back['local_path'], back['gitlab']),
+                         ('Java', 'ACX 约定', '', 'http://git.example.test/a/gateway'))
+        # The backend repository name never leaks into the task's own name (regression).
+        self.assertEqual((back['name'], gate['name'], gate['repo_name']), ('鉴权接口', '网关接口', 'acx-auth'))
+        # Branches: repo rows on the main project are ignored; the personal backend default fills in.
+        self.assertEqual((gate['local_path'], gate['branch'], back['branch']), ('/tmp/acx-auth', 'master', 'master'))
+        # Sub project tasks take the branch of that sub project (per repository), tasks may still override.
+        sub_front = self.call('save', name='子页面', profile_id=sub, side='frontend')['task']
+        sub_gate = self.call('save', name='子网关', profile_id=sub, side='backend', repo_index=0)['task']
+        sub_other = self.call('save', name='子其他', profile_id=sub, side='backend', repo_index=1)['task']
+        overridden = self.call('save', name='子覆盖', profile_id=sub, side='backend', repo_index=0, branch='hotfix')['task']
+        self.assertEqual((sub_front['branch'], sub_gate['local_path'], sub_gate['branch'], sub_other['branch'], overridden['branch']),
+                         ('feature/x', '/tmp/acx-auth', '1.0/sub', 'master', 'hotfix'))
+        # The sub project's backend block only carries branches, so stack / rules must still come
+        # from the main project (regression: a non-empty ``backend`` used to shadow the parent's).
+        self.assertEqual((sub_gate['stack'], sub_gate['rules']), ('Java', 'ACX 约定'))
+        # Placeholder rows (name only) are kept in settings but never offered to tasks.
+        self.assertEqual([r['name'] for r in gate['repos']], ['acx-auth', 'acx-gateway'])
+        # A side the project does not configure falls back to its first side; index is clamped.
+        wrong = self.call('save', name='越界', profile_id=full, side='frontend', repo_index=9)['task']
+        self.assertEqual((wrong['side'], wrong['repo_index']), ('frontend', 0))
+        only = self.call('save', name='旧项目后端', profile_id=legacy, side='backend')['task']
+        self.assertEqual(only['side'], 'frontend')
+        # The AI prompt carries the configuration of the chosen side only.
+        self.assertIn('## 技术栈\nJava', self.call('preview', back)['prompt'])
+        self.assertNotIn('/tmp/web', self.call('preview', back)['prompt'])
+        self.assertIn('/tmp/web', self.call('preview', front)['prompt'])
+        self.assertNotIn('acx-auth', self.call('preview', front)['prompt'])
+        # Deselecting the backend drops its data rather than hiding it; the frontend checkout stays.
+        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            self.call('profile-save', **dict(project, revision=project['revision'], sides=['frontend']))
+        trimmed = self.ws.read()['profiles'][full]
+        self.assertEqual((trimmed['sides'], trimmed.get('backend')), (['frontend'], {}))
+        self.assertEqual((trimmed['local_path'], trimmed['gitlab']), ('/tmp/web', 'http://git.example.test/a/web'))
 
     def test_dashboard_address_saved_as_root_and_preserves_credentials(self):
         with patch('ai_work_tasks.workspace_connections.vault') as vault:
@@ -482,6 +697,187 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         self.assertEqual(job['state'],'finished')
         self.assertEqual(job['result'],'用例一')
         self.assertNotIn('用例一',self.ws.path.read_text(encoding='utf-8'))
+
+    def _competence_fixture(self):
+        """Two roles, three people, two projects: the shape ZenTao's scoring endpoint returns.
+
+        Mirrors the real payload: users carry ``roleCode``; ``roleWithUsers`` is keyed by role
+        name and holds ``{roleCode, config}``; each role has its own metric set, including
+        reference metrics with weight 0 that must still be shown.
+        """
+        def metric(value, score):
+            return dict(value=value, score=score, scoreStatus='scored')
+        config = {'Development': {'TaskCompletionPerUnitTime': {'Weight': .3, 'Dimension': '效率与产出', 'DisplayName': '单位时间任务完成率', 'Unit': ''},
+                                 'TaskOnTimeCompletionRate': {'Weight': .2, 'Dimension': '效率与产出', 'DisplayName': '任务按时完成率', 'Unit': '%'},
+                                 'CodingDefectRate': {'Weight': .3, 'Dimension': '质量', 'DisplayName': '代码缺陷密度', 'Direction': 'Negative'},
+                                 'AIAssistedTaskRate': {'Weight': .2, 'Dimension': 'AI应用', 'DisplayName': 'AI辅助任务率'},
+                                 'PlanTaskCount': {'Weight': 0, 'Dimension': '效率与产出', 'DisplayName': '计划任务数'}},
+                  'Test': {'BugNonOneTimeResolutionRate': {'Weight': 1, 'Dimension': '质量', 'DisplayName': 'Bug非一次性解决率', 'Direction': 'Negative'},
+                           'TestCaseExecutionPerUnitTime': {'Weight': 0, 'Dimension': '效率与产出', 'DisplayName': '单位时间执行用例数'}}}
+        users = [
+            dict(userName='alice', realName='甲', roleCode='Development', score=92.4, projects=[{'projectId': 3, 'projectName': 'HPCNET'}],
+                 metricsData={'TaskCompletionPerUnitTime': metric('1.2', 95), 'TaskOnTimeCompletionRate': metric('98%', 90),
+                              'CodingDefectRate': metric('0.1', 93), 'AIAssistedTaskRate': metric('40%', 91), 'PlanTaskCount': metric(12, None)}),
+            dict(userName='bob', realName='乙', roleCode='Development', score=75.0, projects=[{'projectId': 3, 'projectName': 'HPCNET'}, {'projectId': 9, 'projectName': 'EFILE'}],
+                 metricsData={'TaskCompletionPerUnitTime': metric('0.8', 78), 'TaskOnTimeCompletionRate': metric('80%', 72),
+                              'CodingDefectRate': metric('0.4', 74), 'AIAssistedTaskRate': metric(0, 76), 'PlanTaskCount': metric(5, None)}),
+            dict(userName='carol', realName='丙', roleCode='Test', score=61.5, projects=[{'projectId': 9, 'projectName': 'EFILE'}],
+                 metricsData={'BugNonOneTimeResolutionRate': metric('5%', 61.5), 'TestCaseExecutionPerUnitTime': metric('3', None)}),
+            dict(userName='dave', realName='丁', roleCode='Development', score=None, projects=[], metricsData={}),  # unscored: dropped
+        ]
+        return dict(usersWithProjects=users,
+                    roleWithUsers={role: {'roleCode': role, 'config': cfg} for role, cfg in config.items()})
+
+    def test_competence_view_aggregates_roles_dimensions_and_projects(self):
+        from ai_work_tasks.zentao_tasks import ZenTao
+        client = ZenTao.__new__(ZenTao)
+        client.account = 'admin'
+        replies = []
+
+        def request(path, data=None, **kwargs):
+            replies.append(data)
+            period = data['dateRange[periodId]']
+            # Only the current quarter has data; older ones return nothing (trend falls back gracefully).
+            users = self._competence_fixture()['usersWithProjects'] if period == '2026-Q01' else []
+            roles = self._competence_fixture()['roleWithUsers'] if period == '2026-Q01' else {}
+            return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
+        client.request = request
+        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+            clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
+            result = client.competence(period='quarter', trend=2)
+        people = {p['account']: p for p in result['people']}
+        self.assertEqual(set(people), {'alice', 'bob', 'carol'})          # unscored people are dropped
+        self.assertEqual([p['account'] for p in result['people']], ['alice', 'bob', 'carol'])
+        self.assertEqual([p['rank'] for p in result['people']], [1, 2, 3])
+        self.assertEqual(people['bob']['projects'], ['HPCNET', 'EFILE'])
+        # Role means: Development = (92.4 + 75.0) / 2, Test = 61.5.
+        self.assertEqual(result['role_totals']['Development']['score'], 83.7)
+        self.assertEqual(result['role_totals']['Development']['count'], 2)
+        self.assertAlmostEqual(result['role_totals']['Development']['metrics']['TaskCompletionPerUnitTime']['score'], 86.5)
+        # Dimension mean is per person first, then averaged: alice = (95+90)/2 = 92.5, bob = 75 → 83.75.
+        self.assertAlmostEqual(result['dimension_totals']['效率与产出']['score'], 83.75)
+        self.assertEqual(result['dimension_totals']['AI应用']['count'], 2)  # carol has no AI metric
+        # Project totals and ordering.
+        projects = {p['name']: p for p in result['projects']}
+        self.assertEqual(projects['HPCNET']['count'], 2)
+        self.assertEqual(projects['HPCNET']['score'], 83.7)
+        self.assertEqual([p['name'] for p in result['projects']], ['HPCNET', 'EFILE'])
+        # Company totals and grade buckets.
+        totals = result['totals']
+        self.assertEqual((totals['people'], totals['excellent'], totals['good'], totals['average'], totals['poor']), (3, 1, 1, 1, 0))
+        self.assertAlmostEqual(totals['score'], 76.3)
+        self.assertEqual(totals['ai_users'], 1)                           # bob's AI value is 0 → not a user
+        self.assertEqual(result['period']['id'], '2026-Q01')
+        # Trend = current period only, because older periods returned no users.
+        self.assertEqual(len(result['trend']), 1)
+        self.assertEqual(result['trend'][0]['period']['id'], '2026-Q01')
+        # One request for the current period, then (trend - 1) for the older ones.
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0]['type'], 'role')
+        self.assertEqual(replies[0]['role'], 'all')
+        # Roles come from ``roleCode`` and each role shows its own metric set (incl. weight-0 references).
+        self.assertEqual({p['role'] for p in result['people']}, {'Development', 'Test'})
+        self.assertIn('PlanTaskCount', people['alice']['metrics'])
+        self.assertEqual(people['alice']['metrics']['PlanTaskCount']['weight'], 0)
+        self.assertEqual(people['alice']['metrics']['PlanTaskCount']['value'], 12)
+        self.assertNotIn('BugNonOneTimeResolutionRate', people['alice']['metrics'])
+        self.assertIn('TestCaseExecutionPerUnitTime', people['carol']['metrics'])
+        self.assertEqual(people['alice']['metrics']['TaskOnTimeCompletionRate']['unit'], '%')
+        metrics = {m['key']: m for m in result['metrics']}
+        self.assertEqual(metrics['CodingDefectRate']['roles']['Development']['weight'], .3)
+        self.assertFalse(metrics['PlanTaskCount']['scored'])
+        self.assertTrue(metrics['TaskCompletionPerUnitTime']['scored'])
+        # Project cards carry the ZenTao id so the UI can drill into one project.
+        self.assertEqual(projects['HPCNET']['id'], '3')
+        # ``_internal`` is only for the server's own reuse; strip it before the client sees it.
+        self.assertNotIn('_internal', result)
+
+    def test_competence_scopes_to_project_and_marks_partial_period(self):
+        from ai_work_tasks.zentao_tasks import ZenTao
+        client = ZenTao.__new__(ZenTao)
+        client.account = 'admin'
+        replies = []
+
+        def request(path, data=None, **kwargs):
+            replies.append((path, data))
+            if 'userperformance' in path:
+                # The real-time endpoint: metrics for the requested account over the custom range.
+                if data['account'] == 'carol':
+                    # carol is a tester: she has no Development metrics, so nothing can be scored.
+                    return json.dumps({'result': 'success', 'data': {'current': {
+                        'UserInfo': {'RealName': '丙'}, 'MetricsData': [{'field': 'TestCaseExecutionPerUnitTime', 'value': '3'}],
+                        'MetricsConfig': [{'FieldName': 'TestCaseExecutionPerUnitTime', 'Direction': 'Positive'}]}}})
+                weak = data['account'] == 'bob'
+                return json.dumps({'result': 'success', 'data': {'current': {
+                    'UserInfo': {'RealName': {'alice': '甲', 'bob': '乙'}[data['account']]},
+                    'MetricsData': [{'field': 'TaskCompletionPerUnitTime', 'value': '0.5' if weak else '1.5'},
+                                    {'field': 'TaskOnTimeCompletionRate', 'value': '60%' if weak else '120%'},
+                                    {'field': 'CodingDefectRate', 'value': '1.5' if weak else '0.5'},
+                                    {'field': 'AIAssistedTaskRate', 'value': '20%'}],
+                    'MetricsConfig': [{'FieldName': 'TaskCompletionPerUnitTime', 'Direction': 'Positive'},
+                                      {'FieldName': 'TaskOnTimeCompletionRate', 'Direction': 'Positive'},
+                                      {'FieldName': 'CodingDefectRate', 'Direction': 'Negative'},
+                                      {'FieldName': 'AIAssistedTaskRate', 'Direction': 'Positive'}]}}})
+            fixture = self._competence_fixture()
+            users, roles = fixture['usersWithProjects'], fixture['roleWithUsers']
+            if data.get('role') != 'all':
+                # The baseline request for one role: every metric carries μ/σ in its calculation text.
+                for u in users:
+                    for m in (u.get('metricsData') or {}).values():
+                        m['scoreCalculateProcess'] = '均值(μ)： 1.0 标准差(σ)： 0.5 z = (x - 1.0) / 0.5 = 0'
+            if data.get('project[level]') == 'project':
+                # Only the people on project 3 are returned for a project-scoped query.
+                users = [u for u in users if any(p['projectId'] == 3 for p in u['projects'])]
+            return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
+        client.request = request
+        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+            clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
+            scoped = client.competence(period='quarter', trend=0, project='3')
+            partial = client.competence(period='month', trend=0, current_only=True)
+        # Project scope: the request is encoded the way the site's own link does it.
+        self.assertEqual(replies[0][1]['type'], 'project')
+        self.assertEqual(replies[0][1]['role'], 'All')
+        self.assertEqual(replies[0][1]['project[level]'], 'project')
+        self.assertEqual(replies[0][1]['project[project][id]'], '3')
+        self.assertEqual({p['account'] for p in scoped['people']}, {'alice', 'bob'})
+        self.assertEqual(scoped['project_filter'], '3')
+        self.assertNotIn('_internal', scoped)
+        # Partial (still-running) period: roster + baseline from the closed period, values per person.
+        self.assertTrue(partial['custom'])
+        self.assertTrue(partial['period']['partial'])
+        # carol's only scored metric has no baseline-free value → she is dropped, the others are ranked.
+        self.assertEqual({p['account'] for p in partial['people']}, {'alice', 'bob'})
+        # 2026-03-31 is mocked as "today": March is closed and scored, so it is the baseline.
+        self.assertEqual(partial['baseline_period']['id'], '2026-M03')
+        self.assertEqual(partial['period']['id'], '2026-M03')
+        self.assertTrue(all(p['score'] is not None for p in partial['people']))
+        self.assertEqual([p['account'] for p in partial['people']], ['alice', 'bob'])
+        self.assertNotIn('_internal', partial)
+
+    def test_competence_action_is_admin_only_and_validates_input(self):
+        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+            client.return_value.competence.return_value = {'people': []}
+            with self.assertRaisesRegex(FileExistsError, '仅管理员'):
+                self.call('zentao-competence')
+            self.switch('admin')
+            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+                settings.return_value = {'zentao_ready': False}
+                with self.assertRaisesRegex(ValueError, '尚未连接禅道'):
+                    self.call('zentao-competence')
+                settings.return_value = {'zentao_ready': True}
+                with self.assertRaisesRegex(ValueError, '统计周期'):
+                    self.call('zentao-competence', period='custom')
+                with self.assertRaisesRegex(ValueError, '趋势周期数'):
+                    self.call('zentao-competence', trend=20)
+                result = self.call('zentao-competence', period='month', trend=0)
+            self.assertEqual(result, {'people': []})
+            client.return_value.competence.assert_called_with(period='month', trend=0, project=None, current_only=False)
+            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+                settings.return_value = {'zentao_ready': True}
+                with self.assertRaisesRegex(ValueError, '项目编号'):
+                    self.call('zentao-competence', project='abc')
+                self.call('zentao-competence', period='month', trend=0, project='695', current='1')
+            client.return_value.competence.assert_called_with(period='month', trend=0, project='695', current_only=True)
 
 
 if __name__ == '__main__':
