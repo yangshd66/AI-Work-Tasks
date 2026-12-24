@@ -130,6 +130,63 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual(client.record.call_count, 1)
         self.assertEqual([r['status'] for r in draft['rows']], ['sending', 'draft', 'draft'])
 
+    # ---- the user chooses how many hours to add; 12h is an explicit opt-in ----
+    def test_supplement_adds_only_the_requested_hours(self):
+        draft = self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='12345', hours=4, work='已完成的部分', mode='log')]))
+        self.assertEqual(self.store.supplement_room(self.day, [self.task], self.week),
+                         {'total': 4.0, 'ceiling': 10, 'extended': 12, 'capacity': 28})
+        # Exactly the requested amount is added, not up to the 8h or 10h mark.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2), 2)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 6)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=3), 3)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 9)
+        # At the 10h ceiling the default supplement is exhausted, but the extended ceiling still works.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=1), 1)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2), 0)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2,
+                                               ceiling=plan.DAILY_EXTENDED), 2)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 12)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=1,
+                                               ceiling=plan.DAILY_EXTENDED), 0)
+
+    def test_supplement_manually_refuses_hours_beyond_the_ceiling(self):
+        # supplement_manually() re-reads the store, so the task and the draft must be on disk first.
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='12345', hours=4, work='已完成的部分', mode='log')]))
+        self.store.write(self.data)
+        version = self.store.draft(self.week, self.day)['version']
+        # Without opting in, 7h would pass the 10h ceiling and are refused; nothing is written.
+        with self.assertRaisesRegex(ValueError, '当天最多还能补充 6 小时（上限 10 小时）'):
+            self.store.supplement_manually(self.day, dict(version=version, hours=7))
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 4)
+        # Hours are whole numbers within 1..12.
+        for bad in (0, 1.5, 13, 'abc'):
+            with self.assertRaises(ValueError):
+                self.store.supplement_manually(self.day, dict(version=version, hours=bad))
+        self.assertEqual(self.store.draft(self.week, self.day)['version'], version)
+        # The request is honoured, the draft version moves and the state reports the extended ceiling.
+        result = self.store.supplement_manually(self.day, dict(version=version, hours=7, extend=True))
+        self.assertEqual((result['supplemented'], result['ceiling']), (7, 12))
+        self.assertEqual(result['supplement']['total'], 11.0)
+        saved = self.store.draft(self.store.week(self.store.read(), self.day), self.day)
+        self.assertEqual(sum(r['hours'] for r in saved['rows']), 11)
+        # A request beyond even the extended ceiling is refused.
+        with self.assertRaisesRegex(ValueError, '当天最多还能补充 1 小时（上限 12 小时）'):
+            self.store.supplement_manually(self.day, dict(version=saved['version'], hours=2, extend=True))
+
+    def test_supplement_room_ignores_locked_and_unstarted_tasks(self):
+        other = dict(self.task, id='777', name='另一任务', remaining=20)
+        later = dict(self.task, id='888', name='更晚开始', remaining=20, start='2026-12-20')
+        self.week['tasks'].update({'777': other, '888': later})
+        later_week = self.store.week(self.data, date(2026, 12, 16))
+        later_week['tasks']['777'] = dict(other)
+        later_week['logs']['1'] = {'id': '1', 'task_id': '777', 'date': '2026-12-16', 'hours': 2,
+                                   'remaining': 18, 'work': '今天的工时'}
+        room = self.store.supplement_room(self.day, [self.task, other, later], self.week, self.data)
+        # #777 is locked (written on a later day) and #888 has not started: only #12345's 32h remain.
+        self.assertEqual(room, {'total': 0.0, 'ceiling': 10, 'extended': 12, 'capacity': 32})
+
     # ---- hours already written on a later day lock the earlier day for that task ----
     def test_task_written_today_cannot_be_supplemented_for_yesterday(self):
         yesterday, today = self.day, date(2026, 12, 16)

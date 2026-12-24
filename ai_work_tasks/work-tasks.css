@@ -185,6 +185,19 @@ tbody tr:hover td, #tasks-table tr:hover td:last-child { background: var(--canva
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 @media (max-width: 560px) { .finish-facts { grid-template-columns: 1fr; } }
+/* 补充工时 picker: hour chips + optional 12h extension */
+.hour-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.hour-chips button {
+  min-width: 46px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--card); color: var(--ink); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.hour-chips button:hover:not(:disabled) { border-color: var(--accent); background: var(--tint); }
+.hour-chips button[aria-pressed="true"] { border-color: var(--accent); background: var(--tint); color: var(--accent); font-weight: 600; }
+.hour-chips button:disabled { opacity: .45; cursor: not-allowed; }
+.supplement-extend { margin-top: 12px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; }
+.supplement-extend .tick { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-sub); cursor: pointer; }
+.supplement-extend .tick input { margin: 0; }
+#supplement-warning { margin-top: 12px; }
 .development-existing { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
 .development-existing select { width: 100%; }
 .development-existing select + label + input { margin-top: 8px; }

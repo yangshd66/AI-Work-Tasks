@@ -20,9 +20,9 @@ from .work_task_evidence import git_root, local_project
 from .work_task_materials import Materials
 from .project_settings import code_task, read_workspace
 from .work_task_plan import (
-    DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date, generation_blockers, has_code_source,
-    hour_units, locked_before, normalize_mapping, project_activity, proposals, repo_catalog,
-    supplemental_proposals, versions_for,
+    DAILY_CEILING, DAILY_EXTENDED, DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date,
+    generation_blockers, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
+    proposals, repo_catalog, supplemental_proposals, versions_for,
     work_content, connect_gitlab, gitlab_project, latest_delivery,
 )
 
@@ -390,8 +390,32 @@ class TaskStore:
             # Tasks that already have written hours on a later day: no draft may be added for them
             # on this day (the remaining time recorded then would no longer add up).
             'locked_tasks': sorted(locked_before(day, self.history(data).values())),
+            # What "补充工时" may still add today: room up to the ceiling, and how much the tasks
+            # can actually take (so the picker never offers hours that cannot be placed).
+            'supplement': self.supplement_room(day, tasks, week, data),
             'weeks': [self.task_summary(value, key) for key, value in sorted(data.items(), reverse=True)],
         }
+
+    def supplement_room(self, day, tasks, week, data=None):
+        """How many whole hours ``补充工时`` can still place on ``day`` and where the limits are."""
+        logs = [log for log in week['logs'].values() if log['date'] == day.isoformat()]
+        draft = self.draft(week, day)
+        history = self.history(data).values() if data is not None else ()
+        locked = locked_before(day, history)
+        capacity = 0
+        for task in tasks:
+            if task['id'] in locked or task.get('status') not in FINISHABLE:
+                continue
+            if (task.get('start') or '') > day.isoformat():
+                continue
+            pending = [row for row in draft['rows'] if row['task_id'] == task['id'] and row['status'] == 'draft']
+            capacity += max(0, hour_units(task.get('remaining')) // 100 - sum(row['hours'] for row in pending))
+        total = sum(hour_units(log['hours']) for log in logs)
+        total += sum(hour_units(row['hours']) for row in draft['rows']
+                     if row['status'] in ('draft', 'sending')
+                     and (not row.get('finished_at') or row['finished_at'].startswith(day.isoformat())))
+        return {'total': total / 100, 'ceiling': DAILY_CEILING, 'extended': DAILY_EXTENDED,
+                'capacity': int(capacity)}
 
     @staticmethod
     def store_logs(week, key, day, entries):
@@ -965,11 +989,12 @@ class TaskStore:
         except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
             return None
 
-    def supplement(self, week, day, tasks, logs, history=()):
+    def supplement(self, week, day, tasks, logs, history=(), hours=None, ceiling=DAILY_CEILING):
         draft = self.draft(week, day)
         # ``history``: written entries of every week, so a task that already has hours on a later
         # day is never proposed for this (earlier) day.
-        suggestions = supplemental_proposals(day, tasks, logs, draft['rows'], history=history)
+        suggestions = supplemental_proposals(day, tasks, logs, draft['rows'], history=history,
+                                             hours=hours, ceiling=ceiling)
         if not suggestions:
             return 0
         existing = defaultdict(list)
@@ -1022,17 +1047,30 @@ class TaskStore:
                 self.check_version(previous, body)
             tasks = [task for task in week['tasks'].values() if task['active']]
             logs = [log for log in week['logs'].values() if log['date'] == day_id]
+            # The user picks how much to add (whole hours); the day's ceiling is 10h, or 12h only
+            # when they explicitly opt in. Anything beyond the ceiling is refused, never silently cut.
+            ceiling = DAILY_EXTENDED if body.get('extend') is True else DAILY_CEILING
+            wanted = body.get('hours')
+            if wanted is not None:
+                wanted = whole_hours(wanted, '补充工时', 1, DAILY_EXTENDED)
+                if wanted < 1:
+                    raise ValueError('补充工时至少 1 小时。')
+            room = daily_gap(day, logs, self.draft(week, day)['rows'], target=ceiling) // 100
+            if wanted is not None and wanted > room:
+                raise ValueError(f'当天最多还能补充 {room} 小时（上限 {ceiling} 小时）。')
             if 'rows' in body:
                 self.save_draft(week, day, {'version': previous['version'], 'rows': body['rows'],
                                             'note': previous['note']}, history=self.history(data).values())
-            extra = self.supplement(week, day, tasks, logs, history=self.history(data).values())
+            extra = self.supplement(week, day, tasks, logs, history=self.history(data).values(),
+                                    hours=wanted, ceiling=ceiling)
             if extra or 'rows' in body:
                 self.write(data)
             # ``hours_gap`` stays relative to the 8h reference for the page's hint; supplementing itself
-            # may continue up to DAILY_CEILING (see daily_gap's default).
+            # may continue up to the ceiling (see daily_gap's default).
             gap = daily_gap(day, logs, self.draft(week, day)['rows'], target=DAILY_TARGET) / 100
             warnings = [] if tasks else ['本周还没有任务，请先导入禅道任务。']
-            return dict(self.state(day_id, data), warnings=warnings, supplemented=extra, hours_gap=gap)
+            return dict(self.state(day_id, data), warnings=warnings, supplemented=extra, hours_gap=gap,
+                        ceiling=ceiling)
 
     def generate(self, day, body):
         day_id = day.isoformat()

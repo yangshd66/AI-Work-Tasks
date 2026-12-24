@@ -19,6 +19,7 @@ from .zentao_tasks import SameSiteRedirect, ZenTaoError
 FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
 DAILY_TARGET = 8       # the reference load for a day; below it the page nudges to supplement
 DAILY_CEILING = 10     # hours may still be supplemented up to here; beyond it only a warning is shown
+DAILY_EXTENDED = 12    # opt-in ceiling for the rare long day; the page offers it only on request
 MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
@@ -527,10 +528,16 @@ def locked_before(day, logs):
     return {log['task_id'] for log in logs if log.get('date', '') > day.isoformat()}
 
 
-def supplemental_proposals(day, tasks, logs, drafts, history=None):
+def supplemental_proposals(day, tasks, logs, drafts, history=None, hours=None, ceiling=DAILY_CEILING):
     """``logs`` are the day's written entries (they count towards the day total); ``history`` is
-    every written entry of the task across weeks and is only used to spot locked tasks."""
-    budget = math.ceil(daily_gap(day, logs, drafts) / 100)
+    every written entry of the task across weeks and is only used to spot locked tasks.
+
+    ``hours`` is how much the user asked to add; ``ceiling`` is the day's limit (10, or 12 once the
+    user opts in). Without ``hours`` the call tops the day up to the ceiling; with it, the amount is
+    still capped by the ceiling and by what the tasks can take.
+    """
+    room = math.ceil(daily_gap(day, logs, drafts, target=ceiling) / 100)
+    budget = room if hours is None else min(room, max(0, int(hours)))
     if not budget:
         return []
     current = defaultdict(list)
