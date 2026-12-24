@@ -500,6 +500,15 @@ function routeCell(task) {
   const control = button(routes.length ? '编辑' : '＋', () => openConfiguration(task, control, true));
   control.setAttribute('aria-label', '编辑 #' + task.id + ' 的页面路由');
   if (routes.length) cell.append(routeList(routes, 'route-list'));
+  // Sibling tasks that share every route cannot be told apart by route when a commit is assigned;
+  // the draft then falls back to task names and folders, which is less exact. Say so once per task.
+  const twins = (state.tasks || []).filter(other => other.id !== task.id && other.active &&
+    routes.length && [...(other.routes || [])].sort().join('\n') === [...routes].sort().join('\n') &&
+    (other.mapping?.repo || other.local_path) === (task.mapping?.repo || task.local_path));
+  if (twins.length) {
+    const note = el('p', '与 #' + twins.map(other => other.id).join('、#') + ' 的路由相同，提交按任务名和目录归属；如需更准确，请为各任务填写各自的页面路由。', 'hint route-twins');
+    cell.append(note);
+  }
   cell.append(control);
   return cell;
 }

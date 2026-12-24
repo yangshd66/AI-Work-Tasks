@@ -223,6 +223,91 @@ def explicit_task_ids(text):
     return set(re.findall(r'(?:禅道|任务|task|#)[\s#:：-]*(\d{3,})', text))
 
 
+# Words that only name the project, the role or the kind of work; they never tell two sibling
+# tasks apart (every task of a batch is "前端 … 页面布局优化及业务代码调整").
+GENERIC_TERMS = {
+    '前端', '后端', '服务端', '移动端', '页面', '相关', '布局', '优化', '业务', '代码', '调整', '功能',
+    '问题', '修改', '处理', '完善', '实现', '开发', '需求', '设计', '联调', '测试', '沟通', '修复', '重构',
+    '及', '与', '和', '的', '等',
+}
+# Chinese task words and the directory / file names that carry the same meaning in the repository.
+# They let a commit be matched by what it touches even when the tasks share one route.
+TERM_ALIASES = {
+    '文件仓库': ('file-repository', 'filerepository', 'file_repository', 'warehouse', 'file-repo'),
+    '配置库': ('configuration', 'config-library', 'configlibrary', 'version', 'instance'),
+    '配置任务': ('tasks', 'task', 'configuration-task'),
+    '执行记录': ('execute-records', 'executerecords', 'execution', 'record'),
+    '资产管理': ('asset', 'assets'),
+    '告警': ('alarm', 'alert'),
+    '用户': ('user', 'account'),
+    '角色': ('role',),
+    '权限': ('permission', 'auth'),
+    '日志': ('log', 'logs'),
+    '模板': ('template',),
+    '模型': ('model',),
+    '系统': ('system', 'setting'),
+}
+
+
+def _task_words(task):
+    """Business words of one task title: bracket tags and generic work words removed.
+
+    The title is cut at every generic word (相关 / 页面 / 布局 / 优化 …), so only whole business
+    phrases survive — 文件仓库, 配置库, 配置任务 — never fragments that straddle two words.
+    """
+    title = re.sub(r'【.*?】', '', task.get('name', ''))
+    words = []
+    for group in re.findall(r'[\u4e00-\u9fff]+|[a-zA-Z][a-zA-Z0-9_-]+', title):
+        if not re.match(r'[\u4e00-\u9fff]', group):
+            if group.casefold() not in GENERIC_TERMS:
+                words.append(group.casefold())
+            continue
+        # Longest generic words first so 相关页面 is removed as one piece.
+        pieces = [group]
+        for stop in sorted(GENERIC_TERMS, key=len, reverse=True):
+            if not re.match(r'[\u4e00-\u9fff]', stop):
+                continue
+            pieces = [part for piece in pieces for part in piece.split(stop)]
+        words.extend(part for part in pieces if len(part) >= 2)
+    return list(dict.fromkeys(words))
+
+
+def task_terms(task, siblings=()):
+    """The words that tell ``task`` apart from its sibling tasks.
+
+    Sibling tasks of one batch usually share the project tag and the kind of work ("【Fabricview】
+    【前端】…页面布局优化及业务代码调整"); only the business object (文件仓库 / 配置库 / 配置任务)
+    differs. Words every sibling shares are dropped because they cannot break a tie.
+    """
+    mine = _task_words(task)
+    if len(siblings) < 2:
+        return mine
+    shared = set(_task_words(siblings[0]))
+    for other in siblings[1:]:
+        shared &= set(_task_words(other))
+    return [w for w in mine if w not in shared]
+
+
+def term_score(text, terms):
+    """How strongly ``text`` (commit subject + file paths) speaks about the task's business words.
+
+    Chinese words are matched as substrings of the whole text. English aliases are matched against
+    whole path segments (``configuration-management/configuration/index.vue`` has the segments
+    configuration-management, configuration, index.vue), so a parent folder that merely *contains*
+    the alias as a substring does not count for every file below it.
+    """
+    folded = text.casefold()
+    segments = {part for token in re.split(r'[\s]+', folded) for part in re.split(r'[\\/]', token)}
+    score = 0
+    for word in terms:
+        if word in folded:
+            score += len(word) * 4
+        for alias in TERM_ALIASES.get(word, ()):
+            if alias in segments:
+                score += len(alias) * 3
+    return score
+
+
 def relevant_task(commit, tasks, scopes=None):
     text = ' '.join((commit['subject'], *commit['files'])).casefold()
     explicit = explicit_task_ids(text)
@@ -247,14 +332,35 @@ def relevant_task(commit, tasks, scopes=None):
             tasks = [task for task in tasks if task['id'] in route_tasks]
             if len(tasks) == 1:
                 return tasks[0]
-    scores = []
-    for task in tasks:
-        title = re.sub(r'【.*?】', '', task['name']).casefold()
-        groups = re.findall(r'[\u4e00-\u9fff]+|[a-z][a-z0-9]+', title)
-        terms = {word[i:i+4] for word in groups for i in range(len(word) - 3)}
-        scores.append((sum(term in text for term in terms), task))
+    # Last resort: which task's business words does the commit speak about most clearly?
+    scores = ranked_by_terms(commit, tasks)
+    return scores[0][1] if scores and scores[0][0] > scores[1][0] and scores[0][0] > 0 else None
+
+
+def ranked_by_terms(commit, tasks):
+    """Tasks ordered by how strongly the commit's subject and files match their business words."""
+    text = ' '.join((commit['subject'], *commit['files']))
+    scores = [(term_score(text, task_terms(task, tasks)), task) for task in tasks]
     scores.sort(key=lambda pair: pair[0], reverse=True)
-    return scores[0][1] if scores and scores[0][0] > scores[1][0] else None
+    return scores
+
+
+def best_by_route(file, owners, scopes):
+    """Task ids whose configured route components contain ``file``; several if they tie."""
+    scores = [(component_score(file, scopes.get(key, ())), key) for key in owners]
+    highest = max((score for score, _key in scores), default=0)
+    matched = [key for score, key in scores if score == highest and score > 0]
+    if not matched and len(owners) == 1:
+        matched = [owners[0]]
+    return matched
+
+
+def best_by_terms(text, owners, tasks):
+    """Task ids whose business words ``text`` matches best; several if they tie or none scores."""
+    by_id = {task['id']: task for task in tasks}
+    scores = [(term_score(text, task_terms(by_id[key], [by_id[o] for o in owners])), key) for key in owners]
+    highest = max((score for score, _key in scores), default=0)
+    return [key for score, key in scores if score == highest and highest > 0]
 
 
 def assign_commit(commit, tasks, scopes, available_files=None):
@@ -279,15 +385,29 @@ def assign_commit(commit, tasks, scopes, available_files=None):
     if len(tasks) == 1:
         return {tasks[0]['id']: for_task(tasks[0]['id'])}
     grouped = defaultdict(list)
+    ambiguous = []
     for file in commit['files']:
-        scores = [(component_score(file, scopes.get(task['id'], ())), task['id'])
-                  for task in tasks if file in files_by_task[task['id']]]
-        highest = max((score for score, _ in scores), default=0)
-        matched = [key for score, key in scores if score == highest and score > 0]
-        if not matched and len(scores) == 1:
-            matched = [scores[0][1]]
+        owners = [task['id'] for task in tasks if file in files_by_task[task['id']]]
+        matched = best_by_route(file, owners, scopes)
+        if len(matched) != 1:
+            # Routes often coincide for sibling tasks (same menu page); what the file *is* still
+            # tells them apart: file-repository/ belongs to 文件仓库, tasks/ to 配置任务 …
+            matched = best_by_terms(file, owners, tasks) or matched
         if len(matched) == 1:
             grouped[matched[0]].append(file)
+        else:
+            ambiguous.append(file)
+    # Files every task could own (shared styles, components, locales) follow the commit's own
+    # wording when it names exactly one task's business object.
+    if ambiguous:
+        named = [task['id'] for task in tasks if task['id'] in grouped]
+        subject = best_by_terms(commit['subject'], [task['id'] for task in tasks], tasks)
+        if len(subject) == 1 and (not named or subject == named):
+            grouped[subject[0]].extend(ambiguous)
+        elif len(named) == 1:
+            grouped[named[0]].extend(ambiguous)
+        else:
+            grouped = {key: files for key, files in grouped.items()}
     if not grouped:
         task = relevant_task(commit, tasks, scopes)
         return {task['id']: for_task(task['id'])} if task else {}

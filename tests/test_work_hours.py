@@ -1,6 +1,6 @@
 """Local tests for branch-based drafts and sequential ZenTao receipts."""
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -66,6 +66,38 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual(plan.assign_commit(commit, [self.task, other], {}), {})
         commit['subject'] += ' task #12345'
         self.assertEqual(list(plan.assign_commit(commit, [self.task, other], {})), ['12345'])
+
+    def test_sibling_tasks_sharing_one_route_are_told_apart_by_business_words(self):
+        """三个任务的页面路由相同（都挂在配置管理下）时，按任务名里的业务词和文件目录归属。"""
+        base = 'src/pages/configuration-management/'
+        tasks = [
+            dict(id='62915', name='【Fabricview】【前端】配置任务相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+            dict(id='62914', name='【Fabricview】【前端】配置库相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+            dict(id='62913', name='【Fabricview】【前端】文件仓库相关页面布局优化及业务代码调整',
+                 routes=['/configuration-management/tasks']),
+        ]
+        # The same route resolves to the same component for every task, so routes cannot separate them.
+        scopes = {t['id']: {(base + 'tasks/List.vue', base + 'tasks')} for t in tasks}
+        self.assertEqual([plan.task_terms(t, tasks) for t in tasks], [['配置任务'], ['配置库'], ['文件仓库']])
+        # Business directories map onto the tasks: tasks/ -> 配置任务, file-repository/ -> 文件仓库.
+        self.assertEqual(plan.best_by_terms(base + 'tasks/Detail.vue', [t['id'] for t in tasks], tasks), ['62915'])
+        self.assertEqual(plan.best_by_terms(base + 'file-repository/index.vue', [t['id'] for t in tasks], tasks), ['62913'])
+        self.assertEqual(plan.best_by_terms(base + 'configuration/index.vue', [t['id'] for t in tasks], tasks), ['62914'])
+        # Shared folders (styles, components, locales) carry no preference of their own.
+        self.assertEqual(plan.best_by_terms(base + 'styles/page.scss', [t['id'] for t in tasks], tasks), [])
+        # A commit touching several business folders is split across the matching tasks. A shared
+        # file (styles/) whose commit wording names no task stays unassigned rather than being guessed.
+        split = plan.assign_commit(dict(commit='a', subject='task 统一配置管理列表和详情布局',
+                                        files=[base + 'configuration/index.vue', base + 'file-repository/index.vue',
+                                               base + 'tasks/List.vue', base + 'styles/page.scss']), tasks, scopes)
+        self.assertEqual({k: sorted(PurePosixPath(f).parts[-2] for f in v['files']) for k, v in split.items()},
+                         {'62914': ['configuration'], '62913': ['file-repository'], '62915': ['tasks']})
+        # Shared files follow a commit whose wording names one task's business object.
+        shared = plan.assign_commit(dict(commit='b', subject='task 统一配置管理筛选重置按钮和任务详情工具栏',
+                                         files=[base + 'components/ListToolbar.vue', base + 'tasks/Detail.vue']), tasks, scopes)
+        self.assertEqual(list(shared), ['62915'])
 
     def test_manual_edit_recalculates_following_rows(self):
         draft = self.generate(6)
