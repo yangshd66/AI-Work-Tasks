@@ -289,6 +289,36 @@
         <button id="development-start" class="primary" type="button">新建 Codex 聊天</button>
       </footer>
     </dialog>
+    <dialog id="supplement-dialog" class="finish-dialog supplement-dialog" aria-labelledby="supplement-title">
+      <header class="finish-header">
+        <div>
+          <h2 id="supplement-title">补充工时</h2>
+          <p id="supplement-subtitle">选择本次要补充的小时数，按任务剩余工时分配到草稿。</p>
+        </div>
+        <button id="supplement-close" class="drawer-close" type="button" aria-label="关闭补充工时对话框" autofocus>×</button>
+      </header>
+      <form id="supplement-form" class="finish-body">
+        <dl class="finish-facts">
+          <div><dt>当前合计</dt><dd><strong id="supplement-total">0</strong> 小时</dd></div>
+          <div><dt>补充后合计</dt><dd><strong id="supplement-after">0</strong> 小时</dd></div>
+        </dl>
+        <label class="finish-hours">
+          <span>本次补充</span>
+          <span class="hours-input"><input id="supplement-hours" type="number" min="1" max="12" step="1" required value="1">
+            <small>小时</small><i aria-hidden="true">*</i></span>
+        </label>
+        <div id="supplement-chips" class="hour-chips" role="group" aria-label="快捷选择补充小时数"></div>
+        <p id="supplement-range" class="finish-total"></p>
+        <div id="supplement-extend-row" class="supplement-extend" hidden>
+          <label class="tick"><input id="supplement-extend" type="checkbox"> 扩充到 12 小时（一般没有必要）</label>
+        </div>
+        <p id="supplement-warning" class="warning" role="alert" hidden></p>
+        <footer class="finish-footer actions">
+          <button id="supplement-cancel" type="button">取消</button>
+          <button id="supplement-confirm" type="submit" class="primary">补充</button>
+        </footer>
+      </form>
+    </dialog>
     <dialog id="finish-dialog" class="finish-dialog" aria-labelledby="finish-title">
       <header class="finish-header">
         <div>

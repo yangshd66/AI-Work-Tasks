@@ -42,7 +42,7 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual([r['hours'] for r in rows], [2, 2, 3])
         self.assertEqual([r['remaining'] for r in rows], [30, 28, 25])
         self.assertEqual([r['task_id'] for r in rows], ['12345'] * 3)
-        self.assertEqual([r['work'].count('bug #') for r in rows], [2, 2, 2])
+        self.assertEqual([r['work'].count('处理BUG: ') for r in rows], [2, 2, 2])
         client = Mock()
         self.store.connect = lambda root: client
         logs = []
@@ -129,6 +129,85 @@ class WorkHoursTests(unittest.TestCase):
         self.store.submit(self.data, self.week, self.day, dict(version=draft['version'], confirmed=True), recheck=False)
         self.assertEqual(client.record.call_count, 1)
         self.assertEqual([r['status'] for r in draft['rows']], ['sending', 'draft', 'draft'])
+
+    # ---- the user chooses how many hours to add; 12h is an explicit opt-in ----
+    def test_supplement_adds_only_the_requested_hours(self):
+        draft = self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='12345', hours=4, work='已完成的部分', mode='log')]))
+        self.assertEqual(self.store.supplement_room(self.day, [self.task], self.week),
+                         {'total': 4.0, 'ceiling': 10, 'extended': 12, 'capacity': 28})
+        # Exactly the requested amount is added, not up to the 8h or 10h mark.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2), 2)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 6)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=3), 3)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 9)
+        # At the 10h ceiling the default supplement is exhausted, but the extended ceiling still works.
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=1), 1)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2), 0)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=2,
+                                               ceiling=plan.DAILY_EXTENDED), 2)
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 12)
+        self.assertEqual(self.store.supplement(self.week, self.day, [self.task], [], hours=1,
+                                               ceiling=plan.DAILY_EXTENDED), 0)
+
+    def test_supplement_manually_refuses_hours_beyond_the_ceiling(self):
+        # supplement_manually() re-reads the store, so the task and the draft must be on disk first.
+        self.store.save_draft(self.week, self.day, dict(version='', rows=[
+            dict(task_id='12345', hours=4, work='已完成的部分', mode='log')]))
+        self.store.write(self.data)
+        version = self.store.draft(self.week, self.day)['version']
+        # Without opting in, 7h would pass the 10h ceiling and are refused; nothing is written.
+        with self.assertRaisesRegex(ValueError, '当天最多还能补充 6 小时（上限 10 小时）'):
+            self.store.supplement_manually(self.day, dict(version=version, hours=7))
+        self.assertEqual(sum(r['hours'] for r in self.store.draft(self.week, self.day)['rows']), 4)
+        # Hours are whole numbers within 1..12.
+        for bad in (0, 1.5, 13, 'abc'):
+            with self.assertRaises(ValueError):
+                self.store.supplement_manually(self.day, dict(version=version, hours=bad))
+        self.assertEqual(self.store.draft(self.week, self.day)['version'], version)
+        # The request is honoured, the draft version moves and the state reports the extended ceiling.
+        result = self.store.supplement_manually(self.day, dict(version=version, hours=7, extend=True))
+        self.assertEqual((result['supplemented'], result['ceiling']), (7, 12))
+        self.assertEqual(result['supplement']['total'], 11.0)
+        saved = self.store.draft(self.store.week(self.store.read(), self.day), self.day)
+        self.assertEqual(sum(r['hours'] for r in saved['rows']), 11)
+        # A request beyond even the extended ceiling is refused.
+        with self.assertRaisesRegex(ValueError, '当天最多还能补充 1 小时（上限 12 小时）'):
+            self.store.supplement_manually(self.day, dict(version=saved['version'], hours=2, extend=True))
+
+    def test_supplement_room_ignores_locked_and_unstarted_tasks(self):
+        other = dict(self.task, id='777', name='另一任务', remaining=20)
+        later = dict(self.task, id='888', name='更晚开始', remaining=20, start='2026-12-20')
+        self.week['tasks'].update({'777': other, '888': later})
+        later_week = self.store.week(self.data, date(2026, 12, 16))
+        later_week['tasks']['777'] = dict(other)
+        later_week['logs']['1'] = {'id': '1', 'task_id': '777', 'date': '2026-12-16', 'hours': 2,
+                                   'remaining': 18, 'work': '今天的工时'}
+        room = self.store.supplement_room(self.day, [self.task, other, later], self.week, self.data)
+        # #777 is locked (written on a later day) and #888 has not started: only #12345's 32h remain.
+        self.assertEqual(room, {'total': 0.0, 'ceiling': 10, 'extended': 12, 'capacity': 32})
+
+    # ---- bug-fix commits are described as 处理BUG: <what was wrong>, the number stays in ZenTao ----
+    def test_bug_fix_commits_are_worded_as_handling_the_bug(self):
+        cases = {
+            'fix bug #143963 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口':
+                '处理BUG: 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口',
+            'BUG: 143963 登录页空白': '处理BUG: 登录页空白',
+            '修复 bug#123 首页加载缓慢；优化详情页布局': '处理BUG: 首页加载缓慢；优化详情页布局',
+            # Not a bug-number lead: left alone.
+            'fix 登录页空白问题': '登录页空白问题',
+            'fix 问题反馈：按钮错位': '问题反馈：按钮错位',
+            'task(工时) 补充工时改为自选小时数': '补充工时改为自选小时数',
+        }
+        for subject, expected in cases.items():
+            with self.subTest(subject=subject):
+                self.assertEqual(plan.work_content([subject]), expected)
+        # A bare number carries no description, so the original wording is kept rather than inventing prose.
+        self.assertEqual(plan.work_content(['fix bug #9527']), 'bug #9527')
+        # The grouping of follow-up commits is unaffected: both still mention the same bug number.
+        commits = [dict(subject='fix bug #143963 首页白屏', time='2026-12-25T09:00:00'),
+                   dict(subject='fix bug #143963 兼容旧浏览器', time='2026-12-25T10:00:00')]
+        self.assertEqual(len(plan.change_groups(commits)), 1)
 
     # ---- hours already written on a later day lock the earlier day for that task ----
     def test_task_written_today_cannot_be_supplemented_for_yesterday(self):

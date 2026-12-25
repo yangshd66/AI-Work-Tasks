@@ -59,6 +59,7 @@ const icons = {
   pen:'m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4',
   test:'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6',
   trash:'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7',
+  edit:'M4 20h4l10-10a2.1 2.1 0 0 0-4-4L4 16v4ZM13 7l4 4',
   external:'M14 4h6v6m0-6-9 9M10 5H4v15h15v-6',
   branch:'M6 4v12m12-6v1q0 6-10 7M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM21 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
   file:'m17 8-8 8a2 2 0 0 1-3-3l9-9a4 4 0 0 1 6 6L11 20a6 6 0 0 1-9-8l9-9',
@@ -96,6 +97,127 @@ const area = (name, label, value, placeholder, rows=3, max=8000) =>
   `<label>${label}<textarea name="${name}" rows="${rows}" maxlength="${max}" placeholder="${h(placeholder)}">${h(value)}</textarea></label>`;
 const select = (name, label, items, selected) =>
   `<label>${label}<select name="${name}">${options(items, selected)}</select></label>`;
+/* Hover card: any element with ``data-tip`` shows that text in a small floating card under the
+   pointer instead of the browser's title tooltip. Text may use ``|`` to force a line break. */
+let tipNode = null, tipTimer = 0;
+function tipFor(el) {
+  const text = el?.closest?.('[data-tip]')?.dataset.tip || '';
+  return text.replace(/\|/g, '\n');
+}
+function showTip(el, event) {
+  const text = tipFor(el);
+  if (!text) return;
+  clearTimeout(tipTimer);
+  tipTimer = setTimeout(() => {
+    tipNode ||= Object.assign(document.body.appendChild(document.createElement('div')), {className: 'hover-tip', role: 'tooltip'});
+    tipNode.textContent = text;
+    tipNode.hidden = false;
+    const host = el.closest('[data-tip]');
+    const box = host.getBoundingClientRect();
+    const mine = tipNode.getBoundingClientRect();
+    const left = Math.max(8, Math.min(box.left + box.width / 2 - mine.width / 2, window.innerWidth - mine.width - 8));
+    const below = box.bottom + 6;
+    tipNode.style.left = left + 'px';
+    tipNode.style.top = (below + mine.height > window.innerHeight - 8 ? box.top - mine.height - 6 : below) + 'px';
+    tipNode.classList.add('show');
+  }, 120);
+}
+function hideTip() {
+  clearTimeout(tipTimer);
+  if (tipNode) { tipNode.classList.remove('show'); tipNode.hidden = true; }
+}
+document.addEventListener('mouseover', event => { if (tipFor(event.target)) showTip(event.target, event); else hideTip(); });
+document.addEventListener('mouseout', event => { if (!event.relatedTarget || !tipFor(event.relatedTarget)) hideTip(); });
+document.addEventListener('mousedown', hideTip);
+window.addEventListener('scroll', hideTip, true);
+/* Searchable select: a text box over a native <select>. The <select> keeps the real value (so form
+   posts and ``form.elements.x.value`` are unchanged); the text box filters its options as you type.
+   ``items`` is [[value, text, group?], ...]. Used wherever the list is long (projects, repositories). */
+function searchSelect(name, label, items, selected, placeholder = '输入以搜索…', attrs = '') {
+  // Group rows by their optional third element, keeping the order they were given in.
+  const groups = [];
+  for (const [value, text, group = ''] of items) {
+    let bucket = groups.find(([key]) => key === group);
+    if (!bucket) groups.push(bucket = [group, []]);
+    bucket[1].push([value, text]);
+  }
+  const current = items.find(([value]) => value === selected);
+  return `<label class="ss">${label}
+    <span class="ss-wrap" data-ss="${h(name)}" ${attrs}>
+      <input class="ss-input" type="text" autocomplete="off" role="combobox" aria-expanded="false"
+        placeholder="${h(placeholder)}" value="${h(current?.[1] ?? '')}">
+      ${icon('chevron')}
+      <select name="${name}" class="ss-select" tabindex="-1" aria-hidden="true">${groups.map(([group, rows]) =>
+        group ? `<optgroup label="${h(group)}">${options(Object.fromEntries(rows), selected)}</optgroup>`
+          : options(Object.fromEntries(rows), selected)).join('')}</select>
+      <ul class="ss-list" role="listbox" hidden></ul>
+    </span></label>`;
+}
+/* Wire up every search select inside ``root``. Safe to call again after a re-render. */
+function wireSearchSelects(root = document) {
+  root.querySelectorAll('.ss-wrap:not([data-ss-ready])').forEach(wrap => {
+    wrap.dataset.ssReady = '1';
+    const input = $('.ss-input', wrap), pick = $('.ss-select', wrap), list = $('.ss-list', wrap);
+    let active = -1;
+    const rows = () => [...pick.options].map(o => {
+      const group = o.parentElement?.tagName === 'OPTGROUP' ? o.parentElement.label + ' · ' : '';
+      return [o.value, group + o.textContent, o.textContent, group];
+    });
+    const close = () => { list.hidden = true; wrap.classList.remove('is-open'); input.setAttribute('aria-expanded', 'false'); active = -1; };
+    const show = (query = '') => {
+      const words = query.toLowerCase().trim().split(/\s+/);
+      const all = rows();
+      const matched = (words[0] ? all.filter(([, text]) => words.every(w => text.toLowerCase().includes(w))) : all).slice(0, 80);
+      list.replaceChildren(...matched.map(([value, , text, group], i) => {
+        const li = document.createElement('li');
+        li.id = `${wrap.dataset.ss}-${i}`; li.setAttribute('role', 'option');
+        li.dataset.value = value;
+        li.innerHTML = `<span>${h(text)}</span>${group ? `<small>${h(group)}</small>` : ''}`;
+        li.className = value === pick.value ? 'current' : '';
+        return li;
+      }));
+      list.hidden = !matched.length;
+      wrap.classList.toggle('is-open', !list.hidden);
+      input.setAttribute('aria-expanded', String(!list.hidden));
+    };
+    const choose = value => {
+      pick.value = value;
+      const option = [...pick.options].find(o => o.value === value);
+      input.value = option?.textContent ?? '';
+      close();
+      pick.dispatchEvent(new Event('input', {bubbles: true}));
+      pick.dispatchEvent(new Event('change', {bubbles: true}));
+      // A picker may name an action to run after a choice (e.g. filling in the repository block).
+      if (wrap.dataset.action) dispatch(wrap);
+    };
+    input.addEventListener('focus', () => show(''));
+    input.addEventListener('input', () => show(input.value));
+    input.addEventListener('blur', () => setTimeout(close, 120));
+    input.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (list.hidden) show(input.value);
+        const items = [...list.children];
+        if (!items.length) return;
+        active = event.key === 'ArrowDown' ? (active + 1) % items.length : (active - 1 + items.length) % items.length;
+        items.forEach((li, i) => li.classList.toggle('active', i === active));
+        items[active].scrollIntoView({block: 'nearest'});
+      } else if (event.key === 'Enter' && !list.hidden) {
+        event.preventDefault();
+        const li = list.children[active] || list.children[0];
+        if (li) choose(li.dataset.value);
+      } else if (event.key === 'Escape') close();
+    });
+    list.addEventListener('mousedown', event => event.preventDefault());
+    list.addEventListener('click', event => {
+      const li = event.target.closest('li[data-value]');
+      if (li) choose(li.dataset.value);
+    });
+    // Keep the text box in sync when something else changes the <select> (e.g. project switched).
+    new MutationObserver(() => { const o = [...pick.options].find(o => o.value === pick.value); if (o && document.activeElement !== input) input.value = o.textContent; })
+      .observe(pick, {attributes: true, childList: true, subtree: true});
+  });
+}
 function external(url, label) {
   if (!/^https?:\/\/[^\s]+$/i.test(url || '')) return '';
   return `<a class="external" href="${h(url)}" target="_blank" rel="noreferrer noopener">${h(label)}${icon('external')}</a>`;
@@ -347,6 +469,7 @@ function pop(title, body, actions, type='', wide=false) {
   modal.innerHTML = `<header><h2 id="dialog-title">${h(title)}</h2>${mini('close','关闭','close')}</header>
     <form id="dialog-body">${body}</form><footer><div class="warning" role="alert"></div><div class="actions">${actions}</div></footer>`;
   modalDirty = false;
+  wireSearchSelects(modal);
   if (!modal.open) modal.showModal();
 }
 function closeModal(force=false) {
@@ -1135,8 +1258,8 @@ function refreshList() {
   const node = $('#rows');
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
-  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}" type="button" data-action="detail" ${data(t.key)}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}</div>
+  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}${t.missing?.length ? ' incomplete' : ''}" type="button" data-action="detail" ${data(t.key)}${t.missing?.length ? ` data-tip="${h('待完善：' + t.missing.join('、'))}"` : ''}>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}${t.missing?.length ? '<i class="dot" aria-label="有必填项未填写"></i>' : ''}</div>
     <strong>${h(t.name)}</strong>
     ${hoursCell(t)}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
@@ -1419,6 +1542,7 @@ function renderTask(keepPosition=false) {
       ${t.bugfix?.bug ? `<a class="fact bug-tag" href="${h(t.bugfix.detail?.url || '#')}" target="_blank" rel="noopener" title="${h(t.bugfix.detail?.title || '')}">Bug #${h(t.bugfix.bug)}${t.bugfix.detail?.severity ? ' · ' + h(t.bugfix.detail.severity) : ''}</a>` : ''}
       ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
       ${deadlineLabel(t)}
+      ${t.missing?.length ? `<span class="fact incomplete" data-tip="${h('点击「配置与资料」补齐：' + t.missing.join('、'))}"><i class="dot"></i>待完善 ${t.missing.length} 项</span>` : ''}
       ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
       ${t.week && Number(t.remaining) ? `<span class="fact">剩余 <b>${h(String(t.remaining))}</b> 小时</span>` : ''}
     </div>
@@ -1437,6 +1561,7 @@ function renderTask(keepPosition=false) {
     </section>
     <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
+  wireSearchSelects(detail);
   updateContext();
   if (editing) {
     $('[name=name]')?.focus();
@@ -2006,6 +2131,15 @@ async function taskAction(action,id,b) {
     case 'cancel-new': if (leave()) await navigate('tasks'); break;
     case 'detail': if ((!task || id!==task.key || dirty) && leave()) await openTask(id); break;
     case 'tab': switchTab(id); break;
+    case 'schedule-zentao': {
+      // Copy the ZenTao schedule (estStarted / deadline) into the local start / end fields.
+      if (!task?.zentao_start && !task?.zentao_end) return notice('禅道里没有填写排期。', true);
+      const form = $('#task-form');
+      if (form?.elements.start) form.elements.start.value = task.zentao_start || '';
+      if (form?.elements.end) form.elements.end.value = task.zentao_end || '';
+      markDirty(true);
+      break;
+    }
     case 'drawer-save': await saveIfNeeded(true); break;
     case 'drawer-close': closeTaskDrawer(); break;
     case 'config': openTaskDrawer('config'); break;
@@ -2373,7 +2507,9 @@ async function dispatch(b) {
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
-      await projectAction(action,id); break;
+    case 'repo-block-add': case 'repo-block-edit': case 'repo-block-cancel': case 'repo-block-pick':
+    case 'repo-block-save': case 'repo-block-remove': case 'gitlab-refresh':
+      await projectAction(action,id,b); break;
     case 'skill-scope': scope=id || ''; showSkills(); break;
     case 'skill': editSkill(id); break;
     case 'refresh-skills': await readLibrary(); showSkills(); break;
@@ -2502,6 +2638,8 @@ document.addEventListener('input',event=>{
     return;
   }
   if (el.id==='files') return;
+  // Typing into a searchable select is only a search; the form is dirty once a value is chosen.
+  if (el.classList.contains('ss-input')) return;
   if (el.closest('#dialog-body')) modalDirty=true;
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
@@ -2516,7 +2654,8 @@ document.addEventListener('input',event=>{
     // Toggling a side shows or hides its configuration block in the project dialog.
     const form = el.form;
     const chosen = [...form.querySelectorAll('[name=sides]:checked')].map(box => box.value);
-    form.querySelectorAll('[data-side]').forEach(block => block.hidden = !chosen.includes(block.dataset.side));
+    // Only the two side sections toggle; repository tiles and the editor also carry data-side.
+    [...form.children].filter(block => block.dataset?.side).forEach(block => block.hidden = !chosen.includes(block.dataset.side));
     let warn = $('.side-warning', form);
     if (!chosen.length) {
       warn ||= form.querySelector('.side-checks').insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {className:'hint side-warning'}));

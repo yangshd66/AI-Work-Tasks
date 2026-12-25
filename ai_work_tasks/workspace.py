@@ -11,7 +11,7 @@ from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes,
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
-                               sides_of, side_repos)
+                               sides_of, side_repos, normalize_repositories, profile_missing)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, Rejected as BugRejected
 
@@ -125,6 +125,29 @@ def task_labels(body):
     return chosen
 
 
+def task_missing(item, task, work):
+    """Required task fields that are still empty, as short labels.
+
+    Opening a task should be: a label, a start and an end, a project. A 修 Bug task also needs the
+    ZenTao Bug. Archived and finished tasks are complete by definition. The UI marks the task with a
+    red dot wherever this list is not empty.
+    """
+    if item.get('archived') or task.get('status') in ('done', 'closed', 'cancel'):
+        return []
+    missing = []
+    if not item.get('profile_id'):
+        missing.append('所属项目')
+    if not work.get('labels'):
+        missing.append('任务标签')
+    if not (work.get('start') or (task.get('start') or '')[:10]):
+        missing.append('开始日期')
+    if not (work.get('end') or (task.get('deadline') or '')[:10]):
+        missing.append('结束日期')
+    if 'bug' in (work.get('labels') or []) and not (work.get('bugfix') or {}).get('bug'):
+        missing.append('禅道 Bug')
+    return missing
+
+
 def commit_step(repo, baseline, message):
     """Commit what changed since ``baseline`` (the HEAD recorded before the AI step ran).
 
@@ -219,6 +242,11 @@ class Workspace:
         # ``bug_step_done`` = number of steps already completed (the current step's index).
         item.update(self.summary(local, key, week, task))
         item.update(resolve(local, task))
+        # Schedule: the ZenTao window (estStarted / deadline) unless the user set a local view.
+        item['zentao_start'] = (task.get('start') or '')[:10]
+        item['zentao_end'] = (task.get('deadline') or '')[:10]
+        item['start'] = work.get('start') or item['zentao_start']
+        item['end'] = work.get('end') or item['zentao_end']
         item['skills'] = {**local.get('defaults', {}).get('skills', {}), **item['skills']}
         if work.get('git_source') and work['git_source'] != self.git_source(item):
             item.pop('baseline', None)
@@ -237,7 +265,7 @@ class Workspace:
     def summary(local, key, week, task):
         work = task.get('workspace', {})
         config = resolve(local, task)
-        return dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
+        item = dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
@@ -247,6 +275,8 @@ class Workspace:
                     remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
+        item['missing'] = task_missing(item, task, work)
+        return item
 
     def state(self, summary=False):
         local = self.read()
@@ -273,8 +303,9 @@ class Workspace:
                 library = dict(role=role, directory='', shared=True, skills=[], deleted=[], error=str(error))
         return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
                     tasks=tasks, role=role, defaults=local.get('defaults', {}),
-                    profiles=list(local['profiles'].values()), library=library,
-                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary))
+                    profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
+                    library=library, connections=connections.settings(self.root), directory=str(self.root),
+                    runs=self.runs.state(summary))
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
@@ -406,6 +437,14 @@ class Workspace:
             fields['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, ids)]
         fields['profile_id'] = field(body, 'profile_id', 64) if 'profile_id' in body else item['profile_id']
         fields['story_id'] = field(body, 'story_id', 64)
+        # Scheduled window. ZenTao carries its own; a value stored here is the local view the user wants to see.
+        for key in ('start', 'end'):
+            value = field(body, key, 10) if key in body else task.get('workspace', {}).get(key, '')
+            if value and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+                raise ValueError('请检查开始或结束日期。')
+            fields[key] = value
+        if fields['start'] and fields['end'] and fields['start'] > fields['end']:
+            raise ValueError('结束日期不能早于开始日期。')
         project = local['profiles'].get(fields['profile_id'], {})
         if fields['profile_id'] and not project:
             raise ValueError('项目已被移除，请重新选择。')
@@ -797,10 +836,33 @@ class Workspace:
                 backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
             if 'sides' in body and 'backend' not in chosen:
                 backend = {}
+            # Repository blocks are the new source of truth. A project that posts a non-empty list
+            # stores it and keeps the flat frontend fields in step. An empty list together with a flat
+            # checkout means an older client posted the flat form (the profile always carries the key),
+            # so the checkout is folded into a block instead of being discarded.
+            repositories = old.get('repositories') or []
+            posted = body.get('repositories')
+            if isinstance(posted, list) and (posted or not (values['local_path'] or values['gitlab'])):
+                repositories = normalize_repositories(posted, chosen, local_project)
+                front = next((r for r in repositories if r['side'] == 'frontend'), {})
+                values.update(local_path=front.get('local_path', ''), gitlab=front.get('url', ''),
+                              rules=front.get('note', ''))
+            elif values['local_path'] or values['gitlab']:
+                front = next((r for r in repositories if r['side'] == 'frontend'), None)
+                if front is None:
+                    repositories = list(repositories) + [{'id': 'fe-' + (ident or serial()), 'side': 'frontend',
+                                                          'name': project, 'path': '', 'url': values['gitlab'],
+                                                          'local_path': values['local_path'], 'branch': '',
+                                                          'note': values['rules']}]
+                else:
+                    front.update(local_path=values['local_path'] or front.get('local_path', ''),
+                                 url=values['gitlab'] or front.get('url', ''),
+                                 note=values['rules'] if values['rules'] else front.get('note', ''))
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
-                                   status=old.get('status', ''), sides=chosen, backend=backend)
+                                   status=old.get('status', ''), sides=chosen, backend=backend,
+                                   repositories=repositories)
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':

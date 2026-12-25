@@ -5,13 +5,14 @@ import math
 import os
 import re
 import subprocess
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from .runtime import TZ, configuration, local_path, service_hosts, service_url
+from .runtime import TZ, atomic, configuration, json_text, local_path, service_hosts, service_url
 from .work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
 from .work_task_routes import component_score, route_component_scopes
 
@@ -19,10 +20,16 @@ from .zentao_tasks import SameSiteRedirect, ZenTaoError
 FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
 DAILY_TARGET = 8       # the reference load for a day; below it the page nudges to supplement
 DAILY_CEILING = 10     # hours may still be supplemented up to here; beyond it only a warning is shown
+DAILY_EXTENDED = 12    # opt-in ceiling for the rare long day; the page offers it only on request
 MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
 BUG_REFERENCE = re.compile(r'(?:bug|缺陷|问题)\s*[:：-]?\s*#\s*(\d+)', re.I)
+# A commit that leads with the bug it fixes: "fix bug #143963 某节点异常", "BUG: 143963 某页面空白",
+# or a verb before it: "修复 bug#123 首页加载缓慢". The bug number itself stays out of the prose.
+BUG_LEAD = re.compile(
+    r'^(?:fix\s+)?(?:修复|处理|解决|修改)?\s*(?:bug|缺陷|问题)\s*[:：-]?\s*#?\s*(?P<bug>\d+)'
+    r'\s*[:：,，-]?\s*(?P<detail>.*)$', re.I)
 CHANGE_VERB = r'(?=修复|调整|优化|实现|新增|完善|对齐|更新|补充|处理|统一|移除|改进|重构|增加|修正|修改|补齐|整理|解决|支持)'
 LAYOUT_CHANGE = re.compile(
     r'(?P<subject>(?:优化|调整|完善|统一)[^，！？：、]+?布局)'
@@ -109,6 +116,116 @@ def normalize_mapping(repo, version='', local_path='', *, root=None):
         if not any(branch == version or branch.startswith(version + '/') for branch in versions_for(repo, local_path, root=root)['versions']):
             raise ValueError('该仓库没有这个本地版本或分支。请核对版本，或先在本机检出对应分支。')
     return {'repo': repo, 'version': version}
+
+
+def gitlab_api(root):
+    """A ``api(path)`` callable for the configured GitLab account, or ``None`` when no token is available.
+
+    Unlike :func:`connect_gitlab` this needs no local checkout, so it can list repositories before
+    any project is bound to a folder. The account check is skipped on purpose: listing only needs a
+    valid token, and some setups store a token that belongs to a bot or a shared account.
+    """
+    settings = configuration(root)
+    base = service_url(settings.get('gitlab_url'))
+    token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
+    if settings.get('gitlab_keyring'):
+        from .workspace_connections import stored_secret
+        try:
+            token = stored_secret(settings, 'gitlab')
+        except ValueError:
+            token = ''
+    token_file = settings.get('gitlab_token_file')
+    if not token and token_file:
+        token = local_path(root, token_file).read_text(encoding='utf-8').strip()
+    if not token:
+        return None
+    opener = build_opener(SameSiteRedirect())
+
+    def api(path):
+        request = Request(base + '/api/v4/' + path, headers={'PRIVATE-TOKEN': token})
+        try:
+            with opener.open(request, timeout=20) as response:
+                return json.load(response)
+        except (OSError, ValueError, ZenTaoError) as error:
+            raise ValueError('GitLab API 不可用，请核对连接和权限。') from error
+    return api
+
+
+def gitlab_repositories(root, refresh=False):
+    """Every GitLab project the account is a member of, with the local checkout attached when there is one.
+
+    The GitLab pages are cached on disk for ten minutes: the list is 200+ repositories and only changes
+    when someone creates a project, so opening the configuration dialog should not wait on the network.
+    ``refresh=True`` bypasses the cache for the "重新读取" button.
+    """
+    cache = local_path(root, 'gitlab-projects.json') if root else None
+    if cache and cache.is_file() and not refresh:
+        try:
+            if time.time() - cache.stat().st_mtime < 600:
+                return dict(json.loads(cache.read_text(encoding='utf-8')), cached=True)
+        except (OSError, ValueError):
+            pass
+    api = gitlab_api(root)
+    if not api:
+        return {'projects': [], 'warnings': ['尚未配置 GitLab 凭据，无法读取仓库列表。请先在「连接设置」里登录 GitLab。']}
+    try:
+        user = api('user')
+    except ValueError as error:
+        return {'projects': [], warnings: [str(error)]}
+    username = user.get('username', '') if isinstance(user, dict) else ''
+    projects = []
+    checkouts = local_checkouts(root)
+    for page in range(1, 11):
+        params = {'membership': 'true', 'min_access_level': 10, 'order_by': 'last_activity_at', 'sort': 'desc',
+                  'per_page': 100, 'page': page, 'simple': 'true'}
+        rows = api('projects?' + urlencode(params))
+        if not isinstance(rows, list):
+            break
+        for row in rows:
+            path = row.get('path_with_namespace', '')
+            if not path:
+                continue
+            projects.append({'id': row.get('id'), 'name': row.get('name') or path.rsplit('/', 1)[-1],
+                             'path': path, 'url': row.get('web_url') or '',
+                             'default_branch': row.get('default_branch') or '',
+                             'local_path': checkouts.get(path.casefold(), '')})
+        if len(rows) < 100:
+            break
+    projects.sort(key=lambda item: (not item['local_path'], item['path'].casefold()))
+    result = {'projects': projects, 'warnings': [], 'account': username}
+    if cache:
+        try:
+            atomic(cache, json_text(result))
+        except OSError:
+            pass
+    return result
+
+
+def local_checkouts(root):
+    """``{gitlab path (casefolded): local folder}`` for every repository checked out under the code roots.
+
+    Built once per request: running ``git remote`` for every GitLab project would mean hundreds of
+    subprocesses, while this walks the local folders a single time.
+    """
+    base = git_root(root)
+    if not base:
+        return {}
+    try:
+        folders, _warnings = repositories(base, configuration(root).get('repository_prefixes', []))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    checkouts = {}
+    for folder in folders:
+        try:
+            origin = git(folder, 'remote', 'get-url', 'origin').strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        scp = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):(.+)', origin) if '://' not in origin else None
+        project = scp[2] if scp else urlsplit(origin).path.lstrip('/')
+        project = project.removesuffix('.git').casefold()
+        if project:
+            checkouts.setdefault(project, str(folder))
+    return checkouts
 
 
 def gitlab_project(folder, root):
@@ -457,12 +574,23 @@ def merge_layout_changes(changes):
     return filter(None, changes)
 
 
+def fix_description(part):
+    """`fix bug #123 某节点异常` → `处理BUG: 某节点异常`. The bug number lives in ZenTao, not in the prose."""
+    match = BUG_LEAD.match(part.strip())
+    if not match:
+        return part
+    detail = match['detail'].strip(' ：:，,；;。-')
+    # Without a description there is nothing to say but the number: keep the original wording.
+    return '处理BUG: ' + detail if detail else part
+
+
 def work_content(subjects):
     changes = []
     for subject in subjects:
         for part in re.split(r'[；;。\n]+', subject):
             part = re.sub('^' + COMMIT_PREFIX, '', part.strip(), flags=re.IGNORECASE)
             part = re.sub(r'(?<=\s)' + COMMIT_PREFIX + CHANGE_VERB, '；', part, flags=re.IGNORECASE)
+            part = fix_description(part)
             for item in part.split('；'):
                 change = item.strip().rstrip('.').rstrip()
                 if change:
@@ -527,10 +655,16 @@ def locked_before(day, logs):
     return {log['task_id'] for log in logs if log.get('date', '') > day.isoformat()}
 
 
-def supplemental_proposals(day, tasks, logs, drafts, history=None):
+def supplemental_proposals(day, tasks, logs, drafts, history=None, hours=None, ceiling=DAILY_CEILING):
     """``logs`` are the day's written entries (they count towards the day total); ``history`` is
-    every written entry of the task across weeks and is only used to spot locked tasks."""
-    budget = math.ceil(daily_gap(day, logs, drafts) / 100)
+    every written entry of the task across weeks and is only used to spot locked tasks.
+
+    ``hours`` is how much the user asked to add; ``ceiling`` is the day's limit (10, or 12 once the
+    user opts in). Without ``hours`` the call tops the day up to the ceiling; with it, the amount is
+    still capped by the ceiling and by what the tasks can take.
+    """
+    room = math.ceil(daily_gap(day, logs, drafts, target=ceiling) / 100)
+    budget = room if hours is None else min(room, max(0, int(hours)))
     if not budget:
         return []
     current = defaultdict(list)
@@ -574,7 +708,8 @@ def change_groups(commits):
     groups = defaultdict(list)
     for commit in sorted(commits, key=lambda item: item.get('time', '')):
         subject = work_content([commit['subject']])
-        bug = BUG_REFERENCE.search(subject)
+        # The bug number is read from the raw subject: work_content() moves it out of the prose.
+        bug = BUG_REFERENCE.search(commit['subject']) or BUG_LEAD.match(commit['subject'])
         groups[('bug', bug[1]) if bug else ('work', subject)].append(commit)
     return list(groups.values())
 

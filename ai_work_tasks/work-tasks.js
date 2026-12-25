@@ -928,6 +928,84 @@ function editableRows() {
   }));
 }
 
+/* ---- 补充工时：让用户选择补多少，而不是直接补到上限 ----
+   The picker offers 1 … min(ceiling − total, capacity). Above the ceiling the button is disabled;
+   the 12h extension is only offered when the day is already at the 10h ceiling. */
+function supplementLimits() {
+  const room = state.supplement || {total: 0, ceiling: 10, extended: 12, capacity: 0};
+  const total = Number(byId('total-hours').textContent) || room.total;
+  const extended = byId('supplement-extend')?.checked;
+  const ceiling = extended ? room.extended : room.ceiling;
+  const max = Math.max(0, Math.min(ceiling - total, room.capacity));
+  return {total, ceiling, max, capacity: room.capacity, atCeiling: total >= room.ceiling};
+}
+
+function openSupplement() {
+  if (busy) return;
+  const limits = supplementLimits();
+  if (limits.max < 1) {
+    notify(limits.capacity < 1 ? '当前没有可补充的任务工时。' : `已达每日 ${limits.ceiling} 小时上限，不可再补充。`, true, 'draft-feedback');
+    return;
+  }
+  byId('supplement-extend').checked = false;
+  byId('supplement-extend-row').hidden = !limits.atCeiling;
+  byId('supplement-warning').hidden = true;
+  byId('supplement-dialog').showModal();
+  renderSupplementPicker(Math.min(2, limits.max));
+}
+
+function renderSupplementPicker(chosen) {
+  const limits = supplementLimits();
+  const input = byId('supplement-hours');
+  input.max = String(limits.max);
+  const value = Math.min(Math.max(1, Math.floor(Number(input.value) || chosen)), limits.max);
+  input.value = String(value);
+  // Chips: every reachable hour up to 6, then the ceiling itself, so both "a bit" and "to the max" are one click.
+  const chips = new Set();
+  for (let hour = 1; hour <= Math.min(limits.max, 6); hour++) chips.add(hour);
+  if (limits.max > 6) chips.add(limits.max);
+  byId('supplement-chips').replaceChildren(...[...chips].sort((a, b) => a - b).map(hour => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.textContent = String(hour);
+    chip.setAttribute('aria-pressed', String(hour === value));
+    chip.addEventListener('click', () => { input.value = String(hour); renderSupplementPicker(hour); });
+    return chip;
+  }));
+  byId('supplement-total').textContent = hourFormat.format(limits.total);
+  byId('supplement-after').textContent = hourFormat.format(limits.total + value);
+  byId('supplement-range').textContent = `可补充 1–${limits.max} 小时` +
+    (limits.max < limits.ceiling - limits.total ? `（任务剩余工时只够 ${limits.capacity} 小时）` : '') +
+    `，补充后合计 ${hourFormat.format(limits.total + value)} 小时。`;
+}
+
+byId('supplement-hours').addEventListener('input', () => renderSupplementPicker());
+byId('supplement-extend').addEventListener('change', () => {
+  const limits = supplementLimits();
+  byId('supplement-warning').hidden = limits.max >= 1;
+  byId('supplement-warning').textContent = limits.max < 1 ? '当前没有可补充的任务工时。' : '';
+  renderSupplementPicker(Number(byId('supplement-hours').value));
+});
+byId('supplement-close').addEventListener('click', () => byId('supplement-dialog').close());
+byId('supplement-cancel').addEventListener('click', () => byId('supplement-dialog').close());
+byId('supplement-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy) return;
+  const hours = Number(byId('supplement-hours').value);
+  const limits = supplementLimits();
+  if (!Number.isInteger(hours) || hours < 1 || hours > limits.max) {
+    byId('supplement-warning').hidden = false;
+    byId('supplement-warning').textContent = `请填写 1–${limits.max} 之间的整数小时。`;
+    return;
+  }
+  const options = {version: state.draft.version, hours};
+  if (byId('supplement-extend').checked) options.extend = true;
+  if (dirty) options.rows = editableRows();
+  byId('supplement-dialog').close();
+  mutate('supplement', options, '', 'draft-feedback');
+});
+byId('supplement-dialog').addEventListener('cancel', event => { event.preventDefault(); byId('supplement-dialog').close(); });
+
 function updateRemaining() {
   const estimates = new Map(state.tasks.map(task => [task.id, Number(task.remaining || 0)]));
   for (const article of document.querySelectorAll('#draft-rows .editable:not(.finish-row)')) {
@@ -954,16 +1032,20 @@ function updateDraftControls() {
   byId('logged-hours').textContent = hourFormat.format(logged);
   byId('draft-hours').textContent = hourFormat.format(draftHours);
   byId('total-hours').textContent = hourFormat.format(total);
-  // 8h is the reference load; supplementing stays available up to the 10h ceiling.
-  const reachedCeiling = total >= 10;
-  byId('supplement-draft').disabled = busy || reachedCeiling;
-  byId('supplement-control').tabIndex = reachedCeiling ? 0 : -1;
-  byId('supplement-tooltip').hidden = !reachedCeiling;
+  // 8h is the reference load. Supplementing picks an amount and may go up to the 10h ceiling
+  // (12h only via the opt-in extension, offered once the day is at 10h).
+  const room = state.supplement || {total, ceiling: 10, extended: 12, capacity: 0};
+  const exhausted = total >= room.extended || (total >= room.ceiling && !room.capacity);
+  byId('supplement-draft').disabled = busy || exhausted;
+  byId('supplement-control').tabIndex = exhausted ? 0 : -1;
+  byId('supplement-tooltip').hidden = !exhausted;
+  byId('supplement-tooltip').textContent = total >= room.extended ? '已达每日 12 小时上限，无需补充。' : '没有可补充的任务工时。';
   const hint = byId('hours-hint');
   hint.textContent = total < 8 ? '距 8 小时还差 ' + hourFormat.format(8 - total) + ' 小时。可补充工时并核对工作内容。' :
-    (total < 10 ? '已达到 8 小时。如仍有实际工作，可继续补充，每日最多 10 小时。' :
-      total == 10 ? '已达每日 10 小时上限，不可再补充。' : '合计超过 10 小时，请核对是否有重复工时。');
-  hint.dataset.tone = total > 10 || (total > 0 && total < 8) ? 'warning' : '';
+    (total < 10 ? '已达到 8 小时。如仍有实际工作，可按需补充，每日最多 10 小时。' :
+      total == 10 ? '已达每日 10 小时上限。确有需要可在补充面板中扩充到 12 小时。' :
+        total <= 12 ? '合计已超过 10 小时，请核对是否有重复工时。' : '合计超过 12 小时，请核对是否有重复工时。');
+  hint.dataset.tone = total > 12 || (total > 0 && total < 8) ? 'warning' : '';
   byId('draft-empty').hidden = Boolean(rows.length || locked.length);
   const blocked = new Set([...locked, ...rows].filter(row => row.mode === 'finish' || row.status === 'sending')
     .map(row => row.task_id));
@@ -1108,11 +1190,18 @@ async function mutate(action, options, success, target = 'message') {
       if (state.generated) details.push('已生成 ' + state.generated + ' 条草稿。');
       if (state.supplemented) details.push('已补充 ' + hourFormat.format(state.supplemented) + ' 小时待确认工时。');
       if (state.hours_gap > 0) {
-        if (action === 'supplement' && !warning) details.push('当前可分配的任务工时不足。');
+        // The user picks how much to add, so a remaining gap is only a shortage when the requested
+        // hours could not be placed in full (the tasks ran out of remaining hours).
+        const requested = Number(options.hours) || 0;
+        if (action === 'supplement' && !warning && requested > state.supplemented) {
+          details.push('任务剩余工时只够补充 ' + hourFormat.format(state.supplemented) + ' 小时。');
+        }
         details.push('距 8 小时还差 ' + hourFormat.format(state.hours_gap) + ' 小时。');
       } else if (action === 'supplement' && !state.supplemented) {
         const total = Number(byId('total-hours').textContent) || 0;
-        details.push(total >= 10 ? '已达每日 10 小时上限，无需补充。' : '已达到 8 小时；没有可继续补充的任务工时。');
+        details.push(total >= 12 ? '已达每日 12 小时上限，无需补充。'
+          : total >= 10 ? '已达每日 10 小时上限；如确有需要，可在补充面板中扩充到 12 小时。'
+            : '已达到 8 小时；没有可继续补充的任务工时。');
       }
       message = details.join('\n') || '没有新增草稿。';
     }
@@ -1358,11 +1447,7 @@ byId('development-unlink').addEventListener('click', () => {
 });
 byId('generate-draft').addEventListener('click', () => mutate('generate', {version: state.draft.version},
   '', 'draft-feedback'));
-byId('supplement-draft').addEventListener('click', () => {
-  const options = {version: state.draft.version};
-  if (dirty) options.rows = editableRows();
-  mutate('supplement', options, '', 'draft-feedback');
-});
+byId('supplement-draft').addEventListener('click', openSupplement);
 byId('work-date').addEventListener('change', event => {
   if (event.target.value && event.target.checkValidity()) load(event.target.value, 'week');
   else event.target.value = state.date;
