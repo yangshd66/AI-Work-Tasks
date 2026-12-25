@@ -13,6 +13,7 @@ import re
 from urllib.parse import urlsplit
 
 SIDES = ('frontend', 'backend')
+SIDE_NAMES = {'frontend': '前端', 'backend': '后端'}
 # Company-wide stacks, mirrored by STACKS in workspace-projects.js: the fallback when neither the
 # project, its parent nor the personal defaults names one.
 DEFAULT_STACKS = {'frontend': 'Vue 3 · Element Plus · Three.js', 'backend': 'Java 17 · Spring Boot'}
@@ -125,6 +126,33 @@ def repositories_of(project):
 
 def side_repositories(project, side):
     return [r for r in repositories_of(project) if r.get('side') == side]
+
+
+def profile_missing(project, local=None):
+    """Required fields of a project that are still empty, as short labels.
+
+    Mirrors what ``profile-save`` refuses: a name, a side, and at least one repository per side.
+    Sub projects additionally need the ZenTao binding and a parent. Archived projects are complete
+    by definition. The UI shows a red dot wherever this list is not empty.
+    """
+    if project.get('status') in ('archived', 'done'):
+        return []
+    missing = []
+    if not (project.get('project') or '').strip():
+        missing.append('项目名称')
+    if project.get('parent_id'):
+        if not str(project.get('zentao_id') or '').strip():
+            missing.append('禅道项目')
+    sides = sides_of(project, local)
+    if not sides:
+        missing.append('涉及端')
+    # Repositories are the main project's job: a sub project inherits them and only picks branches,
+    # so a gap there is reported on the main project, not repeated on every sub project.
+    if not project.get('parent_id'):
+        for side in sides:
+            if not side_repositories(project, side):
+                missing.append(f'{SIDE_NAMES.get(side, side)}仓库')
+    return missing
 
 
 def sides_of(project, local=None):

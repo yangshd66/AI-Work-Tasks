@@ -81,21 +81,25 @@ function repoRow(r = {}, i = 0, id = 'backend', {numbered = true} = {}) {
    Each block carries a one-line note that replaces the old per-side 开发约定. Front and back end
    may both have several blocks, so "which side" is a property of the block, not of the project. */
 let gitlabProjects = null;   // cached list of GitLab repositories for the pickers
+function blockTip(b) {
+  return [`本地：${b.local_path || '未配置'}`, `GitLab：${b.url || '未配置'}`, b.branch ? '分支：' + b.branch : ''].filter(Boolean).join('|');
+}
 function repositoryBlocks(p, side, {editable = true} = {}) {
   const blocks = (p.repositories || []).filter(r => r.side === side);
   const add = editable ? `<button type="button" class="repo-block add" data-action="repo-block-add" data-side="${side}">
       ${icon('plus')}<span>添加${SIDE_NAMES[side]}仓库</span></button>` : '';
   // Edit and remove are two small icon buttons inside the tile; clicking the name also opens the editor.
-  return blocks.map(b => `<div class="repo-block" data-id="${h(b.id)}" data-side="${side}" title="${h(blockTitle(b))}">
+  // A block without a local checkout carries a red dot so the gap is visible on the card.
+  return blocks.map(b => `<div class="repo-block${b.local_path ? '' : ' incomplete'}" data-id="${h(b.id)}" data-side="${side}" data-tip="${h(blockTip(b))}">
       <button type="button" class="repo-block-main" data-action="repo-block-edit" data-id="${h(b.id)}" data-side="${side}">
-        <strong>${h(b.name || '仓库')}</strong>${b.note ? `<small>${h(b.note)}</small>` : ''}</button>
+        <strong>${h(b.name || '仓库')}</strong>${b.note ? `<small>${h(b.note)}</small>` : ''}${b.local_path ? '' : '<i class="dot" aria-label="未配置本地目录"></i>'}</button>
       <span class="repo-block-tools">
         ${mini('repo-block-edit', '编辑', 'edit', `data-id="${h(b.id)}" data-side="${side}"`)}
         ${mini('repo-block-remove', '移除', 'trash', `data-id="${h(b.id)}" data-side="${side}"`)}</span>
     </div>`).join('') + add;
 }
 function blockTitle(b) {
-  return [b.local_path || '未关联本地目录', b.url || '未关联 GitLab', b.branch ? '分支 ' + b.branch : ''].filter(Boolean).join('\n');
+  return [b.local_path || '未关联本地目录', b.url || '未关联 GitLab', b.branch ? '分支 ' + b.branch : ''].filter(Boolean).join(' · ');
 }
 function blockPickItems(side, current) {
   const projects = gitlabProjects?.projects || [];
@@ -310,15 +314,17 @@ function showProfiles() {
 function projectCard(p) {
   const rows=projectTasks(p), config=inherited(p);
   const archived=p.status==='archived';
+  const missing=p.missing || [];
   // Repositories are the project's core: show their names (one chip each) so the card says at a glance
   // which code bases this project owns. Front and back end are marked on the chip.
   const blocks=(p.repositories || []).filter(r => r.path || r.local_path || r.url);
-  const chips=blocks.length ? blocks.map(r => `<span class="repo-chip ${h(r.side)}" title="${h(blockTitle(r))}">${h(r.name || '仓库')}</span>`).join('')
+  const chips=blocks.length ? blocks.map(r => `<span class="repo-chip ${h(r.side)}${r.local_path ? '' : ' incomplete'}" data-tip="${h(blockTip(r))}">${h(r.name || '仓库')}${r.local_path ? '' : '<i class="dot"></i>'}</span>`).join('')
     : `<span class="path">${h([p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈')}</span>`;
+  const gear = archived ? '' : `<span class="dot-host"${missing.length ? ` data-tip="${h('待完善：' + missing.join('、'))}"` : ''}>${mini('profile','项目设置','settings',data(p.id))}${missing.length ? '<i class="dot"></i>' : ''}</span>`;
   return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
     <div class="between project-head"><i>${icon(archived?'archive':'folder')}</i>
       <span class="project-meta">${h(p.release)}${archived?' · 已归档':''}<b class="tool-chip" title="默认使用的 AI 工具">${h(tools[config.tool])}</b>
-        ${archived ? '' : mini('profile','项目设置','settings',data(p.id))}</span></div>
+        ${gear}</span></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
     <div class="repo-chips">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${chips}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
@@ -344,8 +350,8 @@ function timelineMarkup(parent, subs) {
         <i>${icon(done?'check':'branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
           <small>${h(s.release || '未设版本')}${s.zentao_id?' · 禅道 #'+h(s.zentao_id):''} · ${rows.length} 项任务${s.start||s.end?' · '+h(projectPeriod(s)):' · 未设周期'}</small></span>
         <span class="tl-track"><span class="tl-bar${s.start||s.end?'':' unset'}" style="left:${left.toFixed(1)}%;width:${Math.max(width,3).toFixed(1)}%"></span></span>
-        <span class="actions">${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结子项目',done?'back':'check',data(s.id))}
-          ${mini('profile','子项目设置','settings',data(s.id))}</span></div>`;
+        <span class="actions"><span class="dot-host"${s.missing?.length ? ` data-tip="${h('待完善：' + s.missing.join('、'))}"` : ''}>${mini('profile','子项目设置','settings',data(s.id))}${s.missing?.length ? '<i class="dot"></i>' : ''}</span>
+          ${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结子项目',done?'back':'check',data(s.id))}</span></div>`;
     }).join('')}`;
 }
 function projectList() {

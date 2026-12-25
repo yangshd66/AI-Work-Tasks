@@ -460,6 +460,36 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(result['projects'][0]['local_path'], '/code/sacp-ui')
         self.assertEqual(result['projects'][1]['local_path'], '')
 
+    def test_missing_required_fields_are_listed_for_projects_and_tasks(self):
+        # A main project with both sides but only a frontend repository is missing the backend one.
+        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+            pid = self.call('profile-save', project='平台', sides=['frontend', 'backend'],
+                            repositories=[dict(id='fe', side='frontend', name='ui', path='g/ui', url='http://gl/g/ui',
+                                               local_path=str(self.root), branch='', note='')])['id']
+        self.assertEqual({p['id']: p['missing'] for p in self.ws.state(summary=True)['profiles']}[pid], ['后端仓库'])
+        # A sub project inherits the parent's repositories, so it is complete once it has a ZenTao id.
+        sid = self.call('profile-save', project='平台一期', parent_id=pid, zentao_id='42')['id']
+        profiles = {p['id']: p for p in self.ws.state(summary=True)['profiles']}
+        self.assertEqual(profiles[sid]['missing'], [])
+        # Without the ZenTao binding the sub project is incomplete.
+        self.call('profile-save', **dict(profiles[sid], revision=profiles[sid]['revision'], zentao_id=''))
+        profiles = {p['id']: p for p in self.ws.state(summary=True)['profiles']}
+        self.assertEqual(profiles[sid]['missing'], ['禅道项目'])
+        # Tasks: a label, a window and a project are required; a 修 Bug task also needs the Bug.
+        data = {}
+        week = self.ws.store.week(data, now().date())
+        week['tasks']['90'] = dict(id='90', name='新任务', project='平台', project_id='42', active=True, status='doing')
+        week['tasks']['91'] = dict(id='91', name='修 Bug', project='平台', project_id='42', active=True, status='doing',
+                                  start='2026-12-21 09:00:00', workspace={'labels': ['bug']})
+        week['tasks']['92'] = dict(id='92', name='已完成', project='平台', project_id='42', active=True, status='done')
+        self.ws.store.write(data)
+        tasks = {t['id']: t for t in self.ws.state(summary=True)['tasks']}
+        # ZenTao task #90 is matched to the sub project by its project id, so only the local fields are missing.
+        self.assertEqual(tasks['90']['missing'], ['任务标签', '开始日期', '结束日期'])
+        self.assertEqual(tasks['91']['missing'], ['结束日期', '禅道 Bug'])
+        # Finished tasks are complete by definition; nothing to nag about.
+        self.assertEqual(tasks['92']['missing'], [])
+
     def test_project_sides_split_frontend_and_backend_configuration(self):
         # Legacy projects have no ``sides``: they count as frontend-only and keep working.
         legacy = self.call('profile-save', project='旧项目', stack='Vue')['id']

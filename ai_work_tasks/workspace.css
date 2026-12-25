@@ -221,6 +221,23 @@ input.user-invalid,select.user-invalid,textarea.user-invalid { border-color:var(
 .field-error { color:var(--danger); font-size:var(--fs-caption); margin:0 }
 input[type=checkbox] { width:15px; height:15px; flex-shrink:0; accent-color:var(--green); margin:0 }
 .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+/* Hover card for data-tip (replaces native title tooltips on repository chips and blocks). */
+.hover-tip { position:fixed; z-index:200; max-width:420px; padding:8px 12px; border-radius:var(--r-md); background:var(--ink); color:#fff;
+  font-size:var(--fs-sub); line-height:1.5; white-space:pre-line; box-shadow:var(--shadow-pop); pointer-events:none;
+  opacity:0; transform:translateY(-3px); transition:opacity .12s, transform .12s }
+.hover-tip.show { opacity:1; transform:translateY(0) }
+/* Red dot: a required field is still empty. Sits on the control that fixes it. */
+.dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--danger); flex:none;
+  box-shadow:0 0 0 2px var(--card); vertical-align:middle }
+.dot-host { position:relative; display:inline-flex; vertical-align:middle }
+.dot-host > .dot { position:absolute; top:-3px; right:-3px; box-shadow:0 0 0 2px var(--canvas) }
+.project-tile .dot-host > .dot { box-shadow:0 0 0 2px var(--card) }
+.repo-chip .dot { width:6px; height:6px; margin-left:5px; box-shadow:none; background:var(--danger) }
+.repo-block-main .dot { margin-left:6px }
+#rows .row .meta .dot { margin-left:auto }
+#rows .row.incomplete { border-color:color-mix(in srgb,var(--danger) 35%,var(--line)) }
+.fact.incomplete { color:var(--danger); background:var(--danger-surface) }
+.fact.incomplete .dot { box-shadow:none; margin-right:5px }
 /* Searchable select: the text box is what you see; the native <select> is the value the form posts. */
 .ss-wrap { position:relative; display:block }
 .ss-input { padding-right:34px }

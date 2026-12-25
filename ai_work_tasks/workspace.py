@@ -11,7 +11,7 @@ from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes,
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
-                               sides_of, side_repos, normalize_repositories)
+                               sides_of, side_repos, normalize_repositories, profile_missing)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, Rejected as BugRejected
 
@@ -123,6 +123,29 @@ def task_labels(body):
     if 'dev' in chosen and 'bug' in chosen:
         raise ValueError('「开发」和「修 Bug」不能同时选择：一个任务要么是新功能，要么是修复。')
     return chosen
+
+
+def task_missing(item, task, work):
+    """Required task fields that are still empty, as short labels.
+
+    Opening a task should be: a label, a start and an end, a project. A 修 Bug task also needs the
+    ZenTao Bug. Archived and finished tasks are complete by definition. The UI marks the task with a
+    red dot wherever this list is not empty.
+    """
+    if item.get('archived') or task.get('status') in ('done', 'closed', 'cancel'):
+        return []
+    missing = []
+    if not item.get('profile_id'):
+        missing.append('所属项目')
+    if not work.get('labels'):
+        missing.append('任务标签')
+    if not (work.get('start') or (task.get('start') or '')[:10]):
+        missing.append('开始日期')
+    if not (work.get('end') or (task.get('deadline') or '')[:10]):
+        missing.append('结束日期')
+    if 'bug' in (work.get('labels') or []) and not (work.get('bugfix') or {}).get('bug'):
+        missing.append('禅道 Bug')
+    return missing
 
 
 def commit_step(repo, baseline, message):
@@ -242,7 +265,7 @@ class Workspace:
     def summary(local, key, week, task):
         work = task.get('workspace', {})
         config = resolve(local, task)
-        return dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
+        item = dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
@@ -252,6 +275,8 @@ class Workspace:
                     remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
+        item['missing'] = task_missing(item, task, work)
+        return item
 
     def state(self, summary=False):
         local = self.read()
@@ -278,8 +303,9 @@ class Workspace:
                 library = dict(role=role, directory='', shared=True, skills=[], deleted=[], error=str(error))
         return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
                     tasks=tasks, role=role, defaults=local.get('defaults', {}),
-                    profiles=list(local['profiles'].values()), library=library,
-                    connections=connections.settings(self.root), directory=str(self.root), runs=self.runs.state(summary))
+                    profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
+                    library=library, connections=connections.settings(self.root), directory=str(self.root),
+                    runs=self.runs.state(summary))
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)

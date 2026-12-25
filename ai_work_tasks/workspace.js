@@ -97,6 +97,39 @@ const area = (name, label, value, placeholder, rows=3, max=8000) =>
   `<label>${label}<textarea name="${name}" rows="${rows}" maxlength="${max}" placeholder="${h(placeholder)}">${h(value)}</textarea></label>`;
 const select = (name, label, items, selected) =>
   `<label>${label}<select name="${name}">${options(items, selected)}</select></label>`;
+/* Hover card: any element with ``data-tip`` shows that text in a small floating card under the
+   pointer instead of the browser's title tooltip. Text may use ``|`` to force a line break. */
+let tipNode = null, tipTimer = 0;
+function tipFor(el) {
+  const text = el?.closest?.('[data-tip]')?.dataset.tip || '';
+  return text.replace(/\|/g, '\n');
+}
+function showTip(el, event) {
+  const text = tipFor(el);
+  if (!text) return;
+  clearTimeout(tipTimer);
+  tipTimer = setTimeout(() => {
+    tipNode ||= Object.assign(document.body.appendChild(document.createElement('div')), {className: 'hover-tip', role: 'tooltip'});
+    tipNode.textContent = text;
+    tipNode.hidden = false;
+    const host = el.closest('[data-tip]');
+    const box = host.getBoundingClientRect();
+    const mine = tipNode.getBoundingClientRect();
+    const left = Math.max(8, Math.min(box.left + box.width / 2 - mine.width / 2, window.innerWidth - mine.width - 8));
+    const below = box.bottom + 6;
+    tipNode.style.left = left + 'px';
+    tipNode.style.top = (below + mine.height > window.innerHeight - 8 ? box.top - mine.height - 6 : below) + 'px';
+    tipNode.classList.add('show');
+  }, 120);
+}
+function hideTip() {
+  clearTimeout(tipTimer);
+  if (tipNode) { tipNode.classList.remove('show'); tipNode.hidden = true; }
+}
+document.addEventListener('mouseover', event => { if (tipFor(event.target)) showTip(event.target, event); else hideTip(); });
+document.addEventListener('mouseout', event => { if (!event.relatedTarget || !tipFor(event.relatedTarget)) hideTip(); });
+document.addEventListener('mousedown', hideTip);
+window.addEventListener('scroll', hideTip, true);
 /* Searchable select: a text box over a native <select>. The <select> keeps the real value (so form
    posts and ``form.elements.x.value`` are unchanged); the text box filters its options as you type.
    ``items`` is [[value, text, group?], ...]. Used wherever the list is long (projects, repositories). */
@@ -1225,8 +1258,8 @@ function refreshList() {
   const node = $('#rows');
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
-  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}" type="button" data-action="detail" ${data(t.key)}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}</div>
+  node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}${t.missing?.length ? ' incomplete' : ''}" type="button" data-action="detail" ${data(t.key)}${t.missing?.length ? ` data-tip="${h('待完善：' + t.missing.join('、'))}"` : ''}>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}${t.missing?.length ? '<i class="dot" aria-label="有必填项未填写"></i>' : ''}</div>
     <strong>${h(t.name)}</strong>
     ${hoursCell(t)}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
@@ -1509,6 +1542,7 @@ function renderTask(keepPosition=false) {
       ${t.bugfix?.bug ? `<a class="fact bug-tag" href="${h(t.bugfix.detail?.url || '#')}" target="_blank" rel="noopener" title="${h(t.bugfix.detail?.title || '')}">Bug #${h(t.bugfix.bug)}${t.bugfix.detail?.severity ? ' · ' + h(t.bugfix.detail.severity) : ''}</a>` : ''}
       ${t.sides?.length > 1 ? `<span class="fact side-fact ${h(t.side)}">${SIDE_NAMES[t.side] || ''}${t.side === 'backend' && t.repos?.length > 1 ? ' · ' + h(t.repos[t.repo_index]?.name || '') : ''}</span>` : ''}
       ${deadlineLabel(t)}
+      ${t.missing?.length ? `<span class="fact incomplete" data-tip="${h('点击「配置与资料」补齐：' + t.missing.join('、'))}"><i class="dot"></i>待完善 ${t.missing.length} 项</span>` : ''}
       ${t.week ? `<span class="fact">${hoursCell(t)}</span>` : ''}
       ${t.week && Number(t.remaining) ? `<span class="fact">剩余 <b>${h(String(t.remaining))}</b> 小时</span>` : ''}
     </div>
