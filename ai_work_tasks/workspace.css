@@ -1072,6 +1072,13 @@ button.link { border:0; background:none; padding:0; color:var(--green); font:inh
 button.link:hover { color:var(--ink) }
 /* Project status: archived main projects and the status banner on a project page. */
 .project-tile.archived { opacity:.78; border-style:dashed }
+/* Card head: folder icon left; release, default AI tool and the settings shortcut right. The stack stays in the body. */
+.project-tile .project-head { align-items:center; gap:8px }
+.project-tile .project-head > small { flex:1; min-width:0 }
+.project-tile .project-meta { display:inline-flex; align-items:center; gap:8px; min-width:0; font-size:var(--fs-caption); color:var(--muted); flex-wrap:wrap; justify-content:flex-end }
+.project-tile .tool-chip { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-weight:600; font-size:11px; line-height:1.5;
+  background:var(--chip); color:var(--ink-2); white-space:nowrap }
+.project-tile .project-meta button.mini { width:26px; min-height:26px; padding:4px }
 .project-tile.archived .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
 .project-tile .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
 .status-banner { display:flex; align-items:center; gap:8px; margin:0; padding:10px 14px; border-radius:var(--r-md);

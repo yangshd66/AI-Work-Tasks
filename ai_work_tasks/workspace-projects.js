@@ -259,10 +259,15 @@ function showProfiles() {
 function projectCard(p) {
   const rows=projectTasks(p), config=inherited(p);
   const archived=p.status==='archived';
+  // The stack is the project's core: front and back ends share one company-wide set by default,
+  // and anything project-specific is written out next to it.
+  const stack=[p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈';
   return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
-    <div class="between"><i>${icon(archived?'archive':'folder')}</i><small>${h(p.release)}${archived?' · 已归档':''}</small></div>
+    <div class="between project-head"><i>${icon(archived?'archive':'folder')}</i>
+      <span class="project-meta">${h(p.release)}${archived?' · 已归档':''}<b class="tool-chip" title="默认使用的 AI 工具">${h(tools[config.tool])}</b>
+        ${archived ? '' : mini('profile','项目设置','settings',data(p.id))}</span></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
-    <div class="path">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${h([p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈')} · ${h(tools[config.tool])}</div>
+    <div class="path">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${h(stack)}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
         ? button('profile-reopen','恢复项目','back','',data(p.id))

@@ -42,7 +42,7 @@ class WorkHoursTests(unittest.TestCase):
         self.assertEqual([r['hours'] for r in rows], [2, 2, 3])
         self.assertEqual([r['remaining'] for r in rows], [30, 28, 25])
         self.assertEqual([r['task_id'] for r in rows], ['12345'] * 3)
-        self.assertEqual([r['work'].count('bug #') for r in rows], [2, 2, 2])
+        self.assertEqual([r['work'].count('处理BUG: ') for r in rows], [2, 2, 2])
         client = Mock()
         self.store.connect = lambda root: client
         logs = []
@@ -186,6 +186,28 @@ class WorkHoursTests(unittest.TestCase):
         room = self.store.supplement_room(self.day, [self.task, other, later], self.week, self.data)
         # #777 is locked (written on a later day) and #888 has not started: only #12345's 32h remain.
         self.assertEqual(room, {'total': 0.0, 'ceiling': 10, 'extended': 12, 'capacity': 32})
+
+    # ---- bug-fix commits are described as 处理BUG: <what was wrong>, the number stays in ZenTao ----
+    def test_bug_fix_commits_are_worded_as_handling_the_bug(self):
+        cases = {
+            'fix bug #143963 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口':
+                '处理BUG: 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口',
+            'BUG: 143963 登录页空白': '处理BUG: 登录页空白',
+            '修复 bug#123 首页加载缓慢；优化详情页布局': '处理BUG: 首页加载缓慢；优化详情页布局',
+            # Not a bug-number lead: left alone.
+            'fix 登录页空白问题': '登录页空白问题',
+            'fix 问题反馈：按钮错位': '问题反馈：按钮错位',
+            'task(工时) 补充工时改为自选小时数': '补充工时改为自选小时数',
+        }
+        for subject, expected in cases.items():
+            with self.subTest(subject=subject):
+                self.assertEqual(plan.work_content([subject]), expected)
+        # A bare number carries no description, so the original wording is kept rather than inventing prose.
+        self.assertEqual(plan.work_content(['fix bug #9527']), 'bug #9527')
+        # The grouping of follow-up commits is unaffected: both still mention the same bug number.
+        commits = [dict(subject='fix bug #143963 首页白屏', time='2026-12-25T09:00:00'),
+                   dict(subject='fix bug #143963 兼容旧浏览器', time='2026-12-25T10:00:00')]
+        self.assertEqual(len(plan.change_groups(commits)), 1)
 
     # ---- hours already written on a later day lock the earlier day for that task ----
     def test_task_written_today_cannot_be_supplemented_for_yesterday(self):

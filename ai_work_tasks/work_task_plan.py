@@ -24,6 +24,11 @@ MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
 BUG_REFERENCE = re.compile(r'(?:bug|缺陷|问题)\s*[:：-]?\s*#\s*(\d+)', re.I)
+# A commit that leads with the bug it fixes: "fix bug #143963 某节点异常", "BUG: 143963 某页面空白",
+# or a verb before it: "修复 bug#123 首页加载缓慢". The bug number itself stays out of the prose.
+BUG_LEAD = re.compile(
+    r'^(?:fix\s+)?(?:修复|处理|解决|修改)?\s*(?:bug|缺陷|问题)\s*[:：-]?\s*#?\s*(?P<bug>\d+)'
+    r'\s*[:：,，-]?\s*(?P<detail>.*)$', re.I)
 CHANGE_VERB = r'(?=修复|调整|优化|实现|新增|完善|对齐|更新|补充|处理|统一|移除|改进|重构|增加|修正|修改|补齐|整理|解决|支持)'
 LAYOUT_CHANGE = re.compile(
     r'(?P<subject>(?:优化|调整|完善|统一)[^，！？：、]+?布局)'
@@ -458,12 +463,23 @@ def merge_layout_changes(changes):
     return filter(None, changes)
 
 
+def fix_description(part):
+    """`fix bug #123 某节点异常` → `处理BUG: 某节点异常`. The bug number lives in ZenTao, not in the prose."""
+    match = BUG_LEAD.match(part.strip())
+    if not match:
+        return part
+    detail = match['detail'].strip(' ：:，,；;。-')
+    # Without a description there is nothing to say but the number: keep the original wording.
+    return '处理BUG: ' + detail if detail else part
+
+
 def work_content(subjects):
     changes = []
     for subject in subjects:
         for part in re.split(r'[；;。\n]+', subject):
             part = re.sub('^' + COMMIT_PREFIX, '', part.strip(), flags=re.IGNORECASE)
             part = re.sub(r'(?<=\s)' + COMMIT_PREFIX + CHANGE_VERB, '；', part, flags=re.IGNORECASE)
+            part = fix_description(part)
             for item in part.split('；'):
                 change = item.strip().rstrip('.').rstrip()
                 if change:
@@ -581,7 +597,8 @@ def change_groups(commits):
     groups = defaultdict(list)
     for commit in sorted(commits, key=lambda item: item.get('time', '')):
         subject = work_content([commit['subject']])
-        bug = BUG_REFERENCE.search(subject)
+        # The bug number is read from the raw subject: work_content() moves it out of the prose.
+        bug = BUG_REFERENCE.search(commit['subject']) or BUG_LEAD.match(commit['subject'])
         groups[('bug', bug[1]) if bug else ('work', subject)].append(commit)
     return list(groups.values())
 
