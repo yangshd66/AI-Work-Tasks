@@ -3,6 +3,12 @@
 /.env
 /.env.*
 local.json
+company-bootstrap.json
+company-config.json
+.company/
+.cache/gitlab-projects/
+gitlab-projects.json
+workspace.before-*.json
 禅道任务.json
 workspace.json
 skills-directory.json

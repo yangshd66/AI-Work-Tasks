@@ -1886,7 +1886,7 @@ function showSettings() {
     ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
     ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
     <section class="settings stack"><h2>本机 Git${mark(!c.git_root)}</h2>
-      <p>影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
+      <p>影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、后端微服务、其他定制分支）。</p>
       <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
         ${button('nav','去登记目录','arrow','text',data('defaults'))}</div>
       <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>

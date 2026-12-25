@@ -52,7 +52,7 @@ function frontendFields(values, base, {release = true} = {}) {
     ${release ? input('release', '项目版本', values.release, base.release || '可选', 'maxlength="100"') : ''}
     ${area('rules', '前端开发约定', values.rules, base.rules || '目录结构、检查命令和代码规范', 2, 6000)}`;
 }
-/* Backend side: one stack/rules plus a list of repositories (ACX ships several micro-services). */
+/* Backend side: one stack/rules plus a list of repositories. */
 function backendFields(backend, base, {id = 'backend', placeholder = ''} = {}) {
   const repos = reposOf({backend});
   return `${input(`${id}_stack`, '后端技术栈', backend.stack || '', base.stack || STACKS.backend[0], `list="${id}-stacks" maxlength="200"`)}${stackOptions('backend', id)}
@@ -70,14 +70,14 @@ function repoRow(r = {}, i = 0, id = 'backend', {numbered = true} = {}) {
     ? '仅本子项目才有的微服务登记在这里，会与主项目的仓库一起出现在任务的后端仓库下拉里。'
     : '技术栈、目录和 GitLab 登记在这里；分支在子项目和任务里选择。';
   return `<fieldset class="repo-row" data-index="${i}" data-group="${h(id)}"><legend>${legend}</legend>
-    ${input(`${prefix}.name`, '仓库名称', r.name || '', '如 acx-auth', 'maxlength="100"')}
+    ${input(`${prefix}.name`, '仓库名称', r.name || '', '如 demo-auth', 'maxlength="100"')}
     <div class="grid repo-pair">${folderField(`${prefix}.local_path`, '本地代码目录', r.local_path || '', '选择 Git 仓库')}
       ${input(`${prefix}.gitlab`, 'GitLab 项目链接', r.gitlab || '', 'https://…', 'maxlength="1500"')}</div>
     <div class="between"><small class="hint">${hint}</small>
       <span class="actions">${mini(`${id}-repo-remove`, '移除仓库', 'trash', data(i))}</span></div></fieldset>`;
 }
 /* ---- repository blocks: the project binds repositories, one block each ----
-   A block shows the repository name (sacp-ui); hover reveals the local folder and the GitLab link.
+   A block shows the repository name (shop-ui); hover reveals the local folder and the GitLab link.
    Each block carries a one-line note that replaces the old per-side 开发约定. Front and back end
    may both have several blocks, so "which side" is a property of the block, not of the project. */
 let gitlabProjects = null;   // cached list of GitLab repositories for the pickers
@@ -115,7 +115,7 @@ function blockEditor(b = {}, side = 'frontend') {
   return `<div class="repo-editor stack small-gap" data-side="${side}">
     <div class="grid">
       ${searchSelect('block_pick', 'GitLab 仓库', blockPickItems(side, b), pickValue, '选择或搜索 GitLab 仓库…', 'data-action="repo-block-pick"')}
-      <label>仓库名称<input name="block_name" value="${h(b.name || '')}" placeholder="如 sacp-ui" maxlength="100"></label>
+      <label>仓库名称<input name="block_name" value="${h(b.name || '')}" placeholder="如 shop-ui" maxlength="100"></label>
     </div>
     <div class="grid">
       <label>本地目录${folderField('block_local_path', '', b.local_path || '', '选择 Git 仓库或项目子目录')}</label>
@@ -279,7 +279,7 @@ async function showDefaults() {
   $('#content').innerHTML=`<form id="defaults" class="page settings-page">
     ${defaultsConfiguration(d)}
     <section class="settings stack"><h2>本地代码目录</h2>
-      <p>本机可能有多个 Git 工作区（前端、ACX 等后端微服务、其他定制分支）。全部登记后，项目和任务里直接下拉选择；一个任务涉及多个仓库时在任务里分别关联。</p>
+      <p>本机可能有多个 Git 工作区（前端、后端微服务、其他定制分支）。全部登记后，项目和任务里直接下拉选择；一个任务涉及多个仓库时在任务里分别关联。</p>
       <div id="git-roots" class="stack small-gap">${rootsMarkup(knownPaths())}</div>
       <div class="inline">${input('root_new','','','添加一个代码目录，或粘贴路径','list="paths-root_new"')}
         <datalist id="paths-root_new">${folderSuggestions().map(p=>`<option value="${h(p)}">`).join('')}</datalist>
@@ -366,7 +366,7 @@ function projectList() {
   const archived=mainProjects().filter(p=>p.status==='archived').filter(hit);
   const unbound=[...unmatched.values()].filter(t => [t.project].join(' ').toLowerCase().includes(needle));
   const empty=active.length?'':blank(query?'未找到项目':'建立第一个主项目',
-    '主项目对应本地的大项目（如 Gridview、SACP、Fabricview），子项目挂在主项目下，可绑定各自的禅道版本。',
+    '主项目统一管理仓库和开发规范，子项目可分别绑定禅道项目和分支。',
     button('profile','新建主项目','plus','primary'),'dev');
   const group = p => {
     const subs=subProjects(p.id).filter(matches);
@@ -552,10 +552,10 @@ function editProfile(id, source={}) {
   const parents=mainProjects().filter(item => item.id !== id);
   const sub=Boolean(p.parent_id || source.parent_id);
   const body=`<div class="grid">${input('project',sub?'子项目名称':'项目名称',p.project,
-        sub?'例如：智算一体化 2.3':'主项目名称，如 SACP、Gridview、Fabricview','maxlength="200"')}
+        sub?'例如订单管理 2.3':'主项目名称，如示例商城、库存系统','maxlength="200"')}
       ${select('parent_id','所属主项目',{'':sub?'':'无 · 作为主项目',...choiceMap(parents,item=>item.project)},p.parent_id)}</div>
-    <div class="stack small-gap">${input('zentao_id','禅道项目',p.zentao_id,'粘贴禅道项目链接或编号，如 831','maxlength="200"')}
-      <p class="hint">粘贴 project-task-831-unclosed.html 这类链接会自动提取编号；该项目下的禅道任务会归到这个子项目。</p></div>
+    <div class="stack small-gap">${input('zentao_id','禅道项目',p.zentao_id,'粘贴禅道项目链接或编号，如 101','maxlength="200"')}
+      <p class="hint">粘贴 project-task-101-unclosed.html 这类链接会自动提取编号；该项目下的禅道任务会归到这个子项目。</p></div>
     <div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期',p.end,'','type="date"')}</div>
     ${sub?subProjectBranches(p):`<p class="hint">按「涉及端」绑定代码仓库；子项目会沿用这里的仓库，只挑选自己的分支。</p>
     ${projectConfiguration(p,inherited(p))}`}`;
@@ -565,8 +565,8 @@ function editProfile(id, source={}) {
      button('profile-save',sub?'保存子项目':'保存项目','check','primary',data(id||'')),'profile',true);
   const zt=$('#dialog-body [name=zentao_id]');
   zt.addEventListener('input',() => {
-    const m=zt.value.match(/project-task-(\d+)/i) || zt.value.match(/project-(\d+)/i) || zt.value.match(/(\d{2,})/);
-    if (m && /sugon\.com|zentao/i.test(zt.value)) zt.value=m[1];
+    const m=zt.value.match(/(?:^|\/)project(?:-task)?-(\d+)(?=[./?#-]|$)/i);
+    if (m) zt.value=m[1];
   });
   if (!sub) {
     // Seed the hidden field with the current blocks, then fill the GitLab pickers when the list arrives.

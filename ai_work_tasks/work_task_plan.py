@@ -1,17 +1,21 @@
 """Match weekly tasks to local Git versions and prepare drafts without writing ZenTao."""
+import hashlib
 import importlib.util
 import json
 import math
 import os
 import re
+import ssl
 import subprocess
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
+from .company import addresses, bound_settings, current as company_snapshot, reject_identity
 from .runtime import TZ, atomic, configuration, json_text, local_path, service_hosts, service_url
 from .work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
 from .work_task_routes import component_score, route_component_scopes
@@ -25,7 +29,7 @@ MAX_DRAFT_ROWS = 30
 BRANCH_PREFIXES = ('refs/heads/', 'refs/remotes/origin/')
 COMMIT_PREFIX = r'(?:task|fix)(?:\([^()\r\n]+\))?!?(?:\s*[:：]\s*|[ \t]+)'
 BUG_REFERENCE = re.compile(r'(?:bug|缺陷|问题)\s*[:：-]?\s*#\s*(\d+)', re.I)
-# A commit that leads with the bug it fixes: "fix bug #143963 某节点异常", "BUG: 143963 某页面空白",
+# A commit that leads with the bug it fixes: "fix bug #100001 某节点异常", "BUG: 100001 某页面空白",
 # or a verb before it: "修复 bug#123 首页加载缓慢". The bug number itself stays out of the prose.
 BUG_LEAD = re.compile(
     r'^(?:fix\s+)?(?:修复|处理|解决|修改)?\s*(?:bug|缺陷|问题)\s*[:：-]?\s*#?\s*(?P<bug>\d+)'
@@ -95,7 +99,7 @@ def versions_for(repo=None, local_path='', *, root=None):
     choices = sorted(branches | versions, key=lambda name: (
         name != current, name not in versions and name.rsplit('/', 1)[-1] not in personal, name))
     try:
-        gitlab = service_url(configuration(root).get('gitlab_url'))
+        gitlab = service_url(addresses(root)['gitlab_url'])
         project_url = f'{gitlab}/{gitlab_project(selected_repo or folder, root)}'
     except (OSError, subprocess.SubprocessError, ValueError):
         project_url = ''
@@ -118,25 +122,32 @@ def normalize_mapping(repo, version='', local_path='', *, root=None):
     return {'repo': repo, 'version': version}
 
 
-def gitlab_api(root):
-    """A ``api(path)`` callable for the configured GitLab account, or ``None`` when no token is available.
+class GitLabOffline(ValueError):
+    """Only transport failures may fall back to a previously verified identity."""
 
-    Unlike :func:`connect_gitlab` this needs no local checkout, so it can list repositories before
-    any project is bound to a folder. The account check is skipped on purpose: listing only needs a
-    valid token, and some setups store a token that belongs to a bot or a shared account.
-    """
-    settings = configuration(root)
-    base = service_url(settings.get('gitlab_url'))
-    token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
+
+class GitLabDenied(ValueError):
+    """Rejected credentials or repository permissions, never a cache hit."""
+
+
+def gitlab_token(root, settings):
     if settings.get('gitlab_keyring'):
         from .workspace_connections import stored_secret
-        try:
-            token = stored_secret(settings, 'gitlab')
-        except ValueError:
-            token = ''
-    token_file = settings.get('gitlab_token_file')
-    if not token and token_file:
-        token = local_path(root, token_file).read_text(encoding='utf-8').strip()
+        return stored_secret(settings, 'gitlab')
+    token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
+    if not token and settings.get('gitlab_token_file'):
+        token = local_path(root, settings['gitlab_token_file']).read_text(encoding='utf-8').strip()
+    return token
+
+
+def gitlab_api(root, settings=None):
+    """GET-only GitLab client. Never follow a redirect carrying the token off site."""
+    if settings is None:
+        settings = bound_settings(root, 'gitlab')
+    if not settings.get('gitlab_url'):
+        return None
+    base = service_url(settings['gitlab_url'], service='gitlab')
+    token = gitlab_token(root, settings)
     if not token:
         return None
     opener = build_opener(SameSiteRedirect())
@@ -146,33 +157,63 @@ def gitlab_api(root):
         try:
             with opener.open(request, timeout=20) as response:
                 return json.load(response)
-        except (OSError, ValueError, ZenTaoError) as error:
-            raise ValueError('GitLab API 不可用，请核对连接和权限。') from error
+        except HTTPError as error:
+            if error.code in (401, 403):
+                raise GitLabDenied('GitLab 认证失败或无访问权限。') from error
+            if 500 <= error.code <= 599:
+                raise GitLabOffline('GitLab 服务暂不可用。') from error
+            raise ValueError('GitLab 请求失败，请核对配置和权限。') from error
+        except (URLError, OSError) as error:
+            if isinstance(getattr(error, 'reason', error), ssl.SSLError):
+                raise GitLabDenied('GitLab 证书验证失败。') from error
+            raise GitLabOffline('无法连接 GitLab。') from error
+        except (ValueError, ZenTaoError) as error:
+            raise ValueError('GitLab 响应无效，请核对站点。') from error
+    api.credential_id = hashlib.sha256(token.encode()).hexdigest()
     return api
 
 
-def gitlab_repositories(root, refresh=False):
-    """Every GitLab project the account is a member of, with the local checkout attached when there is one.
-
-    The GitLab pages are cached on disk for ten minutes: the list is 200+ repositories and only changes
-    when someone creates a project, so opening the configuration dialog should not wait on the network.
-    ``refresh=True`` bypasses the cache for the "重新读取" button.
-    """
-    cache = local_path(root, 'gitlab-projects.json') if root else None
-    if cache and cache.is_file() and not refresh:
-        try:
-            if time.time() - cache.stat().st_mtime < 600:
-                return dict(json.loads(cache.read_text(encoding='utf-8')), cached=True)
-        except (OSError, ValueError):
-            pass
-    api = gitlab_api(root)
-    if not api:
-        return {'projects': [], 'warnings': ['尚未配置 GitLab 凭据，无法读取仓库列表。请先在「连接设置」里登录 GitLab。']}
+def checked_user(root, api, account, snapshot):
     try:
         user = api('user')
-    except ValueError as error:
-        return {'projects': [], warnings: [str(error)]}
-    username = user.get('username', '') if isinstance(user, dict) else ''
+        if (not isinstance(user, dict) or not user.get('username') or user.get('state', 'active') != 'active'
+                or (account and user['username'] != account)
+                or (snapshot.user and any(user.get(k) != v for k, v in snapshot.user.items()))):
+            raise GitLabDenied('GitLab 登录身份已变化，请刷新公司配置。')
+    except GitLabDenied:
+        reject_identity(root, snapshot)
+        raise
+    return user
+
+
+def gitlab_repositories(root, refresh=False):
+    """Authorize before reading the ten-minute membership cache, even on a warm start."""
+    try:
+        snapshot = company_snapshot(root)
+        settings = configuration(root)
+        api = gitlab_api(root)
+        if not api:
+            return {'projects': [], 'warnings': ['尚未配置 GitLab 凭据，无法读取仓库列表。请先在「连接设置」里登录 GitLab。']}
+        user = checked_user(root, api, settings.get('gitlab_account'), snapshot)
+        username = user['username']
+        if configuration(root) != settings or snapshot.scope != company_snapshot(root).scope:
+            raise ValueError('连接设置已变化，请重新加载。')
+    except (ValueError, OSError) as error:
+        return {'projects': [], 'warnings': [str(error)]}
+    credential_id = getattr(api, 'credential_id', '')
+    scope = [snapshot.source, settings.get('gitlab_url'), user.get('id'), username,
+             credential_id if isinstance(credential_id, str) else '', settings.get('git_root'),
+             settings.get('git_roots'), os.environ.get('WORK_TASK_GIT_ROOT')]
+    key = hashlib.sha256(json_text(scope).encode()).hexdigest()
+    cache = local_path(root, f'.cache/gitlab-projects/{key}.json') if root else None
+    if cache and not refresh:
+        try:
+            if time.time() - cache.stat().st_mtime < 600:
+                data = json.loads(cache.read_text(encoding='utf-8'))
+                if isinstance(data, dict) and data.get('account') == username:
+                    return dict(data, cached=True)
+        except (OSError, ValueError):
+            pass
     projects = []
     checkouts = local_checkouts(root)
     for page in range(1, 11):
@@ -215,12 +256,16 @@ def local_checkouts(root):
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
     checkouts = {}
+    hosts = service_hosts(addresses(root)['gitlab_url'], configuration(root).get('gitlab_aliases', []))
     for folder in folders:
         try:
             origin = git(folder, 'remote', 'get-url', 'origin').strip()
         except (OSError, subprocess.SubprocessError):
             continue
         scp = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):(.+)', origin) if '://' not in origin else None
+        host = scp[1] if scp else urlsplit(origin).netloc.rsplit('@', 1)[-1]
+        if host.casefold() not in hosts:
+            continue
         project = scp[2] if scp else urlsplit(origin).path.lstrip('/')
         project = project.removesuffix('.git').casefold()
         if project:
@@ -231,7 +276,7 @@ def local_checkouts(root):
 def gitlab_project(folder, root):
     origin = git(folder, 'remote', 'get-url', 'origin').strip()
     settings = configuration(root)
-    hosts = service_hosts(settings.get('gitlab_url'), settings.get('gitlab_aliases', []))
+    hosts = service_hosts(addresses(root)['gitlab_url'], settings.get('gitlab_aliases', []))
     scp = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):(.+)', origin) if '://' not in origin else None
     if scp:
         host, project = scp.groups()
@@ -248,8 +293,8 @@ def gitlab_project(folder, root):
 
 
 def connect_gitlab(root, folder):
-    settings = configuration(root)
-    base = service_url(settings.get('gitlab_url'))
+    settings = bound_settings(root, 'gitlab')
+    service_url(settings.get('gitlab_url'))
     account = settings.get('gitlab_account')
     if not account:
         raise ValueError('请先配置本人 GitLab 用户名。')
@@ -263,28 +308,11 @@ def connect_gitlab(root, folder):
         spec.loader.exec_module(module)
         api, _method = module.connect(str(folder))
     else:
-        token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
-        if settings.get('gitlab_keyring'):
-            from .workspace_connections import stored_secret
-            token = stored_secret(settings, 'gitlab')
-        token_file = settings.get('gitlab_token_file')
-        if not token and token_file:
-            token = local_path(root, token_file).read_text(encoding='utf-8').strip()
-        if not token:
+        api = gitlab_api(root, settings)
+        if not api:
             raise ValueError('请配置本机 GitLab API 凭据。')
-        opener = build_opener(SameSiteRedirect())
 
-        def api(path):
-            request = Request(base + '/api/v4/' + path, headers={'PRIVATE-TOKEN': token})
-            try:
-                with opener.open(request, timeout=20) as response:
-                    return json.load(response)
-            except (OSError, ValueError, ZenTaoError) as error:
-                raise ValueError('GitLab API 不可用，请核对连接和权限。') from error
-
-    user = api('user')
-    if not isinstance(user, dict) or user.get('username') != account:
-        raise ValueError('GitLab 登录账号与本机配置的用户名不匹配。')
+    checked_user(root, api, account, company_snapshot(root))
     return api
 
 
@@ -392,7 +420,7 @@ def _task_words(task):
 def task_terms(task, siblings=()):
     """The words that tell ``task`` apart from its sibling tasks.
 
-    Sibling tasks of one batch usually share the project tag and the kind of work ("【Fabricview】
+    Sibling tasks of one batch usually share the project tag and the kind of work ("【DemoShop】
     【前端】…页面布局优化及业务代码调整"); only the business object (文件仓库 / 配置库 / 配置任务)
     differs. Words every sibling shares are dropped because they cannot break a tie.
     """
@@ -738,8 +766,8 @@ def code_rows(task, groups, hours, slots):
 
 
 def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
-    settings = configuration(root)
-    suffixes = settings.get('branch_suffixes', ['dev'])
+    settings = addresses(root)
+    suffixes = configuration(root).get('branch_suffixes', ['dev'])
     groups = defaultdict(list)
     for task in tasks:
         if task.get('status') in FINISHABLE and has_code_source(task):

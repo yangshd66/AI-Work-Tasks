@@ -6,11 +6,12 @@ import uuid
 from datetime import timedelta, date
 from pathlib import Path
 
+from . import company
 from .runtime import atomic, configuration, json_text, service_url
 from .project_settings import read_workspace
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
-from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
+from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id, zentao_number
 from .workspace_ai import TOOLS as TOOL_ORDER
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
@@ -66,7 +67,11 @@ def external(cfg, service):
 
 def settings(root):
     cfg = configuration(root)
+    snapshot = company.current(root)
     result = {key: str(cfg.get(key) or '') for key in FIELDS}
+    result.update(snapshot.bindings())
+    if not result['gitlab_account']:
+        result['gitlab_account'] = snapshot.user.get('username', '')
     result['git_roots'] = git_roots(cfg)
     result['tool_order'] = [t for t in cfg.get('tool_order') or TOOL_ORDER if t in TOOL_ORDER] or list(TOOL_ORDER)
     if not result['zentao_account'] and cfg.get('zentao_login_file'):
@@ -75,8 +80,15 @@ def settings(root):
         except ZenTaoError:
             pass
     for service, field in SERVICES.items():
-        known = bool(cfg.get(service + '_keyring') or external(cfg, service))
-        result[service + '_stored'] = bool(cfg.get(service + '_keyring'))
+        try:
+            bound = snapshot.matches(cfg, service)
+        except ValueError:
+            bound = False
+        if snapshot.locked:
+            bound = bound and bool(snapshot.scope if service == 'gitlab' else snapshot.member)
+        known = bound and bool(cfg.get(service + '_keyring') or external(cfg, service))
+        result[service + '_rebind'] = not bound
+        result[service + '_stored'] = bound and bool(cfg.get(service + '_keyring'))
         result['has_' + field.split('_')[-1]] = known
         result[service + '_ready'] = bool(known and result[service + '_url'] and result[service + '_account'])
     return result
@@ -87,11 +99,23 @@ def save_settings(root, body):
     with store.lock():
         old = configuration(root)
         public = settings(root)
+        snapshot = company.current(root)
+        managed = snapshot.bindings()
         cfg = old.copy()
         for key in FIELDS:
             value = clean(body.get(key, public[key]), 2048, '请检查连接配置。')
             if value and key.endswith('_url'):
                 value = service_url(value, service=key.removesuffix('_url'))
+            if key in managed:
+                if value != managed[key]:
+                    raise ValueError('公司站点和映射账号由公共配置维护。')
+                service = key.split('_')[0]
+                # Displaying a new endpoint must not silently rebind or retire a secret.
+                if not body.get(SERVICES[service]):
+                    value = old.get(key, '')
+            if (key == 'gitlab_account' and not old.get(key) and snapshot.user
+                    and value == snapshot.user['username'] and not body.get('gitlab_token')):
+                value = ''
             cfg[key] = value
         if cfg['git_root'] and cfg['git_root'] != public['git_root']:
             path = Path(cfg['git_root']).expanduser()
@@ -124,8 +148,15 @@ def save_settings(root, body):
             raise ValueError('请检查 AI 工具优先级。')
         cfg['tool_order'] = list(dict.fromkeys(order))
 
-        if any(cfg['zentao_' + field] != public['zentao_' + field] for field in ('url', 'account')):
-            if public['zentao_url'] and any(w['tasks'] for w in store.read().values()):
+        def changed_binding(service):
+            old_url = old.get(service + '_url')
+            if old_url:
+                old_url = service_url(old_url, service=service)
+            return ((old_url or '') != cfg[service + '_url']
+                    or (old.get(service + '_account') or '') != cfg[service + '_account'])
+
+        if changed_binding('zentao'):
+            if old.get('zentao_url') and any(w['tasks'] for w in store.read().values()):
                 raise ValueError('当前目录已有禅道记录，更换站点或账号请使用新的数据目录。')
         added, retired = [], []
         try:
@@ -134,9 +165,9 @@ def save_settings(root, body):
                 secret = body.get(field, '')
                 if not isinstance(secret, str) or '\0' in secret or len(secret) > 2000:
                     raise ValueError('请检查凭据格式。')
-                changed = any(cfg[service + k] != public[service + k] for k in ('_url', '_account'))
+                changed = changed_binding(service)
                 drop = body.get('clear_' + service) is True
-                if changed and public[service + '_url'] and external(old, service):
+                if changed and old.get(service + '_url') and external(old, service):
                     raise ValueError('切换站点或账号需要新凭据，不能沿用环境变量或外部配置。')
                 if old.get(key) and (changed or drop or secret):
                     retired.append(credential(old, service))
@@ -186,23 +217,44 @@ def relevant(task, day):
     return (not first or first <= end) and (not last or last >= start)
 
 
+def zentao_story_number(value):
+    """Only the explicit ZenTao number or the legacy numeric story field."""
+    if value is None or str(value).strip() in ('', '0'):
+        return '0'
+    number = zentao_number(value)
+    if not number:
+        raise ValueError('禅道需求编号只能是数字，请核对后重试。')
+    return number
+
+
+def assignee(value):
+    account = clean(value, 100, '请填写有效的禅道账号。')
+    if not re.fullmatch(r'[A-Za-z0-9_.@-]{1,100}', account):
+        raise ValueError('请填写有效的禅道账号。')
+    return account
+
+
 def action(root, name, body):
     if name == 'connections-save':
         return save_settings(root, body)
     if name == 'zentao-form':
         # Read-only: the create form's selectable modules for a ZenTao project.
-        project = str(body.get('project') or '')
-        if not project.isdigit():
+        project = zentao_number(body.get('project'))
+        if not project:
             raise ValueError('请先为子项目绑定禅道项目。')
         _, modules = ZenTao(root).create_form(project)
         return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
     if name == 'zentao-create':
         # Create a real task in ZenTao, then import it into this week's list like a normal sync.
+        # ``zentao_story_id`` is ZenTao's own story number. The local ``story_id`` (a profile-level
+        # requirement serial) is deliberately never read here: it belongs to another numbering space.
         row = {
             'name': clean(body.get('name', ''), 500, '请填写任务名称。'),
-            'type': body.get('type') or 'devel', 'pri': int(body.get('pri') or 3),
-            'module': str(body.get('module') or '0'), 'story': str(body.get('story') or '0'),
-            'assignedTo': body.get('assignedTo') or '', 'estimate': float(body.get('estimate') or 0),
+            'type': body.get('type') or 'devel', 'pri': str(body.get('pri', 3)),
+            'module': str(body.get('module') or '0'),
+            'story': zentao_story_number(body.get('zentao_story_id', body.get('story'))),
+            'assignedTo': assignee(body['assignedTo']) if body.get('assignedTo') else '',
+            'estimate': float(body.get('estimate') or 0),
             'estStarted': clean(body.get('estStarted', ''), 10, '请检查开始日期。'),
             'deadline': clean(body.get('deadline', ''), 10, '请检查截止日期。'),
             'desc': clean(body.get('desc', ''), 20000, '任务描述过长。'),
@@ -211,16 +263,28 @@ def action(root, name, body):
             raise ValueError('请填写任务名称。')
         if row['type'] not in ZenTao.CREATE_TYPES:
             raise ValueError('请选择有效的任务类型。')
-        if row['pri'] not in (1, 2, 3, 4):
+        if row['pri'] not in ('1', '2', '3', '4'):
             raise ValueError('请选择 1 到 4 的优先级。')
         if not 0 <= row['estimate'] <= 1000:
             raise ValueError('请检查预计工时。')
-        project = str(body.get('project') or '')
-        if not project.isdigit():
+        project = zentao_number(body.get('project'))
+        if not project:
             raise ValueError('请先为子项目绑定禅道项目。')
-        ident = ZenTao(root).create_task(project, row)
-        result = sync(root, workday(body.get('day')), ident)
-        result.update(id=ident, url=f'/task-view-{ident}.html')
+        for field in ('estStarted', 'deadline'):
+            if row[field] and date.fromisoformat(row[field]).isoformat() != row[field]:
+                raise ValueError('请检查任务日期。')
+        if row['deadline'] and row['estStarted'] > row['deadline']:
+            raise ValueError('截止日期不能早于开始日期。')
+        day = workday(body.get('day'))
+        client = ZenTao(root)
+        ident = client.create_task(project, row)
+        expected = dict(project_id=project, zentao_story_id=zentao_number(row['story']),
+                        name=row['name'], task_type_raw=row['type'],
+                        assignee_account=row['assignedTo'] or client.account)
+        result = sync(root, day, ident, client=client, expected=expected)
+        result.update(id=ident, url=f'/task-view-{ident}.html', confirmed='zt-' + ident in result['keys'])
+        if not result['confirmed']:
+            result['warning'] = result['message'] = f'禅道已返回任务 #{ident}，回读未确认，请勿重复创建。'
         return result
     if name == 'connections-test':
         service = body.get('service')
@@ -269,7 +333,39 @@ def action(root, name, body):
     return sync(root, workday(body.get('date')), body.get('links'))
 
 
-def sync(root, day, links=None):
+def zentao_write(root, name, body, original, check_revision):
+    """Check the live task before POST. Only a matching read-back confirms the change."""
+    ident = str(original['id'])
+    kind = 'assign' if name == 'zentao-assign' else 'close'
+    comment = clean(body.get('comment', ''), 2000, '备注最多 2000 字。')
+    account = assignee(body.get('assignedTo', '')) if kind == 'assign' else ''
+    client = ZenTao(root)
+    before = client.details(ident)
+    if kind == 'close' and before['status'] == 'closed':
+        raise ZenTaoError(f'任务 #{ident} 已关闭，无需重复操作。')
+    if kind == 'assign' and before['assignee_account'] == account:
+        raise ZenTaoError(f'任务 #{ident} 已指派给 {account}，无需重复操作。')
+    fields = ('url', 'project_id', 'zentao_story_id', 'name', 'status', 'assignee_account', 'updated_at')
+    if not before['status'] or any(original[k] != before[k] for k in fields if k in original):
+        raise FileExistsError('禅道任务已经变化，请同步后重新确认。')
+    client.change_task(ident, kind, account, comment, check_revision)
+    result = dict(key='zt-' + ident, id=ident, confirmed=False, task=None,
+                  before={k: before[k] for k in ('status', 'assignee_account', 'owner')})
+    try:
+        after = client.details(ident)
+    except (ZenTaoError, OSError, ValueError) as error:
+        result['warning'] = result['message'] = f'禅道已接受请求，回读未确认，请勿重复提交。{error}'
+        return result
+    result['task'] = after
+    expected = ('assignee_account', account) if kind == 'assign' else ('status', 'closed')
+    if (after.get(expected[0]) != expected[1] or not after.get('status')
+            or any(after.get(k) != before.get(k) for k in ('id', 'project_id', 'zentao_story_id'))):
+        result['warning'] = result['message'] = '禅道已接受请求，回读内容不一致，结果未确认，请勿重复提交。'
+        return result
+    return dict(result, confirmed=True, message='已写入禅道并回读确认。')
+
+
+def sync(root, day, links=None, *, client=None, expected=None):
     store = TaskStore(root)
     # HTTP requests may take minutes on a VPN. Only lock while merging into
     # the latest local copy, and skip any upstream rows changed meanwhile.
@@ -284,7 +380,8 @@ def sync(root, day, links=None):
             raise ValueError('每次可导入 1 至 20 个禅道任务。')
     else:
         keys = [key for key, task in tasks.items() if task.get('active')]
-    client = ZenTao(root)
+    if client is None:
+        client = ZenTao(root)
     if links is None:
         try:
             assigned = client.assigned()
@@ -302,7 +399,11 @@ def sync(root, day, links=None):
     updates = {}
     for key in keys:
         try:
-            updates[key] = client.details(key), client.worklog(key)
+            detail = client.details(key)
+            if expected and any(detail.get(k) != v for k, v in expected.items()):
+                warnings.append(f'#{key} 禅道回读内容与创建时不一致。')
+                continue
+            updates[key] = detail, client.worklog(key)
         except ZenTaoError as error:
             warnings.append(f'#{key} {error}')
 

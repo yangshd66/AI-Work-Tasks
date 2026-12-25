@@ -10,10 +10,13 @@ from calendar import monthrange
 from datetime import date, datetime, timedelta
 from html import unescape
 from html.parser import HTMLParser
+from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
+from .company import addresses, bound_settings
 from .runtime import TZ, configuration, local_path, service_hosts, service_url
 
 
@@ -36,6 +39,47 @@ class SameSiteRedirect(HTTPRedirectHandler):
         if req.get_method() == 'POST' and code in (307, 308):
             raise ZenTaoError('禅道返回了需要重新发送的请求。')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def zentao_number(value):
+    """Only an explicit, complete identifier can link two ZenTao records."""
+    text = str(value).strip()
+    return text if re.fullmatch(r'[1-9][0-9]{0,9}', text) else ''
+
+
+class TaskForm(HTMLParser):
+    """Only enabled controls inside the requested dataform grant a write path."""
+
+    def __init__(self, html, base, path):
+        super().__init__()
+        self.target = base + path
+        self.fields = {}
+        self.active = self.complete = False
+        self.disabled = 0
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if tag == 'form':
+            action = urljoin(self.target, attr.get('action') or '')
+            self.active = (not self.complete and attr.get('id') == 'dataform'
+                           and (attr.get('method') or 'post').lower() == 'post'
+                           and action in (self.target, self.target.split('?')[0]))
+            self.controls = {}
+        elif self.active and tag == 'fieldset':
+            if self.disabled or 'disabled' in attr:
+                self.disabled += 1
+        elif self.active and not self.disabled and tag in ('input', 'select', 'textarea') and attr.get('name') \
+                and 'disabled' not in attr and attr.get('form', 'dataform') == 'dataform':
+            self.controls[attr['name']] = attr
+
+    def handle_endtag(self, tag):
+        if tag == 'fieldset' and self.disabled:
+            self.disabled -= 1
+        if tag == 'form' and self.active:
+            self.fields = self.controls
+            self.active, self.complete = False, True
 
 
 class PlainText(HTMLParser):
@@ -92,7 +136,7 @@ def task_id(value, root=None):
         return value
     url = urlsplit(value)
     settings = configuration(root)
-    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
+    hosts = service_hosts(addresses(root)['zentao_url'], settings.get('zentao_aliases', []), service='zentao')
     if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
             and not url.username and not url.password):
         route = re.fullmatch(r'/task-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
@@ -113,7 +157,7 @@ def bug_id(value, root=None):
         return value
     url = urlsplit(value)
     settings = configuration(root)
-    hosts = service_hosts(settings.get('zentao_url'), settings.get('zentao_aliases', []), service='zentao')
+    hosts = service_hosts(addresses(root)['zentao_url'], settings.get('zentao_aliases', []), service='zentao')
     if (url.scheme in ('http', 'https') and url.netloc.lower() in hosts
             and not url.username and not url.password):
         route = re.fullmatch(r'/bug-view-([1-9]\d{0,9})(?:-[^/]+)?\.(?:html|json)', url.path, re.I)
@@ -146,7 +190,10 @@ def login_file(root, filename):
 
 class ZenTao:
     def __init__(self, root):
-        settings = configuration(root)
+        try:
+            settings = bound_settings(root, 'zentao')
+        except ValueError as error:
+            raise ZenTaoError(str(error)) from error
         base = settings.get('zentao_url')
         self.account = settings.get('zentao_account')
         password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
@@ -159,6 +206,9 @@ class ZenTao:
                 raise ZenTaoError(str(error)) from error
         elif credential_file:
             address, account, secret = login_file(root, credential_file)
+            if ((address and base and service_url(address, service='zentao') != service_url(base, service='zentao'))
+                    or (account and self.account and account != self.account)):
+                raise ZenTaoError('禅道登录文件的站点或账号与本机配置不一致。')
             base = address or base
             self.account = self.account or account
             password = password or secret
@@ -193,7 +243,11 @@ class ZenTao:
         try:
             with self.opener.open(request, timeout=timeout) as response:
                 return response.read().decode('utf-8', 'replace')
-        except (OSError, ValueError) as error:
+        except HTTPError as error:
+            if error.code in (401, 403):
+                raise ZenTaoError('禅道要求重新登录或本人没有访问权限。') from error
+            raise ZenTaoError(f'禅道请求失败（HTTP {error.code}）。') from error
+        except (OSError, ValueError, HTTPException) as error:
             raise ZenTaoError('无法连接禅道，请检查网络后重试。') from error
 
     @staticmethod
@@ -210,6 +264,8 @@ class ZenTao:
         response = self.json(self.request(path))
         data = response.get('data')
         if response.get('status') != 'success' or not isinstance(data, (str, dict)):
+            if re.search(r'无权|没有权限|denied|no privilege|forbidden', str(data), re.I):
+                raise ZenTaoError('禅道账号没有访问权限。')
             raise ZenTaoError('禅道未返回任务数据。')
         result = self.json(data) if isinstance(data, str) else data
         if 'locate' in result:
@@ -218,6 +274,8 @@ class ZenTao:
 
     def task_fields(self, task, users, project):
         key = str(task['id'])
+        users = users if isinstance(users, dict) else {}
+        project = project if isinstance(project, dict) else {}
         field = {
             'name': 'name', 'assignee': 'assignedToRealName', 'creator': 'openedBy',
             'assignee_account': 'assignedTo', 'status': 'status', 'priority': 'pri',
@@ -225,16 +283,33 @@ class ZenTao:
             'consumed': 'consumed', 'remaining': 'left', 'story': 'storyTitle',
             'finished_at': 'finishedDate', 'finished_by': 'finishedBy',
             'review_url': 'reviewLink', 'review_id': 'reviewId', 'ai': 'finishedByAI',
+            'task_type': 'type', 'task_side': 'side',
+            'updated_at': 'lastEditedDate', 'creator_account': 'openedBy',
         }
         result = {name: str(task[source]) if task.get(source) is not None else ''
                   for name, source in field.items()}
-        result['creator'] = users.get(result['creator'], result['creator'])
-        if not result['assignee']:
-            account = result['assignee_account']
-            result['assignee'] = users.get(account, account)
+
+        def display_name(account):
+            display = users.get(account)
+            if isinstance(display, dict):
+                display = display.get('realname')
+            return display if isinstance(display, str) and display else account
+
+        result['creator'] = display_name(result['creator'])
+        account = result['assignee_account']
+        if not result['assignee'] or result['assignee'] == account:
+            result['assignee'] = display_name(account)
+        result['owner'] = result['assignee']
+        if account == 'closed':
+            result['owner'] = display_name(result['finished_by'])
+        story = task.get('storyID') if task.get('storyID') not in (None, '') else task.get('story')
+        result['zentao_story_id'] = zentao_number(story)
+        result['task_type_raw'] = result['task_type']
+        result['task_type'] = self.CREATE_TYPES.get(result['task_type'], result['task_type'])
+        result['updated_at'] = result['updated_at'][:19]
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
-            project_id=str(project.get('id') or ''),
+            project_id=zentao_number(project.get('id') or task.get('projectID') or task.get('project')),
             description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
         )
         return result
@@ -242,12 +317,17 @@ class ZenTao:
     def details(self, key):
         data = self.view(f'/task-view-{key}.json')
         task = data.get('task') or {}
-        if str(task.get('id')) != key or str(task.get('deleted')) == '1':
+        if not isinstance(task, dict) or str(task.get('id')) != key or task.get('deleted') in (1, '1'):
             raise ZenTaoError(f'找不到任务 #{key}。')
         result = self.task_fields(task, data.get('users') or {}, data.get('project') or {})
+        if task.get('projectID') and zentao_number(task['projectID']) != result['project_id']:
+            raise ZenTaoError(f'任务 #{key} 的项目编号不一致。')
         story = data.get('story')
-        if isinstance(story, dict) and not result['story']:
-            result['story'] = plain_text(story.get('title'))
+        if isinstance(story, dict):
+            if not result['story']:
+                result['story'] = plain_text(story.get('title'))
+            if task.get('story') in (None, '') and task.get('storyID') in (None, ''):
+                result['zentao_story_id'] = zentao_number(story.get('id'))
         result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
         return result
 
@@ -347,7 +427,7 @@ class ZenTao:
         """GET the create page to learn the execution's modules and confirm the form is available."""
         path = f'/task-create-{project}-0-0.html'
         form = self.request(path, referer='/my-task-assignedTo.html')
-        if not re.search(r'<form[^>]*id=[\'"]dataform[\'"]', form) or 'name=\'name\'' not in form:
+        if 'name' not in TaskForm(form, self.base, path).fields:
             raise Rejected(f'禅道项目 #{project} 的建任务表单不可用，请确认项目编号和权限。')
         modules = {}
         for value, label in re.findall(r'<option[^>]*value=[\'"](\d+)[\'"][^>]*>([^<]*)</option>',
@@ -375,10 +455,99 @@ class ZenTao:
             reply = {}
         if reply.get('result') != 'success':
             raise Rejected(reply.get('message') or '禅道拒绝了新建任务，请核对必填项和权限。')
-        ident = re.search(r'task-view-(\d+)', json.dumps(reply, ensure_ascii=False))
-        if not ident:
+        ident = zentao_number(reply.get('id'))
+        locate = str(reply.get('locate') or '')
+        target = re.fullmatch(r'/?task-view-([1-9][0-9]{0,9})\.html', locate)
+        if target and ident and ident != target[1]:
+            raise Rejected('禅道返回的任务编号不一致，创建结果未确认，请勿重复提交。')
+        if not ident and not target:
             raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
-        return ident.group(1)
+        return ident or target[1]
+
+    def change_task(self, key, kind, account, comment, check_revision):
+        """Use the signed-in user's live form and POST only to this task's own endpoint."""
+        path = f'/task-{kind}-{key}.html?onlybody=yes'
+        fields = TaskForm(self.request(path), self.base, path).fields
+        label = '关闭' if kind == 'close' else '指派'
+        target = 'assignedTo[]' if 'assignedTo[]' in fields else 'assignedTo'
+        field = 'status' if kind == 'close' else target
+        if (field not in fields or 'comment' not in fields
+                or fields.get('taskID', {}).get('value', key) != key):
+            raise Rejected(f'任务 #{key} 的{label}表单不可用，请打开禅道核对任务状态和本人权限。')
+        if 'required' in fields['comment'] and not comment:
+            raise ValueError('禅道要求填写备注。')
+        payload = {field: 'closed' if kind == 'close' else account, 'comment': comment}
+        check_revision()
+        result = self.json(self.request(path, payload, referer=path, ajax=True))
+        if result.get('result') != 'success':
+            raise Rejected(result.get('message') or f'禅道拒绝了{label}任务 #{key}，请核对任务状态和本人权限。')
+
+    def project_tasks(self, project):
+        """Keep readable rows, but only confirm a consistent, fully enumerated project."""
+        project = zentao_number(project)
+        if not project:
+            raise ValueError('项目编号只能是正整数。')
+        rows, seen = {}, set()
+        expected = None
+        valid = True
+        for page in range(1, 101):
+            try:
+                data = self.view(f'/project-task-{project}-allTasks-id_desc-0-100-{page}.json')
+            except ZenTaoError:
+                if page == 1:
+                    raise
+                break
+            info = data.get('project') or {}
+            if not isinstance(info, dict) or any(
+                    zentao_number(value) != project for value in (info.get('id'), data.get('projectID'))
+                    if value not in (None, '')):
+                if page == 1:
+                    raise ZenTaoError('禅道返回的项目编号与所选项目不一致。')
+                break
+            tasks = data.get('tasks')
+            pager = data.get('pager', data)
+            if not isinstance(tasks, (dict, list)) or not isinstance(pager, dict):
+                break
+            if str(pager.get('pageID', page)) != str(page):
+                break
+            for task in tasks.values() if isinstance(tasks, dict) else tasks:
+                key = zentao_number(task.get('id')) if isinstance(task, dict) else ''
+                if not key or key in seen:
+                    valid = False
+                    continue
+                seen.add(key)
+                if task.get('deleted') in (1, '1'):
+                    continue
+                if any(zentao_number(task[k]) != project for k in ('projectID', 'project', 'project_id')
+                       if task.get(k) not in (None, '')):
+                    valid = False
+                    continue
+                row = self.task_fields(task, data.get('users'), dict(info, id=project))
+                row.update(project_start=info.get('begin') or info.get('start'), project_end=info.get('end'))
+                rows[key] = row
+            if not ('pageTotal' in pager or 'recTotal' in pager) or any(
+                    not re.fullmatch('[0-9]{1,10}', str(pager[k]))
+                    for k in ('recPerPage', 'pageTotal', 'recTotal') if k in pager):
+                break
+            size = int(pager.get('recPerPage', 100))
+            if not size or len(tasks) > size or (page > 1 and not tasks):
+                break
+            total = int(pager['recTotal']) if 'recTotal' in pager else None
+            pages = int(pager['pageTotal']) if 'pageTotal' in pager else (total + size - 1) // size
+            if ((pages == 0 and (tasks or total))
+                    or (expected is not None and expected != (size, total, pages))):
+                break
+            expected = (size, total, pages)
+            if total is not None:
+                if max(1, pages) != max(1, (total + size - 1) // size):
+                    break
+                if len(tasks) != min(size, total - (page - 1) * size):
+                    break
+            if page >= pages:
+                return list(rows.values()), valid and (total is None or len(seen) == total)
+            if not tasks or ('recPerPage' in pager and len(tasks) != size):
+                break
+        return list(rows.values()), False
 
     # ---- bugs -------------------------------------------------------------------
     # Severity / priority / status as ZenTao names them; kept as short Chinese so the task card

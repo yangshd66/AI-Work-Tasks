@@ -52,7 +52,7 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['Content-Length'])).decode()
         if self.path == '/user-login.html':
             return self.reply({'result': 'success'})
-        if self.path == '/task-create-831-0-0.html':
+        if self.path == '/task-create-101-0-0.html':
             fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
             self.server.created.append(fields)
             return self.reply({'result': 'success', 'id': 62720, 'locate': '/task-view-62720.html'})
@@ -67,7 +67,7 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                                       '<a href="javascript:alert(1)">跳过</a>')
         if self.path == '/user-login.html':
             return self.reply('<input name="verifyRand" value="abc">')
-        if self.path == '/task-create-831-0-0.html':
+        if self.path == '/task-create-101-0-0.html':
             return self.reply("<form id='dataform' method='post'>"
                               "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
                               "<input name='name'><select name='type'></select></form>")
@@ -79,7 +79,7 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                                                       '<a href="https://zentao.test/file/77.png">截图</a>',
                                  severity=2, pri=1, status='active', openedBy='bob', assignedTo='alice',
                                  openedDate='2026-12-20 10:00:00', moduleTitle='登录'),
-                        users=dict(bob='鲍勃', alice='爱丽丝'), product=dict(name='智算平台'),
+                        users=dict(bob='鲍勃', alice='爱丽丝'), product=dict(name='示例商城'),
                         actions=[dict(actor='bob', action='opened', date='2026-12-20 10:00:00', comment='')])
         elif self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
@@ -341,10 +341,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.ws.state(summary=True)['profiles'])
 
     def test_main_and_sub_projects(self):
-        main = self.call('profile-save', project='SACP', stack='Vue', branch='dev')['id']
+        main = self.call('profile-save', project='Storefront', stack='Vue', branch='dev')['id']
         # A main project registers repositories only; the branch it posted is not kept.
         self.assertEqual(self.ws.read()['profiles'][main]['branch'], '')
-        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main, zentao_id='7')['id']
+        sub = self.call('profile-save', project='订单管理', release='2.3', parent_id=main, zentao_id='7')['id']
         profiles = self.ws.read()['profiles']
         self.assertEqual((profiles[sub]['parent_id'], profiles[main].get('parent_id', '')), (main, ''))
         # No third level, no self parent, no unknown parent.
@@ -355,19 +355,19 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('profile-save', project='孤儿', parent_id='missing')
         # Same name is fine under a different parent.
-        self.call('profile-save', project='智算一体化', release='2.3', parent_id='')
+        self.call('profile-save', project='订单管理', release='2.3', parent_id='')
         # A main project with children cannot be removed; the sub project can.
         with self.assertRaises(ValueError):
             self.call('profile-delete', **profiles[main])
         self.call('profile-delete', **profiles[sub])
         # Sub project inherits unset fields from the main project; its own branch is kept (branches are per sub project / task).
-        sub = self.call('profile-save', project='智算一体化', parent_id=main, zentao_id='7', branch='dev')['id']
+        sub = self.call('profile-save', project='订单管理', parent_id=main, zentao_id='7', branch='dev')['id']
         task = self.call('save', name='子项目任务', profile_id=sub)['task']
         self.assertEqual((task['stack'], task['branch']), ('Vue', 'dev'))
         # A pasted ZenTao project link is reduced to its numeric id.
         linked = self.call('profile-save', project='链接子项', parent_id=main,
-                           zentao_id='http://hpczentao.sugon.com/project-task-831-unclosed.html')
-        self.assertEqual(self.ws.read()['profiles'][linked['id']]['zentao_id'], '831')
+                           zentao_id='https://tasks.example.test/project-task-101-unclosed.html')
+        self.assertEqual(self.ws.read()['profiles'][linked['id']]['zentao_id'], '101')
         with self.assertRaises(ValueError):
             self.call('profile-save', project='坏链接', parent_id=main, zentao_id='not-a-project')
         # Multiple code roots and the AI tool preference are device-level settings.
@@ -443,21 +443,21 @@ class WorkspaceTests(unittest.TestCase):
     def test_gitlab_repository_list_merges_local_checkouts(self):
         from ai_work_tasks.work_task_plan import gitlab_repositories
         (self.root / 'client-repo').mkdir()
-        rows = [{'id': 1, 'name': 'sacp-ui', 'path_with_namespace': 'aui/sacp-ui', 'web_url': 'http://gl/aui/sacp-ui',
+        rows = [{'id': 1, 'name': 'shop-ui', 'path_with_namespace': 'demo/shop-ui', 'web_url': 'http://gl/demo/shop-ui',
                  'default_branch': 'master'},
                 {'id': 2, 'name': 'other', 'path_with_namespace': 'x/other', 'web_url': 'http://gl/x/other'}]
 
         def api(path):
             if path == 'user':
-                return {'username': 'yangshd'}
+                return {'username': 'alice'}
             return rows if path.startswith('projects') else []
         with patch('ai_work_tasks.work_task_plan.gitlab_api', return_value=api), \
-                patch('ai_work_tasks.work_task_plan.local_checkouts', return_value={'aui/sacp-ui': '/code/sacp-ui'}):
+                patch('ai_work_tasks.work_task_plan.local_checkouts', return_value={'demo/shop-ui': '/code/shop-ui'}):
             result = gitlab_repositories(self.root, refresh=True)
-        self.assertEqual(result['account'], 'yangshd')
+        self.assertEqual(result['account'], 'alice')
         # Repositories with a local checkout sort first so they are quick to pick.
-        self.assertEqual([p['path'] for p in result['projects']], ['aui/sacp-ui', 'x/other'])
-        self.assertEqual(result['projects'][0]['local_path'], '/code/sacp-ui')
+        self.assertEqual([p['path'] for p in result['projects']], ['demo/shop-ui', 'x/other'])
+        self.assertEqual(result['projects'][0]['local_path'], '/code/shop-ui')
         self.assertEqual(result['projects'][1]['local_path'], '')
 
     def test_missing_required_fields_are_listed_for_projects_and_tasks(self):
@@ -499,16 +499,16 @@ class WorkspaceTests(unittest.TestCase):
         with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             full = self.call('profile-save', project='全栈', sides=['frontend', 'backend'], stack='Vue',
                              local_path='/tmp/web', gitlab='http://git.example.test/a/web', branch='dev',
-                             backend=dict(stack='Java', rules='ACX 约定', repos=[
-                                 dict(name='acx-auth', local_path='/tmp/acx-auth', branch='1.0/dev'),
-                                 dict(name='acx-gateway', gitlab='http://git.example.test/a/gateway'),
+                             backend=dict(stack='Java', rules='服务端约定', repos=[
+                                 dict(name='demo-auth', local_path='/tmp/demo-auth', branch='1.0/dev'),
+                                 dict(name='demo-gateway', gitlab='http://git.example.test/a/gateway'),
                                  dict(name='空行')]))['id']
             project = self.ws.read()['profiles'][full]
             self.assertEqual(project['sides'], ['frontend', 'backend'])
             # A main project registers repositories only: branches posted for it are dropped.
             self.assertEqual((project['branch'], [r.get('branch') for r in project['backend']['repos']]),
                              ('', [None, None, None]))
-            self.assertEqual([r['name'] for r in project['backend']['repos']], ['acx-auth', 'acx-gateway', '空行'])
+            self.assertEqual([r['name'] for r in project['backend']['repos']], ['demo-auth', 'demo-gateway', '空行'])
             # Invalid input is rejected as a whole.
             with self.assertRaises(ValueError):
                 self.call('profile-save', project='坏', sides=['mobile'])
@@ -533,23 +533,23 @@ class WorkspaceTests(unittest.TestCase):
         gate = self.call('save', name='网关接口', profile_id=full, side='backend', repo_index=0)['task']
         self.assertEqual((front['stack'], front['local_path'], front['gitlab']), ('Vue', '/tmp/web', 'http://git.example.test/a/web'))
         self.assertEqual((back['stack'], back['rules'], back['local_path'], back['gitlab']),
-                         ('Java', 'ACX 约定', '', 'http://git.example.test/a/gateway'))
+                         ('Java', '服务端约定', '', 'http://git.example.test/a/gateway'))
         # The backend repository name never leaks into the task's own name (regression).
-        self.assertEqual((back['name'], gate['name'], gate['repo_name']), ('鉴权接口', '网关接口', 'acx-auth'))
+        self.assertEqual((back['name'], gate['name'], gate['repo_name']), ('鉴权接口', '网关接口', 'demo-auth'))
         # Branches: repo rows on the main project are ignored; the personal backend default fills in.
-        self.assertEqual((gate['local_path'], gate['branch'], back['branch']), ('/tmp/acx-auth', 'master', 'master'))
+        self.assertEqual((gate['local_path'], gate['branch'], back['branch']), ('/tmp/demo-auth', 'master', 'master'))
         # Sub project tasks take the branch of that sub project (per repository), tasks may still override.
         sub_front = self.call('save', name='子页面', profile_id=sub, side='frontend')['task']
         sub_gate = self.call('save', name='子网关', profile_id=sub, side='backend', repo_index=0)['task']
         sub_other = self.call('save', name='子其他', profile_id=sub, side='backend', repo_index=1)['task']
         overridden = self.call('save', name='子覆盖', profile_id=sub, side='backend', repo_index=0, branch='hotfix')['task']
         self.assertEqual((sub_front['branch'], sub_gate['local_path'], sub_gate['branch'], sub_other['branch'], overridden['branch']),
-                         ('feature/x', '/tmp/acx-auth', '1.0/sub', 'master', 'hotfix'))
+                         ('feature/x', '/tmp/demo-auth', '1.0/sub', 'master', 'hotfix'))
         # The sub project's backend block only carries branches, so stack / rules must still come
         # from the main project (regression: a non-empty ``backend`` used to shadow the parent's).
-        self.assertEqual((sub_gate['stack'], sub_gate['rules']), ('Java', 'ACX 约定'))
+        self.assertEqual((sub_gate['stack'], sub_gate['rules']), ('Java', '服务端约定'))
         # Placeholder rows (name only) are kept in settings but never offered to tasks.
-        self.assertEqual([r['name'] for r in gate['repos']], ['acx-auth', 'acx-gateway'])
+        self.assertEqual([r['name'] for r in gate['repos']], ['demo-auth', 'demo-gateway'])
         # A side the project does not configure falls back to its first side; index is clamped.
         wrong = self.call('save', name='越界', profile_id=full, side='frontend', repo_index=9)['task']
         self.assertEqual((wrong['side'], wrong['repo_index']), ('frontend', 0))
@@ -559,7 +559,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('## 技术栈\nJava', self.call('preview', back)['prompt'])
         self.assertNotIn('/tmp/web', self.call('preview', back)['prompt'])
         self.assertIn('/tmp/web', self.call('preview', front)['prompt'])
-        self.assertNotIn('acx-auth', self.call('preview', front)['prompt'])
+        self.assertNotIn('demo-auth', self.call('preview', front)['prompt'])
         # Deselecting the backend drops its data rather than hiding it; the frontend checkout stays.
         with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             self.call('profile-save', **dict(project, revision=project['revision'], sides=['frontend']))
@@ -596,8 +596,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse((self.root / 'local.json').exists())
 
     def test_project_finish_archive_and_task_delete(self):
-        main = self.call('profile-save', project='SACP', stack='Vue')['id']
-        sub = self.call('profile-save', project='智算一体化', release='2.3', parent_id=main)['id']
+        main = self.call('profile-save', project='Storefront', stack='Vue')['id']
+        sub = self.call('profile-save', project='订单管理', release='2.3', parent_id=main)['id']
         task = self.create(profile_id=sub)
         # Sub project cannot finish while a bound task is open.
         with self.assertRaisesRegex(ValueError, '请先完结相关绑定任务'):
@@ -631,13 +631,13 @@ class WorkspaceTests(unittest.TestCase):
             fixture.created = []
             address = 'http://127.0.0.1:' + str(fixture.server_port)
             self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
-            form = self.call('zentao-form', project='831')
+            form = self.call('zentao-form', project='101')
             self.assertEqual(form['modules']['4135'], '/统一监控')
             with self.assertRaisesRegex(ValueError, '请先为子项目绑定禅道项目'):
                 self.call('zentao-create', project='', name='x')
             with self.assertRaisesRegex(ValueError, '请填写任务名称'):
-                self.call('zentao-create', project='831', name='')
-            result = self.call('zentao-create', project='831', name='新建的禅道任务', type='devel', pri=2,
+                self.call('zentao-create', project='101', name='')
+            result = self.call('zentao-create', project='101', name='新建的禅道任务', type='devel', pri=2,
                                module='4135', estimate=8, estStarted='2026-12-14', deadline='2026-12-20')
             self.assertEqual((result['id'], result['url']), ('62720', '/task-view-62720.html'))
             sent = fixture.created[0]
@@ -938,7 +938,10 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
             client.return_value.competence.return_value = {'people': []}
             with self.assertRaisesRegex(FileExistsError, '仅管理员'):
                 self.call('zentao-competence')
-            self.switch('admin')
+            from company_fixture import authorized_workspace
+            self.ws = authorized_workspace(self, self.root)
+            self.role = self.ws.state(summary=True)['role']
+            self.assertEqual(self.role, 'admin')
             with patch('ai_work_tasks.workspace_connections.settings') as settings:
                 settings.return_value = {'zentao_ready': False}
                 with self.assertRaisesRegex(ValueError, '尚未连接禅道'):

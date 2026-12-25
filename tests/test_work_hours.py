@@ -71,20 +71,20 @@ class WorkHoursTests(unittest.TestCase):
         """三个任务的页面路由相同（都挂在配置管理下）时，按任务名里的业务词和文件目录归属。"""
         base = 'src/pages/configuration-management/'
         tasks = [
-            dict(id='62915', name='【Fabricview】【前端】配置任务相关页面布局优化及业务代码调整',
+            dict(id='10005', name='【DemoShop】【前端】配置任务相关页面布局优化及业务代码调整',
                  routes=['/configuration-management/tasks']),
-            dict(id='62914', name='【Fabricview】【前端】配置库相关页面布局优化及业务代码调整',
+            dict(id='10004', name='【DemoShop】【前端】配置库相关页面布局优化及业务代码调整',
                  routes=['/configuration-management/tasks']),
-            dict(id='62913', name='【Fabricview】【前端】文件仓库相关页面布局优化及业务代码调整',
+            dict(id='10003', name='【DemoShop】【前端】文件仓库相关页面布局优化及业务代码调整',
                  routes=['/configuration-management/tasks']),
         ]
         # The same route resolves to the same component for every task, so routes cannot separate them.
         scopes = {t['id']: {(base + 'tasks/List.vue', base + 'tasks')} for t in tasks}
         self.assertEqual([plan.task_terms(t, tasks) for t in tasks], [['配置任务'], ['配置库'], ['文件仓库']])
         # Business directories map onto the tasks: tasks/ -> 配置任务, file-repository/ -> 文件仓库.
-        self.assertEqual(plan.best_by_terms(base + 'tasks/Detail.vue', [t['id'] for t in tasks], tasks), ['62915'])
-        self.assertEqual(plan.best_by_terms(base + 'file-repository/index.vue', [t['id'] for t in tasks], tasks), ['62913'])
-        self.assertEqual(plan.best_by_terms(base + 'configuration/index.vue', [t['id'] for t in tasks], tasks), ['62914'])
+        self.assertEqual(plan.best_by_terms(base + 'tasks/Detail.vue', [t['id'] for t in tasks], tasks), ['10005'])
+        self.assertEqual(plan.best_by_terms(base + 'file-repository/index.vue', [t['id'] for t in tasks], tasks), ['10003'])
+        self.assertEqual(plan.best_by_terms(base + 'configuration/index.vue', [t['id'] for t in tasks], tasks), ['10004'])
         # Shared folders (styles, components, locales) carry no preference of their own.
         self.assertEqual(plan.best_by_terms(base + 'styles/page.scss', [t['id'] for t in tasks], tasks), [])
         # A commit touching several business folders is split across the matching tasks. A shared
@@ -93,11 +93,11 @@ class WorkHoursTests(unittest.TestCase):
                                         files=[base + 'configuration/index.vue', base + 'file-repository/index.vue',
                                                base + 'tasks/List.vue', base + 'styles/page.scss']), tasks, scopes)
         self.assertEqual({k: sorted(PurePosixPath(f).parts[-2] for f in v['files']) for k, v in split.items()},
-                         {'62914': ['configuration'], '62913': ['file-repository'], '62915': ['tasks']})
+                         {'10004': ['configuration'], '10003': ['file-repository'], '10005': ['tasks']})
         # Shared files follow a commit whose wording names one task's business object.
         shared = plan.assign_commit(dict(commit='b', subject='task 统一配置管理筛选重置按钮和任务详情工具栏',
                                          files=[base + 'components/ListToolbar.vue', base + 'tasks/Detail.vue']), tasks, scopes)
-        self.assertEqual(list(shared), ['62915'])
+        self.assertEqual(list(shared), ['10005'])
 
     def test_manual_edit_recalculates_following_rows(self):
         draft = self.generate(6)
@@ -190,9 +190,9 @@ class WorkHoursTests(unittest.TestCase):
     # ---- bug-fix commits are described as 处理BUG: <what was wrong>, the number stays in ZenTao ----
     def test_bug_fix_commits_are_worded_as_handling_the_bug(self):
         cases = {
-            'fix bug #143963 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口':
-                '处理BUG: 某群总监节点微用情况及核心心和加速卡班切功能适配 K8s 接口',
-            'BUG: 143963 登录页空白': '处理BUG: 登录页空白',
+            'fix bug #100001 订单列表按日期筛选并分页时状态异常，兼容旧版 API 接口':
+                '处理BUG: 订单列表按日期筛选并分页时状态异常，兼容旧版 API 接口',
+            'BUG: 100001 登录页空白': '处理BUG: 登录页空白',
             '修复 bug#123 首页加载缓慢；优化详情页布局': '处理BUG: 首页加载缓慢；优化详情页布局',
             # Not a bug-number lead: left alone.
             'fix 登录页空白问题': '登录页空白问题',
@@ -205,8 +205,8 @@ class WorkHoursTests(unittest.TestCase):
         # A bare number carries no description, so the original wording is kept rather than inventing prose.
         self.assertEqual(plan.work_content(['fix bug #9527']), 'bug #9527')
         # The grouping of follow-up commits is unaffected: both still mention the same bug number.
-        commits = [dict(subject='fix bug #143963 首页白屏', time='2026-12-25T09:00:00'),
-                   dict(subject='fix bug #143963 兼容旧浏览器', time='2026-12-25T10:00:00')]
+        commits = [dict(subject='fix bug #100001 首页白屏', time='2026-12-25T09:00:00'),
+                   dict(subject='fix bug #100001 兼容旧浏览器', time='2026-12-25T10:00:00')]
         self.assertEqual(len(plan.change_groups(commits)), 1)
 
     # ---- hours already written on a later day lock the earlier day for that task ----

@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import company
 from .runtime import atomic, configuration, default_data_dir, disk_lock, json_text, now, service_url
 from .zentao_tasks import Rejected, ZenTao, ZenTaoError, task_id
 from .work_task_evidence import git_root, local_project
@@ -630,7 +631,7 @@ class TaskStore:
                 or task.get('status') not in FINISHABLE:
             raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
         link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
-        gitlab = service_url(configuration(self.root).get('gitlab_url'))
+        gitlab = service_url(company.addresses(self.root)['gitlab_url'])
         suffix = re.fullmatch(re.escape(gitlab) + r'/[\w./-]+/-/merge_requests/([1-9]\d*)', link)
         if not suffix or (not generated and (not previous or previous.get('review_url') != link
                                or previous['task_id'] != task['id'])):
@@ -914,7 +915,7 @@ class TaskStore:
         delivery = self.delivery_for(task, day)
         manual = clean(body.get('review_url', ''), 350, '交付物链接最多 350 字。')
         if manual:
-            gitlab = service_url(configuration(self.root).get('gitlab_url'))
+            gitlab = service_url(company.addresses(self.root)['gitlab_url'])
             suffix = re.fullmatch(re.escape(gitlab) + r'/[\w./-]+/-/merge_requests/([1-9]\d*)', manual)
             if not suffix:
                 raise ValueError('交付物链接须为本人 GitLab 的合并请求地址。')
@@ -969,7 +970,8 @@ class TaskStore:
         return 1
 
     def delivery_for(self, task, day):
-        settings = configuration(self.root)
+        task = code_task(read_workspace(self.root), task)
+        settings = company.addresses(self.root)
         version = (task.get('mapping') or {}).get('version') or task.get('workspace', {}).get('branch') or ''
         repo = (task.get('mapping') or {}).get('repo', '')
         local_path = task.get('local_path', '')
@@ -985,7 +987,7 @@ class TaskStore:
             return latest_delivery(api, project, version, day,
                                    gitlab=service_url(settings.get('gitlab_url')),
                                    author=settings.get('gitlab_account'),
-                                   suffixes=settings.get('branch_suffixes', ['dev']))
+                                   suffixes=configuration(self.root).get('branch_suffixes', ['dev']))
         except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
             return None
 
@@ -1176,7 +1178,7 @@ def handle_get(handler, url, root, token, query):
     elif url.path == '/api/work-tasks/gitlab-projects':
         # Every GitLab repository the account can see, so a project binds repositories by picking
         # from a list instead of typing paths and URLs.
-        handler.send(200, gitlab_repositories(root))
+        handler.send(200, gitlab_repositories(root, refresh=query.get('refresh') == ['1']))
     elif url.path == '/api/work-tasks':
         handler.send(200, dict(TaskStore(root).state(query.get('date', [None])[0]), token=token))
     elif url.path == '/api/work-tasks/attachment':
@@ -1296,6 +1298,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     store = TaskStore(args.data_dir.expanduser().resolve())
     try:
+        snapshot = company.refresh(store.root)
+        if snapshot.locked and not snapshot.member:
+            raise ValueError('请先验证公司身份。')
         if args.command == 'generate':
             state = store.mutate('generate', {'date': args.date})
         elif args.command == 'evidence':

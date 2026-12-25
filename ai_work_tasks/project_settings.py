@@ -2,7 +2,7 @@
 
 A project may touch several *sides* (前端 / 后端). The frontend side keeps the original flat
 fields so existing data needs no migration; the backend side is a list of repositories because
-ACX-style projects ship several micro-services. ``resolve`` flattens the side the task asked for
+projects can include several microservices. ``resolve`` flattens the side the task asked for
 back into the same keys every consumer (AI prompt, hour attribution, Git inspection) already reads.
 
 Branches belong to sub projects and tasks, never to a main project: a project registers *which*
@@ -11,6 +11,10 @@ repositories exist (技术栈 / 本地目录 / GitLab), sub projects and tasks p
 import json
 import re
 from urllib.parse import urlsplit
+
+from . import company
+from .company_config import EMPLOYEES
+from .runtime import atomic, json_text
 
 SIDES = ('frontend', 'backend')
 SIDE_NAMES = {'frontend': '前端', 'backend': '后端'}
@@ -25,7 +29,7 @@ STORY = {'requirement': 24000, 'design': 8000, 'acceptance': 8000}
 REPO = {'name': 100, 'local_path': 2000, 'gitlab': 1500}
 BACKEND = {'stack': 200, 'rules': 6000}
 # One bound repository of a project. ``side`` is frontend or backend; ``path`` is the GitLab
-# project path (aui/sacp-ui) so the block can be re-connected even when the local folder moves.
+# project path (demo/shop-ui) so the block can be re-connected even when the local folder moves.
 # ``note`` replaces the old per-side 开发约定: what this repository is for, in one line.
 REPOSITORY = {'id': 64, 'side': 20, 'name': 100, 'path': 400, 'url': 1500, 'local_path': 2000,
               'branch': 180, 'note': 6000}
@@ -78,17 +82,85 @@ def normalize_repositories(raw, side_filter=None, resolve_folder=None):
     return blocks
 
 
-def read_workspace(root):
+class WorkspaceView(dict):
+    """A disposable overlay. Only explicitly personal fields can reach workspace.json."""
+
+    def __init__(self, personal, snapshot):
+        super().__init__(personal)
+        self.snapshot = snapshot
+        self.personal_role = personal.get('role') if personal.get('role') in EMPLOYEES else ''
+        self['role'] = snapshot.member.get('role', '') if snapshot.locked else self.personal_role
+        self['profiles'] = dict(personal.get('profiles', {}))
+        self.setdefault('tasks', {})
+        self.originals = {}
+        self.namespace = company.digest([snapshot.source, snapshot.user])
+        self.overlay()
+
+    def overlay(self):
+        snapshot = self.snapshot
+        profiles = self['profiles']
+        projects = snapshot.config.get('projects', [])
+        overrides = self.get('company_overrides', {}).get(self.namespace, {})
+        for source in projects:
+            ident = source['id']
+            original = self.originals.setdefault(ident, profiles.get(ident))
+            personal = original or {}
+            custom = overrides.get(ident, {})
+            project = dict.fromkeys(PROFILE, '')
+            project.update(repositories=[], release='', parent_id='', zentao_id='', start='', end='', status='')
+            project.update(source)
+            project.update(company=True, stories=custom.get('stories', personal.get('stories', [])),
+                           revision=company.digest([snapshot.version, source, custom, personal]))
+            for key in ('tool', 'model', 'ide', 'stack', 'branch'):
+                project[key] = custom.get(key) or personal.get(key) or project[key]
+            project['personal_rules'] = custom.get('rules', personal.get('rules', ''))
+            repositories = []
+            for repo in project['repositories']:
+                path = repo['path']
+                url = snapshot.source['gitlab_url'] + '/' + path
+                old = next((r for r in personal.get('repositories', [])
+                            if r.get('url') == url or (not r.get('url') and r.get('path') == path)), {})
+                folder = custom.get('folders', {}).get(path, old.get('local_path', ''))
+                repositories.append(dict(repo, name=repo.get('name') or path.rsplit('/', 1)[-1],
+                                         url=url, local_path=folder))
+            project['repositories'] = repositories
+            if not project.get('sides') and repositories and not project['parent_id']:
+                project['sides'] = [side for side in SIDES if any(r['side'] == side for r in repositories)]
+            profiles[ident] = project
+
+    def write(self, path):
+        record = dict(self, profiles=dict(self['profiles']))
+        if self.snapshot.locked:
+            record['role'] = self.personal_role
+        if record['role'] not in EMPLOYEES:
+            record['role'] = ''
+        for ident, original in self.originals.items():
+            record['profiles'].pop(ident, None)
+            if original is not None:
+                record['profiles'][ident] = original
+        if self.migrating:
+            # Preserve the exact pre-migration bytes, including unknown legacy fields.
+            backup = path.with_name('workspace.before-' + company.digest(self.raw)[:16] + '.json')
+            if not backup.exists():
+                atomic(backup, self.raw)
+        atomic(path, json_text(record))
+
+
+def read_workspace(root, snapshot=None):
     try:
-        local = json.loads((root / 'workspace.json').read_text(encoding='utf-8'))
+        raw = (root / 'workspace.json').read_bytes().decode('utf-8')
+        personal = json.loads(raw)
     except FileNotFoundError:
-        return {'role': '', 'tasks': {}, 'profiles': {}}
-    # Projects saved before repository blocks carried one flat frontend checkout and a backend list.
-    # Fold both into ``repositories`` once, so the rest of the app only reads one shape.
-    for project in local.get('profiles', {}).values():
-        if isinstance(project, dict):
+        raw, personal = '', {}
+    migrating = personal.get('role') == 'admin'
+    for project in personal.get('profiles', {}).values():
+        if isinstance(project, dict) and not project.get('repositories'):
             migrate_repositories(project)
-    return local
+            migrating = migrating or bool(project.get('repositories'))
+    result = WorkspaceView(personal, snapshot or company.current(root))
+    result.raw = raw if migrating else ''
+    result.migrating = migrating
+    return result
 
 
 def migrate_repositories(project):
@@ -174,8 +246,10 @@ def project_for(local, task):
     work = task.get('workspace', {})
     if work.get('profile_id'):
         return profiles.get(work['profile_id'], {})
-    upstream = task.get('project_id')
+    upstream = str(task.get('project_id') or '')
     candidates = [p for p in profiles.values() if upstream and p.get('zentao_id') == upstream]
+    if any(p.get('company') for p in candidates):
+        candidates = [p for p in candidates if p.get('company')]
     if not candidates:
         candidates = [p for p in profiles.values() if p['project'] == task.get('project')
                       and not (upstream and p.get('zentao_id'))]
@@ -222,6 +296,16 @@ def backend_repos(project, parent):
     # Match a sub project's row to a main-project row by GitLab path when both carry one; otherwise
     # fall back to position, which is how rows written before repository blocks were paired.
     by_path = {r.get('path'): r for r in own if r.get('path')}
+    if project.get('company'):
+        # A sparse company override is keyed by GitLab path. It must never
+        # change another repository's branch because its position differs.
+        merged = []
+        for base in parent_rows:
+            child = by_path.pop(base.get('path'), {})
+            merged.append(dict(base, local_path=child.get('local_path') or base.get('local_path', ''),
+                               branch=child.get('branch') or base.get('branch', ''),
+                               note=child.get('note') or base.get('note', '')))
+        return merged + list(by_path.values())
     rows = []
     for i, base in enumerate(parent_rows):
         chosen = by_path.get(base.get('path')) if base.get('path') else None
@@ -237,7 +321,13 @@ def resolve(local, task):
     work = task.get('workspace', {})
     project = project_for(local, task)
     story = next((s for s in project.get('stories', []) if s['id'] == work.get('story_id')), {})
-    defaults = local.get('defaults', {})
+    shared = local.snapshot.config if isinstance(local, WorkspaceView) else {}
+    defaults = dict(shared.get('defaults', {}))
+    personal = local.get('defaults', {})
+    backend_defaults = dict(defaults.get('backend', {}))
+    backend_defaults.update({k: v for k, v in personal.get('backend', {}).items() if v})
+    defaults.update({k: v for k, v in personal.items() if v})
+    defaults['backend'] = backend_defaults
     # Sub projects inherit unset fields from their main project, then personal defaults.
     parent = local['profiles'].get(project.get('parent_id'), {}) if project else {}
     values = {k: project.get(k) or parent.get(k) or defaults.get(k) or '' for k in PROFILE}
@@ -274,13 +364,23 @@ def resolve(local, task):
         # Frontend reads the first frontend block; a block's note is the side's 开发约定. A block that
         # carries neither a checkout nor a link (legacy data migrated before the folder was set) falls
         # back to the flat fields, which the dialog still keeps in step.
-        blocks = [r for r in repositories_of(project) if r.get('side') == 'frontend']
+        blocks = side_repositories(project, 'frontend')
+        if parent.get('company'):
+            inherited = side_repositories(parent, 'frontend')
+            if not blocks:
+                blocks = inherited
+            else:
+                inherited_paths = {r['path']: r['local_path'] for r in inherited}
+                blocks = [dict(r, local_path=r.get('local_path') or inherited_paths.get(r.get('path'), ''))
+                          for r in blocks]
         usable = blocks[0] if blocks and (blocks[0].get('local_path') or blocks[0].get('url')) else {}
         if usable:
             values['local_path'] = usable.get('local_path') or ''
             values['gitlab'] = usable.get('url') or ''
             if usable.get('note'):
                 values['rules'] = usable['note']
+        if blocks and project.get('company'):
+            values['branch'] = project.get('branch') or usable.get('branch') or values['branch']
         if blocks:
             values['repo_name'] = blocks[0].get('name') or ''
     # Company-wide stacks: when nothing was configured anywhere, state the standard one instead of
@@ -293,10 +393,20 @@ def resolve(local, task):
         values['local_path'] = ''
         overrides['branch'] = task['mapping'].get('version', '')
     values.update(overrides)
+    if shared:
+        rules = [shared.get('rules')]
+        for scope in (parent, project):
+            if scope.get('company'):
+                rules.append(scope.get('rules'))
+                if side == 'backend':
+                    rules.append(scope.get('backend', {}).get('rules'))
+                rules.append(scope.get('personal_rules'))
+        rules += [(repo if side == 'backend' else usable).get('note'), values['rules']]
+        values['rules'] = '\n'.join(dict.fromkeys(r for r in rules if r))
     values.update(profile_id=project.get('id', ''), story_id=story.get('id', ''),
                   story=story.get('title') or task.get('story', ''), overrides=overrides,
                   side=side, sides=sides, repo_index=repo_index,
-                  repos=repos if side == 'backend' else side_repos(project, side),
+                  repos=repos if side == 'backend' else blocks or side_repos(project, side),
                   repositories=repositories_of(project))
     if project and str(task['id']).startswith('local-'):
         values['project'] = project['project']
@@ -306,5 +416,7 @@ def resolve(local, task):
 def code_task(local, task):
     """Read-only view for daily hours. Keep inherited fields out of the task file."""
     values = resolve(local, task)
-    return dict(task, local_path=values['local_path'],
-                workspace=dict(task.get('workspace', {}), branch=values['branch']))
+    workspace = dict(task.get('workspace', {}), branch=values['branch'])
+    if isinstance(local, WorkspaceView) and local.snapshot.member:
+        workspace.update({key: values[key] for key in ('profile_id', 'gitlab', 'stack', 'rules', 'tool', 'model')})
+    return dict(task, local_path=values['local_path'], workspace=workspace)
