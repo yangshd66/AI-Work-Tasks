@@ -59,6 +59,7 @@ const icons = {
   pen:'m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1ZM14 6l4 4',
   test:'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 14l3 3 5-6',
   trash:'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7',
+  edit:'M4 20h4l10-10a2.1 2.1 0 0 0-4-4L4 16v4ZM13 7l4 4',
   external:'M14 4h6v6m0-6-9 9M10 5H4v15h15v-6',
   branch:'M6 4v12m12-6v1q0 6-10 7M8 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM21 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
   file:'m17 8-8 8a2 2 0 0 1-3-3l9-9a4 4 0 0 1 6 6L11 20a6 6 0 0 1-9-8l9-9',
@@ -96,6 +97,94 @@ const area = (name, label, value, placeholder, rows=3, max=8000) =>
   `<label>${label}<textarea name="${name}" rows="${rows}" maxlength="${max}" placeholder="${h(placeholder)}">${h(value)}</textarea></label>`;
 const select = (name, label, items, selected) =>
   `<label>${label}<select name="${name}">${options(items, selected)}</select></label>`;
+/* Searchable select: a text box over a native <select>. The <select> keeps the real value (so form
+   posts and ``form.elements.x.value`` are unchanged); the text box filters its options as you type.
+   ``items`` is [[value, text, group?], ...]. Used wherever the list is long (projects, repositories). */
+function searchSelect(name, label, items, selected, placeholder = '输入以搜索…', attrs = '') {
+  // Group rows by their optional third element, keeping the order they were given in.
+  const groups = [];
+  for (const [value, text, group = ''] of items) {
+    let bucket = groups.find(([key]) => key === group);
+    if (!bucket) groups.push(bucket = [group, []]);
+    bucket[1].push([value, text]);
+  }
+  const current = items.find(([value]) => value === selected);
+  return `<label class="ss">${label}
+    <span class="ss-wrap" data-ss="${h(name)}" ${attrs}>
+      <input class="ss-input" type="text" autocomplete="off" role="combobox" aria-expanded="false"
+        placeholder="${h(placeholder)}" value="${h(current?.[1] ?? '')}">
+      ${icon('chevron')}
+      <select name="${name}" class="ss-select" tabindex="-1" aria-hidden="true">${groups.map(([group, rows]) =>
+        group ? `<optgroup label="${h(group)}">${options(Object.fromEntries(rows), selected)}</optgroup>`
+          : options(Object.fromEntries(rows), selected)).join('')}</select>
+      <ul class="ss-list" role="listbox" hidden></ul>
+    </span></label>`;
+}
+/* Wire up every search select inside ``root``. Safe to call again after a re-render. */
+function wireSearchSelects(root = document) {
+  root.querySelectorAll('.ss-wrap:not([data-ss-ready])').forEach(wrap => {
+    wrap.dataset.ssReady = '1';
+    const input = $('.ss-input', wrap), pick = $('.ss-select', wrap), list = $('.ss-list', wrap);
+    let active = -1;
+    const rows = () => [...pick.options].map(o => {
+      const group = o.parentElement?.tagName === 'OPTGROUP' ? o.parentElement.label + ' · ' : '';
+      return [o.value, group + o.textContent, o.textContent, group];
+    });
+    const close = () => { list.hidden = true; wrap.classList.remove('is-open'); input.setAttribute('aria-expanded', 'false'); active = -1; };
+    const show = (query = '') => {
+      const words = query.toLowerCase().trim().split(/\s+/);
+      const all = rows();
+      const matched = (words[0] ? all.filter(([, text]) => words.every(w => text.toLowerCase().includes(w))) : all).slice(0, 80);
+      list.replaceChildren(...matched.map(([value, , text, group], i) => {
+        const li = document.createElement('li');
+        li.id = `${wrap.dataset.ss}-${i}`; li.setAttribute('role', 'option');
+        li.dataset.value = value;
+        li.innerHTML = `<span>${h(text)}</span>${group ? `<small>${h(group)}</small>` : ''}`;
+        li.className = value === pick.value ? 'current' : '';
+        return li;
+      }));
+      list.hidden = !matched.length;
+      wrap.classList.toggle('is-open', !list.hidden);
+      input.setAttribute('aria-expanded', String(!list.hidden));
+    };
+    const choose = value => {
+      pick.value = value;
+      const option = [...pick.options].find(o => o.value === value);
+      input.value = option?.textContent ?? '';
+      close();
+      pick.dispatchEvent(new Event('input', {bubbles: true}));
+      pick.dispatchEvent(new Event('change', {bubbles: true}));
+      // A picker may name an action to run after a choice (e.g. filling in the repository block).
+      if (wrap.dataset.action) dispatch(wrap);
+    };
+    input.addEventListener('focus', () => show(''));
+    input.addEventListener('input', () => show(input.value));
+    input.addEventListener('blur', () => setTimeout(close, 120));
+    input.addEventListener('keydown', event => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (list.hidden) show(input.value);
+        const items = [...list.children];
+        if (!items.length) return;
+        active = event.key === 'ArrowDown' ? (active + 1) % items.length : (active - 1 + items.length) % items.length;
+        items.forEach((li, i) => li.classList.toggle('active', i === active));
+        items[active].scrollIntoView({block: 'nearest'});
+      } else if (event.key === 'Enter' && !list.hidden) {
+        event.preventDefault();
+        const li = list.children[active] || list.children[0];
+        if (li) choose(li.dataset.value);
+      } else if (event.key === 'Escape') close();
+    });
+    list.addEventListener('mousedown', event => event.preventDefault());
+    list.addEventListener('click', event => {
+      const li = event.target.closest('li[data-value]');
+      if (li) choose(li.dataset.value);
+    });
+    // Keep the text box in sync when something else changes the <select> (e.g. project switched).
+    new MutationObserver(() => { const o = [...pick.options].find(o => o.value === pick.value); if (o && document.activeElement !== input) input.value = o.textContent; })
+      .observe(pick, {attributes: true, childList: true, subtree: true});
+  });
+}
 function external(url, label) {
   if (!/^https?:\/\/[^\s]+$/i.test(url || '')) return '';
   return `<a class="external" href="${h(url)}" target="_blank" rel="noreferrer noopener">${h(label)}${icon('external')}</a>`;
@@ -347,6 +436,7 @@ function pop(title, body, actions, type='', wide=false) {
   modal.innerHTML = `<header><h2 id="dialog-title">${h(title)}</h2>${mini('close','关闭','close')}</header>
     <form id="dialog-body">${body}</form><footer><div class="warning" role="alert"></div><div class="actions">${actions}</div></footer>`;
   modalDirty = false;
+  wireSearchSelects(modal);
   if (!modal.open) modal.showModal();
 }
 function closeModal(force=false) {
@@ -1437,6 +1527,7 @@ function renderTask(keepPosition=false) {
     </section>
     <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
+  wireSearchSelects(detail);
   updateContext();
   if (editing) {
     $('[name=name]')?.focus();
@@ -2513,6 +2604,8 @@ document.addEventListener('input',event=>{
     return;
   }
   if (el.id==='files') return;
+  // Typing into a searchable select is only a search; the form is dirty once a value is chosen.
+  if (el.classList.contains('ss-input')) return;
   if (el.closest('#dialog-body')) modalDirty=true;
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
@@ -2527,7 +2620,8 @@ document.addEventListener('input',event=>{
     // Toggling a side shows or hides its configuration block in the project dialog.
     const form = el.form;
     const chosen = [...form.querySelectorAll('[name=sides]:checked')].map(box => box.value);
-    form.querySelectorAll('[data-side]').forEach(block => block.hidden = !chosen.includes(block.dataset.side));
+    // Only the two side sections toggle; repository tiles and the editor also carry data-side.
+    [...form.children].filter(block => block.dataset?.side).forEach(block => block.hidden = !chosen.includes(block.dataset.side));
     let warn = $('.side-warning', form);
     if (!chosen.length) {
       warn ||= form.querySelector('.side-checks').insertAdjacentElement('afterend', Object.assign(document.createElement('p'), {className:'hint side-warning'}));
@@ -2573,12 +2667,6 @@ document.addEventListener('change',e=>{
   if (e.target.matches && e.target.matches('select[data-action="competence-project"]')) {
     competenceProject = e.target.value;
     if (page === 'competence') showCompetence();
-  }
-  // A select that carries a data-action (e.g. picking a GitLab repository for a repository block)
-  // acts on change rather than on click; these are pure DOM edits, so they bypass `guarded`,
-  // which would disable the control and mark the form inert.
-  if (e.target.matches && e.target.tagName === 'SELECT' && e.target.dataset.action === 'repo-block-pick') {
-    projectAction('repo-block-pick', e.target.dataset.id || '', e.target);
   }
 });
 const taskDrawer = $('#task-drawer');

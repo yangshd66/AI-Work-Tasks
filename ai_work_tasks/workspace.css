@@ -221,6 +221,20 @@ input.user-invalid,select.user-invalid,textarea.user-invalid { border-color:var(
 .field-error { color:var(--danger); font-size:var(--fs-caption); margin:0 }
 input[type=checkbox] { width:15px; height:15px; flex-shrink:0; accent-color:var(--green); margin:0 }
 .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+/* Searchable select: the text box is what you see; the native <select> is the value the form posts. */
+.ss-wrap { position:relative; display:block }
+.ss-input { padding-right:34px }
+.ss-wrap > .icon { position:absolute; right:12px; top:50%; width:14px; height:14px; transform:translateY(-50%) rotate(90deg); pointer-events:none; color:var(--muted) }
+.ss-wrap.is-open > .icon { transform:translateY(-50%) rotate(-90deg) }
+.ss-select { position:absolute; inset:0; width:100%; height:100%; opacity:0; pointer-events:none }
+.ss-list { position:absolute; z-index:40; left:0; right:0; top:calc(100% + 4px); max-height:260px; overflow:auto; margin:0; padding:4px;
+  list-style:none; background:var(--card); border:1px solid var(--line-strong); border-radius:var(--r-md); box-shadow:var(--shadow-pop) }
+.ss-list li { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 10px; border-radius:var(--r-sm); cursor:pointer; font-size:var(--fs-sub); white-space:nowrap }
+.ss-list li span { overflow:hidden; text-overflow:ellipsis }
+.ss-list li small { color:var(--muted); font-size:var(--fs-caption); flex:none }
+.ss-list li:hover, .ss-list li.active { background:var(--tint); color:var(--accent) }
+.ss-list li.current { font-weight:600; color:var(--accent) }
+.ss-list li:empty { display:none }
 .inline label,.inline textarea,.inline input { flex:1 }
 .folder-field { position:relative }
 .folder-field input { padding-right:40px }
@@ -369,10 +383,10 @@ dialog footer .actions { margin-left:auto }
 /* 项目「涉及端」：勾选芯片 + 分端配置块 + 后端仓库卡片 */
 #dialog-body h4 { margin:14px 0 0; font-size:13px; font-weight:600; color:var(--muted); text-transform:none; letter-spacing:0 }
 #dialog-body h4:first-of-type { margin-top:6px }
-#dialog-body [data-side] { display:grid; gap:8px; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
-#dialog-body [data-side][hidden] { display:none }
+#dialog-body > [data-side] { display:grid; gap:8px; padding:10px 12px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+#dialog-body > [data-side][hidden] { display:none }
 #dialog-body h4:not(:first-of-type) { padding-top:12px; border-top:1px solid var(--line) }
-#dialog-body [data-side] h4, .sub-branches h4, .settings h4 { margin:0; padding:0; border:0; color:var(--ink) }
+#dialog-body > [data-side] h4, .sub-branches h4, .settings h4 { margin:0; padding:0; border:0; color:var(--ink) }
 /* 项目设置抽屉：右侧宽面板，摘要 + 单端编辑 */
 dialog.drawer { width:min(960px,96vw); height:100%; max-height:100%; margin:0 0 0 auto; border:0; border-left:1px solid var(--line); border-radius:0;
   box-shadow:-12px 0 40px #00000022; animation:drawer-in var(--t-view) ease-out }
@@ -381,7 +395,9 @@ dialog.drawer footer { border-top:1px solid var(--line); background:var(--card);
 /* 抽屉里的分端块：各自是独立卡片，之间留出明确间距；标题不再画分割线（旧扁平布局遗留） */
 dialog.drawer #dialog-body h4:not(:first-of-type) { padding-top:0; border-top:0 }
 dialog.drawer #dialog-body h4 { margin:0; font-size:var(--fs-body); color:var(--ink) }
-dialog.drawer #dialog-body [data-side] { padding:16px 20px 18px; gap:14px; border-radius:var(--r-lg); background:var(--card); border:1px solid var(--line) }
+/* Only the two side sections (前端仓库 / 后端仓库) are cards; the repository tiles and the editor
+   inside them also carry data-side and must keep their own layout. */
+dialog.drawer #dialog-body > [data-side] { padding:16px 20px 18px; gap:14px; border-radius:var(--r-lg); background:var(--card); border:1px solid var(--line) }
 /* 通用配置：标题 + 两列表单，与分端卡同样的上下留白 */
 .cfg-section { display:grid; gap:12px; padding:4px 2px 0 }
 .cfg-section .grid { gap:14px 18px }
@@ -411,23 +427,31 @@ dialog.drawer #dialog-body [data-side] { padding:16px 20px 18px; gap:14px; borde
 .repo-card .external { font-size:var(--fs-caption) }
 .repo-add { display:inline-flex; align-items:center; gap:4px; padding:7px 12px; border:1px dashed var(--line-strong); border-radius:var(--r-md); background:none; color:var(--ink-2); font-size:var(--fs-sub); min-height:0 }
 .repo-add .icon { width:14px; height:14px }
-/* Repository blocks: one tile per bound repository. The name is the whole label; hover reveals the
-   local folder and the GitLab link (see the title attribute). A short note sits under the name. */
-.repo-blocks { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px }
-.repo-block { position:relative; display:flex; flex-direction:column; justify-content:center; gap:3px; min-width:150px; max-width:260px;
-  min-height:64px; padding:10px 34px 10px 14px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card);
-  text-align:left; cursor:pointer; transition:border-color .15s, box-shadow .15s }
-.repo-block:hover, .repo-block:focus-visible { border-color:var(--accent); box-shadow:var(--shadow-card); outline:none }
-.repo-block strong { font-size:var(--fs-body); font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.repo-block small { font-size:var(--fs-caption); color:var(--muted); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden }
-.repo-block-tools { position:absolute; top:6px; right:6px; opacity:0; transition:opacity .15s }
-.repo-block:hover .repo-block-tools, .repo-block:focus-within .repo-block-tools { opacity:1 }
-.repo-block.add { align-items:center; flex-direction:row; gap:6px; min-height:64px; border-style:dashed; color:var(--ink-2);
+/* Repository blocks: one compact tile per bound repository. Name first, an optional one-line note after;
+   hover reveals the local folder and the GitLab link (see the title attribute). Edit / remove are small
+   icon buttons at the right edge, always visible so the tile does not have to be tall to host them. */
+.repo-blocks { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px }
+.repo-block { position:relative; display:inline-flex; align-items:center; gap:2px; min-width:0; max-width:320px;
+  min-height:38px; padding:3px 4px 3px 0; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card);
+  transition:border-color .15s, box-shadow .15s }
+.repo-block:hover, .repo-block:focus-within { border-color:var(--accent); box-shadow:var(--shadow-card) }
+.repo-block-main { display:flex; align-items:baseline; gap:8px; min-width:0; min-height:30px; padding:4px 6px 4px 12px;
+  border:0; background:none; text-align:left; cursor:pointer; color:inherit; font:inherit }
+.repo-block-main:hover { background:none; color:inherit }
+.repo-block-main strong { font-size:var(--fs-sub); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:220px }
+.repo-block-main small { font-size:var(--fs-caption); color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:160px }
+.repo-block-tools { display:inline-flex; align-items:center; gap:0; flex:none }
+.repo-block-tools .mini { width:26px; min-height:26px; padding:3px }
+.repo-block-tools .mini .icon { width:14px; height:14px }
+.repo-block.add { gap:4px; min-height:38px; padding:0 12px; border-style:dashed; color:var(--ink-2);
   background:none; font-size:var(--fs-sub) }
 .repo-block.add:hover { color:var(--accent); border-color:var(--accent) }
-.repo-block.add .icon { width:15px; height:15px }
-.repo-editor { margin-top:12px; padding:14px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
-.repo-editor .grid { gap:12px 16px }
+.repo-block.add .icon { width:14px; height:14px }
+.repo-editor { margin-top:10px; padding:12px 14px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+.repo-editor .grid { gap:10px 16px }
+.repo-editor-foot { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:10px 14px }
+.repo-editor-foot .actions { display:flex; gap:8px }
+.repo-editor-foot button { min-height:34px }
 .side-edit-foot { display:flex; align-items:center; justify-content:flex-end; gap:10px; padding-top:4px; flex-wrap:wrap }
 .side-edit-foot button { min-height:32px }
 /* 涉及端：the two ticks sit in a row, the hint runs underneath and lines up with the ticks. */

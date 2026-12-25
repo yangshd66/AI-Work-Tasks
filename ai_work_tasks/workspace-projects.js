@@ -85,37 +85,42 @@ function repositoryBlocks(p, side, {editable = true} = {}) {
   const blocks = (p.repositories || []).filter(r => r.side === side);
   const add = editable ? `<button type="button" class="repo-block add" data-action="repo-block-add" data-side="${side}">
       ${icon('plus')}<span>添加${SIDE_NAMES[side]}仓库</span></button>` : '';
-  return blocks.map(b => `<div class="repo-block" data-action="repo-block-edit" data-id="${h(b.id)}" data-side="${side}"
-      tabindex="0" role="button" title="${h(blockTitle(b))}">
-      <strong>${h(b.name || '仓库')}</strong>
-      ${b.note ? `<small>${h(b.note)}</small>` : ''}
-      <span class="repo-block-tools">${mini('repo-block-remove', '移除仓库', 'trash', `data-id="${h(b.id)}" data-side="${side}" data-stop="1"`)}</span>
+  // Edit and remove are two small icon buttons inside the tile; clicking the name also opens the editor.
+  return blocks.map(b => `<div class="repo-block" data-id="${h(b.id)}" data-side="${side}" title="${h(blockTitle(b))}">
+      <button type="button" class="repo-block-main" data-action="repo-block-edit" data-id="${h(b.id)}" data-side="${side}">
+        <strong>${h(b.name || '仓库')}</strong>${b.note ? `<small>${h(b.note)}</small>` : ''}</button>
+      <span class="repo-block-tools">
+        ${mini('repo-block-edit', '编辑', 'edit', `data-id="${h(b.id)}" data-side="${side}"`)}
+        ${mini('repo-block-remove', '移除', 'trash', `data-id="${h(b.id)}" data-side="${side}"`)}</span>
     </div>`).join('') + add;
 }
 function blockTitle(b) {
   return [b.local_path || '未关联本地目录', b.url || '未关联 GitLab', b.branch ? '分支 ' + b.branch : ''].filter(Boolean).join('\n');
 }
-function blockOptions(side, current) {
+function blockPickItems(side, current) {
   const projects = gitlabProjects?.projects || [];
   const usable = projects.filter(p => p.local_path || p.path);
-  return `<option value="">选择 GitLab 仓库…</option>` + usable.map(p => {
+  return [['', '选择 GitLab 仓库…'], ...usable.map(p => {
     const value = JSON.stringify({path: p.path, url: p.url, local_path: p.local_path, name: p.name});
-    return `<option value="${h(value)}" ${p.path === current?.path ? 'selected' : ''}>${h(p.name)} · ${h(p.path)}${p.local_path ? ' ✓ 本机' : ''}</option>`;
-  }).join('');
+    return [value, `${p.name} · ${p.path}${p.local_path ? ' ✓ 本机' : ''}`];
+  })];
 }
 function blockEditor(b = {}, side = 'frontend') {
+  const current = gitlabProjects?.projects?.find(p => p.path === b.path);
+  const pickValue = current ? JSON.stringify({path: current.path, url: current.url, local_path: current.local_path, name: current.name}) : '';
   return `<div class="repo-editor stack small-gap" data-side="${side}">
     <div class="grid">
-      <label>GitLab 仓库<select name="block_pick" data-action="repo-block-pick">${blockOptions(side, b)}</select></label>
+      ${searchSelect('block_pick', 'GitLab 仓库', blockPickItems(side, b), pickValue, '选择或搜索 GitLab 仓库…', 'data-action="repo-block-pick"')}
       <label>仓库名称<input name="block_name" value="${h(b.name || '')}" placeholder="如 sacp-ui" maxlength="100"></label>
     </div>
     <div class="grid">
       <label>本地目录${folderField('block_local_path', '', b.local_path || '', '选择 Git 仓库或项目子目录')}</label>
       <label>GitLab 链接<input name="block_url" value="${h(b.url || '')}" placeholder="https://…" maxlength="1500"></label>
     </div>
-    <label>备注<input name="block_note" value="${h(b.note || '')}" placeholder="这个仓库负责什么，例如：sacp 主要是智算一体化的分支" maxlength="6000"></label>
-    <div class="between"><small class="hint">名称会显示在项目卡片上；hover 可查看本地目录和 GitLab 地址。</small>
-      <span class="actions">${button('repo-block-cancel', '取消', '', 'quiet')}${button('repo-block-save', '保存仓库', 'check', 'primary small')}</span></div>
+    <div class="repo-editor-foot">
+      <label>备注<input name="block_note" value="${h(b.note || '')}" placeholder="这个仓库负责什么" maxlength="6000"></label>
+      <span class="actions">${button('repo-block-cancel', '取消', '', 'quiet small')}${button('repo-block-save', '保存', 'check', 'primary small')}</span>
+    </div>
   </div>`;
 }
 function backendSummary(backend, base) {
@@ -152,17 +157,16 @@ function refreshSideSummary(side) {
    instead of hiding behind an 「编辑」 button. */
 function projectConfiguration(p, base) {
   const sides = sidesOf(p);
-  // 涉及端 is its own field; 通用配置 and each side's blocks are siblings of the dialog body so
-  // the drawer's 22px rhythm (not the 7px label gap) separates them.
-  return `<div class="field"><span class="label">涉及端</span>
-      <div class="checks side-checks">${Object.entries(SIDE_NAMES).map(([id, name]) =>
-        `<label class="tick"><input type="checkbox" name="sides" value="${id}" ${sides.includes(id) ? 'checked' : ''}>${name}</label>`).join('')}
-      <small class="hint">勾选哪一端，就为哪一端绑定代码仓库；任务里按端选用。</small></div></div>
-    <section class="cfg-section"><h4>通用配置</h4>
+  // 通用配置 first (tool / model / IDE), then 涉及端 and the repository blocks it unlocks.
+  return `<section class="cfg-section"><h4>通用配置</h4>
     <div class="grid">${select('tool', '本地 AI 工具', toolChoices(base.tool || defaultTool()), p.tool || '')}
       ${input('model', '模型', p.model, base.model || '使用工具默认模型', 'maxlength="100"')}
       ${input('ide', '开发软件', p.ide, base.ide || 'WebStorm、IDEA…', 'maxlength="100"')}
       ${input('release', '项目版本', p.release, base.release || '可选', 'maxlength="100"')}</div></section>
+    <div class="field"><span class="label">涉及端</span>
+      <div class="checks side-checks">${Object.entries(SIDE_NAMES).map(([id, name]) =>
+        `<label class="tick"><input type="checkbox" name="sides" value="${id}" ${sides.includes(id) ? 'checked' : ''}>${name}</label>`).join('')}
+      <small class="hint">勾选哪一端，就为哪一端绑定代码仓库；任务里按端选用。</small></div></div>
     <div data-side="frontend" ${sides.includes('frontend') ? '' : 'hidden'}>
       <div class="side-head"><h4>前端仓库</h4><small class="hint">项目绑定的前端代码仓库，可多个</small></div>
       <div class="repo-blocks" data-blocks="frontend">${repositoryBlocks(p, 'frontend')}</div>
@@ -566,7 +570,7 @@ function editProfile(id, source={}) {
       const sidesBox = $('.side-checks', form);
       sidesBox?.addEventListener('change', () => {
         const chosen = [...sidesBox.querySelectorAll(':checked')].map(el => el.value);
-        form.querySelectorAll('[data-side]').forEach(block => { block.hidden = !chosen.includes(block.dataset.side); });
+        form.querySelectorAll(':scope > [data-side]').forEach(block => { block.hidden = !chosen.includes(block.dataset.side); });
       });
     }
     loadGitlabProjects().then(() => {
@@ -714,6 +718,7 @@ async function projectAction(action,id,el) {
     const block = action === 'repo-block-edit' ? blocks.find(b => b.id === id) : {side};
     form.querySelectorAll('.repo-editor').forEach(editor => editor.remove());
     slot.innerHTML = blockEditor(block || {side}, side);
+    wireSearchSelects(slot);
     // Remember which block is being edited so saving replaces it instead of adding a duplicate.
     const editor = $('.repo-editor', slot);
     if (editor && block?.id) {
@@ -729,7 +734,7 @@ async function projectAction(action,id,el) {
   }
   if (action === 'repo-block-pick') {
     // Choosing a GitLab repository fills name, link and local folder in one go.
-    const pick = el.value;
+    const pick = $('.ss-select', el)?.value || '';
     if (!pick) return;
     let chosen;
     try { chosen = JSON.parse(pick); } catch { return; }
@@ -984,9 +989,9 @@ function taskIdentity(t) {
     </div>
     ${t.week?'':`<div class="grid">${input('name','任务名称',t.name,'本周要完成什么？','maxlength="500"')+
       input('task_week','所属周（任选一天）',t.task_week || state.week,'','type="date"')}</div>`}
-    <div class="grid"><label>所属项目<select name="profile_id">
-        <option value="">${h(loose || (t.week?'自动匹配':'不关联项目'))}</option>
-        ${groups.filter(([,items])=>items.length).map(([label,items])=>`<optgroup label="${h(label)}">${options(choiceMap(items,projectLabel),t.profile_id)}</optgroup>`).join('')}</select></label>
+    <div class="grid">${searchSelect('profile_id', '所属项目', [['', loose || (t.week?'自动匹配':'不关联项目')],
+        ...groups.filter(([,items])=>items.length).flatMap(([label,items]) => Object.entries(choiceMap(items,projectLabel)).map(([value, text]) => [value, text, label]))],
+        t.profile_id, '选择或搜索项目…')}
       ${select('story_id','关联需求',{'':t.week&& !t.story_id ? t.story || '未关联':'可选',...choiceMap(project?.stories || [],s=>s.title)},t.story_id)}</div>
       <div id="inherited-story"></div></div>`;
 }
