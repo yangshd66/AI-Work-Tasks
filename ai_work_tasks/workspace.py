@@ -11,7 +11,7 @@ from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes,
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
-                               sides_of, side_repos)
+                               sides_of, side_repos, normalize_repositories)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, Rejected as BugRejected
 
@@ -219,6 +219,11 @@ class Workspace:
         # ``bug_step_done`` = number of steps already completed (the current step's index).
         item.update(self.summary(local, key, week, task))
         item.update(resolve(local, task))
+        # Schedule: the ZenTao window (estStarted / deadline) unless the user set a local view.
+        item['zentao_start'] = (task.get('start') or '')[:10]
+        item['zentao_end'] = (task.get('deadline') or '')[:10]
+        item['start'] = work.get('start') or item['zentao_start']
+        item['end'] = work.get('end') or item['zentao_end']
         item['skills'] = {**local.get('defaults', {}).get('skills', {}), **item['skills']}
         if work.get('git_source') and work['git_source'] != self.git_source(item):
             item.pop('baseline', None)
@@ -406,6 +411,14 @@ class Workspace:
             fields['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, ids)]
         fields['profile_id'] = field(body, 'profile_id', 64) if 'profile_id' in body else item['profile_id']
         fields['story_id'] = field(body, 'story_id', 64)
+        # Scheduled window. ZenTao carries its own; a value stored here is the local view the user wants to see.
+        for key in ('start', 'end'):
+            value = field(body, key, 10) if key in body else task.get('workspace', {}).get(key, '')
+            if value and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+                raise ValueError('请检查开始或结束日期。')
+            fields[key] = value
+        if fields['start'] and fields['end'] and fields['start'] > fields['end']:
+            raise ValueError('结束日期不能早于开始日期。')
         project = local['profiles'].get(fields['profile_id'], {})
         if fields['profile_id'] and not project:
             raise ValueError('项目已被移除，请重新选择。')
@@ -797,10 +810,33 @@ class Workspace:
                 backend = backend_profile(body['backend']) if 'backend' in body else (old.get('backend') or {})
             if 'sides' in body and 'backend' not in chosen:
                 backend = {}
+            # Repository blocks are the new source of truth. A project that posts a non-empty list
+            # stores it and keeps the flat frontend fields in step. An empty list together with a flat
+            # checkout means an older client posted the flat form (the profile always carries the key),
+            # so the checkout is folded into a block instead of being discarded.
+            repositories = old.get('repositories') or []
+            posted = body.get('repositories')
+            if isinstance(posted, list) and (posted or not (values['local_path'] or values['gitlab'])):
+                repositories = normalize_repositories(posted, chosen, local_project)
+                front = next((r for r in repositories if r['side'] == 'frontend'), {})
+                values.update(local_path=front.get('local_path', ''), gitlab=front.get('url', ''),
+                              rules=front.get('note', ''))
+            elif values['local_path'] or values['gitlab']:
+                front = next((r for r in repositories if r['side'] == 'frontend'), None)
+                if front is None:
+                    repositories = list(repositories) + [{'id': 'fe-' + (ident or serial()), 'side': 'frontend',
+                                                          'name': project, 'path': '', 'url': values['gitlab'],
+                                                          'local_path': values['local_path'], 'branch': '',
+                                                          'note': values['rules']}]
+                else:
+                    front.update(local_path=values['local_path'] or front.get('local_path', ''),
+                                 url=values['gitlab'] or front.get('url', ''),
+                                 note=values['rules'] if values['rules'] else front.get('note', ''))
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
-                                   status=old.get('status', ''), sides=chosen, backend=backend)
+                                   status=old.get('status', ''), sides=chosen, backend=backend,
+                                   repositories=repositories)
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':

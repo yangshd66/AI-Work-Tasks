@@ -411,6 +411,55 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.call('detail', key='zt-80')['task']['branch'], 'dev')
         self.assertNotIn('local_path', self.ws.store.task_for(self.ws.store.read(), now().date(), '80'))
 
+    def test_task_schedule_comes_from_zentao_until_overridden_locally(self):
+        data = {}
+        week = self.ws.store.week(data, now().date())
+        week['tasks']['81'] = dict(id='81', name='排期任务', project='平台', project_id='42', active=True,
+                                  start='2026-12-21 09:00:00', deadline='2026-12-27 18:00:00')
+        self.ws.store.write(data)
+        # ZenTao's estStarted / deadline are the default window; nothing is stored locally yet.
+        task = self.call('detail', key='zt-81')['task']
+        self.assertEqual((task['start'], task['end']), ('2026-12-21', '2026-12-27'))
+        self.assertEqual((task['zentao_start'], task['zentao_end']), ('2026-12-21', '2026-12-27'))
+        self.assertNotIn('start', self.ws.store.task_for(self.ws.store.read(), now().date(), '81').get('workspace', {}))
+        # A local view wins once saved; the ZenTao dates stay available for 从禅道获取.
+        task = self.call('save', task, start='2026-12-23', end='2026-12-25')['task']
+        self.assertEqual((task['start'], task['end']), ('2026-12-23', '2026-12-25'))
+        self.assertEqual((task['zentao_start'], task['zentao_end']), ('2026-12-21', '2026-12-27'))
+        # Dates must be well-formed and in order.
+        with self.assertRaisesRegex(ValueError, '日期'):
+            self.call('save', task, start='2026/12/23')
+        with self.assertRaisesRegex(ValueError, '早于'):
+            self.call('save', task, start='2026-12-26', end='2026-12-24')
+
+    def test_gitlab_repository_list_reports_missing_credentials_instead_of_failing(self):
+        from ai_work_tasks.work_task_plan import gitlab_repositories
+        # No token anywhere: the endpoint must answer with a hint, not drop the connection.
+        with patch('ai_work_tasks.work_task_plan.gitlab_api', return_value=None):
+            result = gitlab_repositories(self.root, refresh=True)
+        self.assertEqual(result['projects'], [])
+        self.assertIn('GitLab', result['warnings'][0])
+
+    def test_gitlab_repository_list_merges_local_checkouts(self):
+        from ai_work_tasks.work_task_plan import gitlab_repositories
+        (self.root / 'client-repo').mkdir()
+        rows = [{'id': 1, 'name': 'sacp-ui', 'path_with_namespace': 'aui/sacp-ui', 'web_url': 'http://gl/aui/sacp-ui',
+                 'default_branch': 'master'},
+                {'id': 2, 'name': 'other', 'path_with_namespace': 'x/other', 'web_url': 'http://gl/x/other'}]
+
+        def api(path):
+            if path == 'user':
+                return {'username': 'yangshd'}
+            return rows if path.startswith('projects') else []
+        with patch('ai_work_tasks.work_task_plan.gitlab_api', return_value=api), \
+                patch('ai_work_tasks.work_task_plan.local_checkouts', return_value={'aui/sacp-ui': '/code/sacp-ui'}):
+            result = gitlab_repositories(self.root, refresh=True)
+        self.assertEqual(result['account'], 'yangshd')
+        # Repositories with a local checkout sort first so they are quick to pick.
+        self.assertEqual([p['path'] for p in result['projects']], ['aui/sacp-ui', 'x/other'])
+        self.assertEqual(result['projects'][0]['local_path'], '/code/sacp-ui')
+        self.assertEqual(result['projects'][1]['local_path'], '')
+
     def test_project_sides_split_frontend_and_backend_configuration(self):
         # Legacy projects have no ``sides``: they count as frontend-only and keep working.
         legacy = self.call('profile-save', project='旧项目', stack='Vue')['id']

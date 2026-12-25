@@ -2006,6 +2006,15 @@ async function taskAction(action,id,b) {
     case 'cancel-new': if (leave()) await navigate('tasks'); break;
     case 'detail': if ((!task || id!==task.key || dirty) && leave()) await openTask(id); break;
     case 'tab': switchTab(id); break;
+    case 'schedule-zentao': {
+      // Copy the ZenTao schedule (estStarted / deadline) into the local start / end fields.
+      if (!task?.zentao_start && !task?.zentao_end) return notice('禅道里没有填写排期。', true);
+      const form = $('#task-form');
+      if (form?.elements.start) form.elements.start.value = task.zentao_start || '';
+      if (form?.elements.end) form.elements.end.value = task.zentao_end || '';
+      markDirty(true);
+      break;
+    }
     case 'drawer-save': await saveIfNeeded(true); break;
     case 'drawer-close': closeTaskDrawer(); break;
     case 'config': openTaskDrawer('config'); break;
@@ -2373,7 +2382,9 @@ async function dispatch(b) {
     case 'task-create': case 'zentao-create':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
-      await projectAction(action,id); break;
+    case 'repo-block-add': case 'repo-block-edit': case 'repo-block-cancel': case 'repo-block-pick':
+    case 'repo-block-save': case 'repo-block-remove': case 'gitlab-refresh':
+      await projectAction(action,id,b); break;
     case 'skill-scope': scope=id || ''; showSkills(); break;
     case 'skill': editSkill(id); break;
     case 'refresh-skills': await readLibrary(); showSkills(); break;
@@ -2562,6 +2573,12 @@ document.addEventListener('change',e=>{
   if (e.target.matches && e.target.matches('select[data-action="competence-project"]')) {
     competenceProject = e.target.value;
     if (page === 'competence') showCompetence();
+  }
+  // A select that carries a data-action (e.g. picking a GitLab repository for a repository block)
+  // acts on change rather than on click; these are pure DOM edits, so they bypass `guarded`,
+  // which would disable the control and mark the form inert.
+  if (e.target.matches && e.target.tagName === 'SELECT' && e.target.dataset.action === 'repo-block-pick') {
+    projectAction('repo-block-pick', e.target.dataset.id || '', e.target);
   }
 });
 const taskDrawer = $('#task-drawer');

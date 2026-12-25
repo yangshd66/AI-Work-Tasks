@@ -91,8 +91,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_attachment(path)
             if work_tasks.handle_get(self, url, self.server.root, self.server.token, parse_qs(url.query)):
                 return
+        except ZenTaoError as error:
+            return self.send(502, {'error': str(error)})
         except (ValueError, OSError, TypeError) as error:
             return self.send(400, {'error': str(error)})
+        except Exception as error:  # noqa: BLE001 - a broken handler must not drop the connection silently.
+            return self.send(500, {'error': f'读取失败：{error} ({type(error).__name__})'})
         self.send(404, {'error': '页面不存在。'})
 
     def do_POST(self):

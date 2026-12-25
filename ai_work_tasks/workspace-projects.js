@@ -76,14 +76,47 @@ function repoRow(r = {}, i = 0, id = 'backend', {numbered = true} = {}) {
     <div class="between"><small class="hint">${hint}</small>
       <span class="actions">${mini(`${id}-repo-remove`, '移除仓库', 'trash', data(i))}</span></div></fieldset>`;
 }
-/* Read-only summaries of one side: a few key facts instead of the whole edit form. */
-function frontendSummary(p, base) {
-  const fact = (label, value) => `<div class="cfg-fact"><span>${label}</span><b>${h(value || '未填写')}</b></div>`;
-  const brief = text => text ? text.replace(/\s+/g, ' ').slice(0, 72) + (text.length > 72 ? '…' : '') : '';
-  const gitlab = p.gitlab && /^https?:\/\//i.test(p.gitlab) ? external(p.gitlab, p.gitlab) : `<b>${h(p.gitlab || '未填写')}</b>`;
-  return `<div class="cfg-facts">${fact('技术栈', p.stack || base.stack)}
-    <div class="cfg-fact git-row"><span>本地 / Git</span><b>${h(p.local_path || '未选择目录')}</b><span class="sep">GitLab</span>${gitlab}</div>
-    ${fact('开发约定', brief(p.rules))}</div>`;
+/* ---- repository blocks: the project binds repositories, one block each ----
+   A block shows the repository name (sacp-ui); hover reveals the local folder and the GitLab link.
+   Each block carries a one-line note that replaces the old per-side 开发约定. Front and back end
+   may both have several blocks, so "which side" is a property of the block, not of the project. */
+let gitlabProjects = null;   // cached list of GitLab repositories for the pickers
+function repositoryBlocks(p, side, {editable = true} = {}) {
+  const blocks = (p.repositories || []).filter(r => r.side === side);
+  const add = editable ? `<button type="button" class="repo-block add" data-action="repo-block-add" data-side="${side}">
+      ${icon('plus')}<span>添加${SIDE_NAMES[side]}仓库</span></button>` : '';
+  return blocks.map(b => `<div class="repo-block" data-action="repo-block-edit" data-id="${h(b.id)}" data-side="${side}"
+      tabindex="0" role="button" title="${h(blockTitle(b))}">
+      <strong>${h(b.name || '仓库')}</strong>
+      ${b.note ? `<small>${h(b.note)}</small>` : ''}
+      <span class="repo-block-tools">${mini('repo-block-remove', '移除仓库', 'trash', `data-id="${h(b.id)}" data-side="${side}" data-stop="1"`)}</span>
+    </div>`).join('') + add;
+}
+function blockTitle(b) {
+  return [b.local_path || '未关联本地目录', b.url || '未关联 GitLab', b.branch ? '分支 ' + b.branch : ''].filter(Boolean).join('\n');
+}
+function blockOptions(side, current) {
+  const projects = gitlabProjects?.projects || [];
+  const usable = projects.filter(p => p.local_path || p.path);
+  return `<option value="">选择 GitLab 仓库…</option>` + usable.map(p => {
+    const value = JSON.stringify({path: p.path, url: p.url, local_path: p.local_path, name: p.name});
+    return `<option value="${h(value)}" ${p.path === current?.path ? 'selected' : ''}>${h(p.name)} · ${h(p.path)}${p.local_path ? ' ✓ 本机' : ''}</option>`;
+  }).join('');
+}
+function blockEditor(b = {}, side = 'frontend') {
+  return `<div class="repo-editor stack small-gap" data-side="${side}">
+    <div class="grid">
+      <label>GitLab 仓库<select name="block_pick" data-action="repo-block-pick">${blockOptions(side, b)}</select></label>
+      <label>仓库名称<input name="block_name" value="${h(b.name || '')}" placeholder="如 sacp-ui" maxlength="100"></label>
+    </div>
+    <div class="grid">
+      <label>本地目录${folderField('block_local_path', '', b.local_path || '', '选择 Git 仓库或项目子目录')}</label>
+      <label>GitLab 链接<input name="block_url" value="${h(b.url || '')}" placeholder="https://…" maxlength="1500"></label>
+    </div>
+    <label>备注<input name="block_note" value="${h(b.note || '')}" placeholder="这个仓库负责什么，例如：sacp 主要是智算一体化的分支" maxlength="6000"></label>
+    <div class="between"><small class="hint">名称会显示在项目卡片上；hover 可查看本地目录和 GitLab 地址。</small>
+      <span class="actions">${button('repo-block-cancel', '取消', '', 'quiet')}${button('repo-block-save', '保存仓库', 'check', 'primary small')}</span></div>
+  </div>`;
 }
 function backendSummary(backend, base) {
   const repos = reposOf({backend});
@@ -113,52 +146,66 @@ function refreshSideSummary(side) {
   });
   view.innerHTML = backendSummary({stack: value('backend_stack'), rules: value('backend_rules'), repos}, {});
 }
-/* Project dialog (a wide drawer): 通用配置 first (本地 AI 工具 leads), then one block per side.
-   Each side shows a short summary and opens its full form only when 「编辑」 is pressed. */
+/* Project dialog (a wide drawer). 涉及端 comes first because it decides which repository blocks are
+   shown; 通用配置 follows; each side then lists its repository blocks — no conventions form, the
+   note on each block replaces it. The blocks are the whole point of the dialog, so they stay visible
+   instead of hiding behind an 「编辑」 button. */
 function projectConfiguration(p, base) {
   const sides = sidesOf(p);
-  const backend = backendOf(p);
-  const head = (side, title) => `<div class="side-head"><h4>${title}</h4>
-      <span class="actions">${mini('side-edit', '编辑' + title, 'pen', data(side))}</span></div>`;
-  // 涉及端 is its own field; 通用配置 and each side block are siblings of the dialog body so
+  // 涉及端 is its own field; 通用配置 and each side's blocks are siblings of the dialog body so
   // the drawer's 22px rhythm (not the 7px label gap) separates them.
   return `<div class="field"><span class="label">涉及端</span>
       <div class="checks side-checks">${Object.entries(SIDE_NAMES).map(([id, name]) =>
         `<label class="tick"><input type="checkbox" name="sides" value="${id}" ${sides.includes(id) ? 'checked' : ''}>${name}</label>`).join('')}
-      <small class="hint">勾选哪一端，就配置哪一端的 Git 和开发约定；任务里按端选用。</small></div></div>
+      <small class="hint">勾选哪一端，就为哪一端绑定代码仓库；任务里按端选用。</small></div></div>
     <section class="cfg-section"><h4>通用配置</h4>
     <div class="grid">${select('tool', '本地 AI 工具', toolChoices(base.tool || defaultTool()), p.tool || '')}
       ${input('model', '模型', p.model, base.model || '使用工具默认模型', 'maxlength="100"')}
       ${input('ide', '开发软件', p.ide, base.ide || 'WebStorm、IDEA…', 'maxlength="100"')}
       ${input('release', '项目版本', p.release, base.release || '可选', 'maxlength="100"')}</div></section>
-    <div data-side="frontend" ${sides.includes('frontend') ? '' : 'hidden'}>${head('frontend', '前端配置')}
-      <div class="side-view">${frontendSummary(p, base)}</div>
-      <div class="side-edit-body" hidden><div class="stack small-gap">${frontendFields(p, base, {release: false})}</div>
-        <div class="side-edit-foot">${button('side-done','完成','check','primary small',data('frontend'))}</div></div></div>
-    <div data-side="backend" ${sides.includes('backend') ? '' : 'hidden'}>${head('backend', '后端配置')}
-      <div class="side-view">${backendSummary(backend, base)}</div>
-      <div class="side-edit-body" hidden><div class="stack small-gap">${backendFields(backend, base)}</div>
-        <div class="side-edit-foot">${button('side-done','完成','check','primary small',data('backend'))}</div></div></div>`;
+    <div data-side="frontend" ${sides.includes('frontend') ? '' : 'hidden'}>
+      <div class="side-head"><h4>前端仓库</h4><small class="hint">项目绑定的前端代码仓库，可多个</small></div>
+      <div class="repo-blocks" data-blocks="frontend">${repositoryBlocks(p, 'frontend')}</div>
+      <div class="repo-editor-slot" data-editor="frontend"></div></div>
+    <div data-side="backend" ${sides.includes('backend') ? '' : 'hidden'}>
+      <div class="side-head"><h4>后端仓库</h4><small class="hint">后端微服务，可多个</small></div>
+      <div class="repo-blocks" data-blocks="backend">${repositoryBlocks(p, 'backend')}</div>
+      <div class="repo-editor-slot" data-editor="backend"></div></div>
+    <div class="side-edit-foot">${button('gitlab-refresh', '重新读取 GitLab 仓库', 'sync', 'quiet')}${gitlabProjects?.account ? `<small class="hint">GitLab · ${h(gitlabProjects.account)}</small>` : ''}</div>`;
 }
-/* Collect the project dialog into the flat frontend keys + ``sides`` + ``backend`` the API expects.
-   Sub-project dialogs have no side blocks and post plain form data. */
+/* The dialog keeps the repository blocks in a hidden field so the normal form post carries them. */
 function projectConfigurationBody(form) {
   const body = formData(form);
   if (!form.querySelector('[name=sides]')) return body;
   const sides = [...form.querySelectorAll('[name=sides]:checked')].map(el => el.value);
   delete body.sides;
-  const backend = {stack: body.backend_stack || '', rules: body.backend_rules || '', repos: []};
-  delete body.backend_stack; delete body.backend_rules;
-  const rows = [...form.querySelectorAll('.repo-row')];
-  for (const row of rows) {
-    const i = row.dataset.index, repo = {};
-    for (const k of REPO_KEYS) {
-      const el = form.elements[`repos.${i}.${k}`];
-      repo[k] = el ? el.value.trim() : '';
-    }
-    backend.repos.push(repo);
+  delete body.block_pick; delete body.block_name; delete body.block_local_path;
+  delete body.block_url; delete body.block_note;
+  body.repositories = readBlocks(form);
+  body.sides = sides;
+  return body;
+}
+/* Repository blocks live in the DOM (``.repo-block[data-id]``) while the dialog is open; the hidden
+   ``repositories`` input is only a fallback for a submit that bypasses the block editor. */
+function readBlocks(form) {
+  const raw = form.elements.repositories?.value;
+  try { return JSON.parse(raw || '[]'); } catch { return []; }
+}
+function writeBlocks(form, blocks) {
+  let field = form.elements.repositories;
+  if (!field) {
+    field = document.createElement('input');
+    field.type = 'hidden'; field.name = 'repositories';
+    form.appendChild(field);
   }
-  return {...body, sides, backend};
+  field.value = JSON.stringify(blocks);
+  form.querySelectorAll('[data-blocks]').forEach(area => {
+    const side = area.dataset.blocks;
+    area.innerHTML = repositoryBlocks({repositories: blocks}, side);
+  });
+}
+function currentBlocks(form) {
+  return readBlocks(form);
 }
 function configurationFields(values, base, level) {
   // Per-task overrides. Personal defaults and projects edit their sides through side-specific blocks.
@@ -259,15 +306,17 @@ function showProfiles() {
 function projectCard(p) {
   const rows=projectTasks(p), config=inherited(p);
   const archived=p.status==='archived';
-  // The stack is the project's core: front and back ends share one company-wide set by default,
-  // and anything project-specific is written out next to it.
-  const stack=[p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈';
+  // Repositories are the project's core: show their names (one chip each) so the card says at a glance
+  // which code bases this project owns. Front and back end are marked on the chip.
+  const blocks=(p.repositories || []).filter(r => r.path || r.local_path || r.url);
+  const chips=blocks.length ? blocks.map(r => `<span class="repo-chip ${h(r.side)}" title="${h(blockTitle(r))}">${h(r.name || '仓库')}</span>`).join('')
+    : `<span class="path">${h([p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈')}</span>`;
   return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
     <div class="between project-head"><i>${icon(archived?'archive':'folder')}</i>
       <span class="project-meta">${h(p.release)}${archived?' · 已归档':''}<b class="tool-chip" title="默认使用的 AI 工具">${h(tools[config.tool])}</b>
         ${archived ? '' : mini('profile','项目设置','settings',data(p.id))}</span></div>
     <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
-    <div class="path">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${h(stack)}</div>
+    <div class="repo-chips">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${chips}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
         ? button('profile-reopen','恢复项目','back','',data(p.id))
@@ -479,6 +528,15 @@ function subProjectBody(form) {
   });
   return {...body, backend};
 }
+/* Load the GitLab repository list once per session (the server caches it for ten minutes). */
+async function loadGitlabProjects(refresh = false) {
+  try {
+    gitlabProjects = await request('/api/work-tasks/gitlab-projects' + (refresh ? '?refresh=1' : ''));
+  } catch (error) {
+    gitlabProjects = {projects: [], warnings: [error.message]};
+  }
+  return gitlabProjects;
+}
 function editProfile(id, source={}) {
   const p=projectById(id) || {project:source.project,zentao_id:source.project_id,parent_id:source.parent_id || ''};
   const parents=mainProjects().filter(item => item.id !== id);
@@ -489,7 +547,7 @@ function editProfile(id, source={}) {
     <div class="stack small-gap">${input('zentao_id','禅道项目',p.zentao_id,'粘贴禅道项目链接或编号，如 831','maxlength="200"')}
       <p class="hint">粘贴 project-task-831-unclosed.html 这类链接会自动提取编号；该项目下的禅道任务会归到这个子项目。</p></div>
     <div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期',p.end,'','type="date"')}</div>
-    ${sub?subProjectBranches(p):`<p class="hint">技术栈、Git、开发约定按「涉及端」分别填写，子项目会沿用这里的设置。</p>
+    ${sub?subProjectBranches(p):`<p class="hint">按「涉及端」绑定代码仓库；子项目会沿用这里的仓库，只挑选自己的分支。</p>
     ${projectConfiguration(p,inherited(p))}`}`;
   // 项目配置项多，用宽抽屉展示：右侧滑出，摘要与编辑分开。
   pop(id?'项目设置':sub?'新建子项目':'新建项目', body,
@@ -500,6 +558,24 @@ function editProfile(id, source={}) {
     const m=zt.value.match(/project-task-(\d+)/i) || zt.value.match(/project-(\d+)/i) || zt.value.match(/(\d{2,})/);
     if (m && /sugon\.com|zentao/i.test(zt.value)) zt.value=m[1];
   });
+  if (!sub) {
+    // Seed the hidden field with the current blocks, then fill the GitLab pickers when the list arrives.
+    const form = $('#dialog-body');
+    if (form) {
+      writeBlocks(form, p.repositories || []);
+      const sidesBox = $('.side-checks', form);
+      sidesBox?.addEventListener('change', () => {
+        const chosen = [...sidesBox.querySelectorAll(':checked')].map(el => el.value);
+        form.querySelectorAll('[data-side]').forEach(block => { block.hidden = !chosen.includes(block.dataset.side); });
+      });
+    }
+    loadGitlabProjects().then(() => {
+      const slot = $('.side-edit-foot', $('#dialog-body'));
+      if (slot) slot.innerHTML = button('gitlab-refresh', '重新读取 GitLab 仓库', 'sync', 'quiet') +
+        (gitlabProjects?.account ? `<small class="hint">GitLab · ${h(gitlabProjects.account)}</small>` : '') +
+        (gitlabProjects?.warnings?.length ? `<small class="hint warning">${h(gitlabProjects.warnings[0])}</small>` : '');
+    });
+  }
 }
 function editStory(id) {
   const s=(projectById(openedProject).stories || []).find(item=>item.id===id) || {};
@@ -508,7 +584,7 @@ function editStory(id) {
     area('design','设计说明',s.design,'可填写 Figma 链接和设计要点',2),
     button('close','取消')+button('story-save','保存需求','check','primary',data(id||'')),'story',true);
 }
-async function projectAction(action,id) {
+async function projectAction(action,id,el) {
   if (action === 'period-toggle') {
     // First interaction materialises the currently-open set, then flips the clicked one.
     if (!projectPeriodsTouched) {
@@ -618,6 +694,83 @@ async function projectAction(action,id) {
     markDirty(false);
     await showDefaults();
     return notice('个人配置已保存。');
+  }
+  if (action === 'gitlab-refresh') {
+    const foot = $('.side-edit-foot', $('#dialog-body'));
+    if (foot) foot.innerHTML = '<small class="hint">正在读取 GitLab 仓库…</small>';
+    await loadGitlabProjects(true);
+    if (foot) foot.innerHTML = button('gitlab-refresh', '重新读取 GitLab 仓库', 'sync', 'quiet') +
+      (gitlabProjects?.account ? `<small class="hint">GitLab · ${h(gitlabProjects.account)} · ${gitlabProjects.projects.length} 个仓库</small>` : '') +
+      (gitlabProjects?.warnings?.length ? `<small class="hint warning">${h(gitlabProjects.warnings[0])}</small>` : '');
+    return notice(gitlabProjects?.projects?.length ? `已读取 ${gitlabProjects.projects.length} 个仓库。` : '没有读到仓库。');
+  }
+  if (action === 'repo-block-add' || action === 'repo-block-edit') {
+    // Open the editor in the slot of that side; an existing block is edited in place.
+    const form = $('#dialog-body');
+    const side = el?.dataset?.side || 'frontend';
+    const slot = $(`[data-editor="${side}"]`, form);
+    if (!slot) return;
+    const blocks = currentBlocks(form);
+    const block = action === 'repo-block-edit' ? blocks.find(b => b.id === id) : {side};
+    form.querySelectorAll('.repo-editor').forEach(editor => editor.remove());
+    slot.innerHTML = blockEditor(block || {side}, side);
+    // Remember which block is being edited so saving replaces it instead of adding a duplicate.
+    const editor = $('.repo-editor', slot);
+    if (editor && block?.id) {
+      editor.dataset.id = block.id;
+      editor.dataset.branch = block.branch || '';
+      editor.dataset.path = block.path || '';
+    }
+    return $('[name=block_pick]', slot)?.focus();
+  }
+  if (action === 'repo-block-cancel') {
+    el.closest('.repo-editor')?.remove();
+    return;
+  }
+  if (action === 'repo-block-pick') {
+    // Choosing a GitLab repository fills name, link and local folder in one go.
+    const pick = el.value;
+    if (!pick) return;
+    let chosen;
+    try { chosen = JSON.parse(pick); } catch { return; }
+    const editor = el.closest('.repo-editor');
+    const field = name => editor.querySelector(`[name=${name}]`);
+    field('block_name').value = chosen.name || '';
+    field('block_url').value = chosen.url || '';
+    if (chosen.local_path) field('block_local_path').value = chosen.local_path;
+    modalDirty = true;
+    return;
+  }
+  if (action === 'repo-block-save') {
+    const form = $('#dialog-body');
+    const editor = el.closest('.repo-editor');
+    const side = editor.dataset.side;
+    const value = name => (editor.querySelector(`[name=${name}]`)?.value || '').trim();
+    const pick = value('block_pick') ? JSON.parse(value('block_pick')) : {};
+    const block = {
+      id: editor.dataset.id || ('rb-' + Date.now().toString(36)),
+      side,
+      name: value('block_name') || pick.name || '',
+      path: pick.path || editor.dataset.path || '',
+      url: value('block_url') || pick.url || '',
+      local_path: value('block_local_path') || pick.local_path || '',
+      branch: editor.dataset.branch || '',
+      note: value('block_note'),
+    };
+    if (!block.path && !block.local_path && !block.url) return notice('请选择 GitLab 仓库，或填写本地目录。', true);
+    if (!block.name) return notice('请填写仓库名称。', true);
+    const blocks = currentBlocks(form).filter(b => b.id !== block.id);
+    blocks.push(block);
+    writeBlocks(form, blocks);
+    editor.remove();
+    modalDirty = true;
+    return;
+  }
+  if (action === 'repo-block-remove') {
+    const form = $('#dialog-body');
+    writeBlocks(form, currentBlocks(form).filter(b => b.id !== id));
+    modalDirty = true;
+    return;
   }
   if (action==='root-add') {
     const input=$('#defaults [name=root_new]');
@@ -819,15 +972,23 @@ function taskIdentity(t) {
   const groups=[['主项目',mains],...mains.map(m=>[m.project,subProjects(m.id)])];
   const orphan=state.profiles.filter(p=>p.parent_id && !projectById(p.parent_id));
   if (orphan.length) groups.push(['未分组',orphan]);
+  // Opening a task is mostly: pick a label and confirm the window. Everything else lives below or in 配置与资料.
+  const fromZentao = t.zentao_start || t.zentao_end;
   return `<div id="identity" class="stack small-gap">
+    ${taskLabels(t)}
+    <div class="grid schedule">
+      ${input('start','开始日期',t.start || '','','type="date"')}
+      ${input('end','结束日期',t.end || '','','type="date"')}
+      ${t.week ? `<span class="field schedule-source"><span class="label">&nbsp;</span>
+        <button type="button" class="quiet small" data-action="schedule-zentao" title="${h(fromZentao ? '禅道排期：' + (t.zentao_start || '?') + ' ~ ' + (t.zentao_end || '?') : '禅道未填写排期')}">从禅道获取</button></span>` : ''}
+    </div>
     ${t.week?'':`<div class="grid">${input('name','任务名称',t.name,'本周要完成什么？','maxlength="500"')+
       input('task_week','所属周（任选一天）',t.task_week || state.week,'','type="date"')}</div>`}
     <div class="grid"><label>所属项目<select name="profile_id">
         <option value="">${h(loose || (t.week?'自动匹配':'不关联项目'))}</option>
         ${groups.filter(([,items])=>items.length).map(([label,items])=>`<optgroup label="${h(label)}">${options(choiceMap(items,projectLabel),t.profile_id)}</optgroup>`).join('')}</select></label>
       ${select('story_id','关联需求',{'':t.week&& !t.story_id ? t.story || '未关联':'可选',...choiceMap(project?.stories || [],s=>s.title)},t.story_id)}</div>
-      <div id="inherited-story"></div></div>
-    ${taskLabels(t)}`;
+      <div id="inherited-story"></div></div>`;
 }
 /* Task labels: 开发 / 修 Bug / 优化. ``dev`` and ``bug`` are exclusive (ticking one clears the other);
    ``optimize`` combines with either or stands alone. No label = no special handling. A "?" marker
@@ -903,7 +1064,7 @@ function setup(t) {
     <div id="checks" class="checks">${skillChecks(t)}</div>
     ${button('reset-skills','恢复个人默认','','text')}</div>
     ${area('routes','页面路由',t.routes.join('\n'),'每行一个路由或完整页面地址',2,3000)}
-    <details><summary>调整本任务的配置</summary>
+    <details class="task-overrides"><summary><span class="ov-icon">${icon('settings')}</span><span>高级配置<small>覆盖本任务的仓库、分支、工具等 · 默认沿用项目配置，仅例外时修改</small></span></summary>
     <div class="stack"><p>仅修改本次例外，清空后恢复项目或个人默认值。</p>
     ${t.week ? `<div class="inline">${input('repo','工时关联仓库（可选）',t.mapping?.repo,'相对代码根目录的仓库名','list="repos"')}<datalist id="repos"></datalist>${button('repos','读取仓库')}</div>` : ''}
     ${configurationFields(values,{},'task')}</div></details>`;

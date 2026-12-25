@@ -21,7 +21,7 @@ from .work_task_materials import Materials
 from .project_settings import code_task, read_workspace
 from .work_task_plan import (
     DAILY_CEILING, DAILY_EXTENDED, DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date,
-    generation_blockers, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
+    generation_blockers, gitlab_repositories, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
     proposals, repo_catalog, supplemental_proposals, versions_for,
     work_content, connect_gitlab, gitlab_project, latest_delivery,
 )
@@ -1173,6 +1173,10 @@ def handle_get(handler, url, root, token, query):
         repo = query.get('repo', [None])[0]
         local_path = query.get('local_path', [''])[0]
         handler.send(200, versions_for(repo, local_path, root=root) if repo or local_path else repo_catalog(root=root))
+    elif url.path == '/api/work-tasks/gitlab-projects':
+        # Every GitLab repository the account can see, so a project binds repositories by picking
+        # from a list instead of typing paths and URLs.
+        handler.send(200, gitlab_repositories(root))
     elif url.path == '/api/work-tasks':
         handler.send(200, dict(TaskStore(root).state(query.get('date', [None])[0]), token=token))
     elif url.path == '/api/work-tasks/attachment':
