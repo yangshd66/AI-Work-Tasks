@@ -157,7 +157,7 @@ tbody tr:hover td, #tasks-table tr:hover td:last-child { background: var(--canva
 .finish-header h2 { margin: 0; font-size: var(--fs-h3); }
 .finish-header p { margin: 5px 0 0; color: var(--muted); font-size: var(--fs-sub); overflow-wrap: anywhere; }
 .finish-body { padding: 6px 22px 18px; }
-.finish-body > label { display: block; margin: 14px 0 5px; font-size: var(--fs-sub); color: var(--muted); }
+.finish-body > label:not([hidden]) { display: block; margin: 14px 0 5px; font-size: var(--fs-sub); color: var(--muted); }
 .finish-body > label i { color: #953423; font-style: normal; }
 .finish-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0 0; }
 .finish-facts > div { display: grid; gap: 3px; }

@@ -22,8 +22,8 @@ from .work_task_materials import Materials
 from .project_settings import code_task, read_workspace
 from .work_task_plan import (
     DAILY_CEILING, DAILY_EXTENDED, DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date,
-    generation_blockers, gitlab_repositories, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
-    proposals, repo_catalog, supplemental_proposals, versions_for,
+    generation_blockers, gitlab_repositories, has_code_source, hour_units, locked_before, non_code_task,
+    normalize_mapping, project_activity, proposals, repo_catalog, supplemental_proposals, versions_for,
     work_content, connect_gitlab, gitlab_project, latest_delivery,
 )
 
@@ -78,6 +78,13 @@ def whole_hours(value, label, minimum, maximum):
     except InvalidOperation:
         pass
     raise ValueError(f'{label}须填写 {minimum} 至 {maximum} 小时之间的整数。')
+
+
+def suggested_finish_time(day):
+    current = now()
+    if monday(current.date()) == monday(day):
+        return current.strftime('%Y-%m-%d %H:%M')
+    return day.isoformat() + ' 19:00'
 
 
 def normalize_pending_draft(draft, day, tasks):
@@ -379,7 +386,9 @@ class TaskStore:
             planned = finish_date(task)
             tasks.append(dict(task, **task_configuration(task),
                               attachments=self.attachments(data, task['id']),
-                              finish_date=planned.isoformat() if planned else None))
+                              finish_date=planned.isoformat() if planned else None,
+                              # ZenTao-typed non-code task: finishing needs no merge request.
+                              non_code=non_code_task(task)))
         return {
             'today': now().date().isoformat(), 'date': day.isoformat(),
             'start': start.isoformat(), 'end': (start + timedelta(days=6)).isoformat(),
@@ -627,15 +636,28 @@ class TaskStore:
 
     def add_finish_fields(self, day, task, row, item, previous, generated, *, any_day=False):
         task = code_task(read_workspace(self.root), task)
-        if not has_code_source(task) or (not any_day and finish_date(task) != day) \
-                or task.get('status') not in FINISHABLE:
-            raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
-        link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
-        gitlab = service_url(company.addresses(self.root)['gitlab_url'])
-        suffix = re.fullmatch(re.escape(gitlab) + r'/[\w./-]+/-/merge_requests/([1-9]\d*)', link)
-        if not suffix or (not generated and (not previous or previous.get('review_url') != link
-                               or previous['task_id'] != task['id'])):
-            raise ValueError('请先生成该任务的完成草稿，读取对应版本的交付物。')
+        external = non_code_task(task)
+        manual = any_day or (previous.get('manual_finish') is True and previous.get('task_id') == task['id'])
+        if external and not manual:
+            raise ValueError('非代码任务请通过「完成任务」直接确认完成。')
+        if task.get('status') not in FINISHABLE or (not manual and finish_date(task) != day):
+            raise ValueError('任务状态或暂定完成日期已变化，请刷新后核对。')
+        link = clean(item.get('review_url', ''), 350, '交付物链接最多 350 字。')
+        review_id = ''
+        if external:
+            if link or (not any_day and not previous.get('external')):
+                raise ValueError('任务类型或交付要求已变化，请重新核对。')
+        else:
+            if not has_code_source(task) or task.get('workspace', {}).get('repo_missing'):
+                raise ValueError('请先核对任务仓库与代码来源。')
+            gitlab = service_url(company.addresses(self.root)['gitlab_url'])
+            project = task['workspace'].get('repo_path')
+            pattern = re.escape(project) if project else r'[\w.-]+(?:/[\w.-]+)+'
+            suffix = re.fullmatch(re.escape(gitlab) + '/' + pattern + r'/-/merge_requests/([1-9]\d*)', link)
+            if not suffix or (not generated and (previous.get('review_url') != link
+                                                 or previous.get('task_id') != task['id'])):
+                raise ValueError('请先生成该任务的完成草稿，读取对应版本的交付物。')
+            review_id = suffix[1]
         value = clean(item.get('finished_at'), 20, '请填写实际完成时间。').replace('T', ' ')
         try:
             moment = datetime.strptime(value, '%Y-%m-%d %H:%M')
@@ -647,16 +669,29 @@ class TaskStore:
         if ai not in (70, 80):
             raise ValueError('AI 辅助比例请选择 70% 或 80%。')
         row.update(finished_at=moment.strftime('%Y-%m-%d %H:%M'), review_url=link,
-                   review_id=suffix[1], ai=ai, base_consumed=number(task['consumed'] or 0), remaining=0)
+                   review_id=review_id, ai=ai, manual_finish=manual,
+                   base_consumed=number(task['consumed'] or 0), remaining=0)
+        # Record that this row completes a task ZenTao marks as non-code, so the write and the
+        # read-back both know no merge request is expected (never a client-supplied flag).
+        if external:
+            row['external'] = True
 
     @staticmethod
     def matched_finish(task, row):
-        return (task.get('status') in ('done', 'closed')
-                and task.get('finished_at', '')[:16] == row['finished_at']
-                and task.get('review_url') == row['review_url']
-                and task.get('review_id') == row['review_id']
-                and task.get('ai') in (str(row['ai']), f'A{row["ai"]}')
-                and number(task['consumed'] or 0) >= round(row['base_consumed'] + row['hours'], 2))
+        if task.get('status') not in ('done', 'closed'):
+            return False
+        if task.get('finished_at', '')[:16] != row['finished_at']:
+            return False
+        # A non-code finish carries no merge request: ZenTao echoes empty review fields back.
+        if row.get('external'):
+            if not non_code_task(task) or task.get('review_url') or str(task.get('review_id') or '') not in ('', '0'):
+                return False
+        elif (task.get('review_url') != row['review_url']
+              or task.get('review_id') != row['review_id']):
+            return False
+        if row.get('ai_submitted', True) and task.get('ai') not in (str(row['ai']), f'A{row["ai"]}'):
+            return False
+        return number(task['consumed'] or 0) >= round(row['base_consumed'] + row['hours'], 2)
 
     def receipt(self, week, day, row):
         if row.get('mode') != 'finish':
@@ -794,11 +829,18 @@ class TaskStore:
         same_day = [log for log in week['logs'].values() if log['task_id'] == key and log['date'] == day.isoformat()]
         if finishing:
             task = code_task(read_workspace(self.root), task)
-            if task.get('status') not in FINISHABLE or not has_code_source(task) or finish_date(task) != day:
+            external = non_code_task(task)
+            if bool(row.get('external')) != external:
+                raise ZenTaoError('任务类型已变化，需重新核验交付物后再完成。')
+            if (task.get('status') not in FINISHABLE
+                    or (not external and (not has_code_source(task) or task['workspace']['repo_missing']))
+                    or (not row.get('manual_finish') and finish_date(task) != day)):
                 raise ZenTaoError('任务的状态、仓库关联或完结日期已变化，请刷新任务核对。')
             if number(task['consumed'] or 0) != row['base_consumed']:
                 raise ZenTaoError('禅道累计耗时已变化，请核对本次耗时并重新保存草稿。')
-            form = client.verify_finish_form(key)
+            form = client.verify_finish_form(key, require_review=not external)
+            if isinstance(getattr(form, 'fields', None), dict):
+                row['ai_submitted'] = 'finishedByAI' in form.fields
         else:
             if number(task['remaining'] or 0) != row['base_remaining']:
                 raise ZenTaoError('禅道的预计剩余已变化，请核对工时和预计剩余，重新保存草稿。')
@@ -811,7 +853,7 @@ class TaskStore:
         self.write(data)
         try:
             if finishing:
-                client.finish(form, row)
+                client.finish(form, row, require_review=not external)
             else:
                 client.record(form, key, day.isoformat(), row)
         except Rejected:
@@ -852,23 +894,29 @@ class TaskStore:
             draft = self.draft(week, day)
             hours = self.finish_hours(task, day, draft['rows'], week)
             snapshot = dict(task)
-        delivery = self.delivery_for(snapshot, day)
+        if snapshot.get('status') not in FINISHABLE:
+            raise ValueError('任务状态已变化，请刷新后核对。')
+        external = non_code_task(snapshot)
+        delivery = None if external else self.delivery_for(snapshot, day)
         return {
             'task_id': key, 'name': snapshot['name'],
             'consumed': number(snapshot['consumed'] or 0),
             'remaining': number(snapshot['remaining'] or 0),
             'hours': hours,
             'delivery': delivery,
-            'finished_at': now().strftime('%Y-%m-%d %H:%M'),
-            'warning': '' if delivery else '未找到本人合并请求，请手动粘贴交付物链接。',
+            'finished_at': suggested_finish_time(day),
+            # Whether finishing needs a GitLab merge request. False only for a task ZenTao itself
+            # types as non-code (UI / 测试 / 研究 …); the client must still send ``confirmed: true``.
+            'requires_review': not external,
+            'task_type': snapshot.get('task_type', ''),
+            'warning': ('该任务无需合并请求。请核对耗时和实际完成时间后提交。' if external else
+                        ('' if delivery else '未找到本人合并请求，请手动粘贴交付物链接。')),
         }
 
     def finish(self, day, body):
-        """Complete one task end to end: refresh, fetch delivery, save a finish draft, submit to ZenTao.
-
-        Network IO happens outside the disk lock; the lock is only taken for short read/write sections.
-        Never call ``mutate`` here: it would re-acquire the same flock and deadlock the single-threaded server.
-        """
+        """Submit only the explicitly confirmed task and verify the resulting ZenTao state."""
+        if body.get('confirmed') is not True:
+            raise ValueError('请先核对并确认要在禅道完成的任务。')
         day_id = day.isoformat()
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         with self.lock():
@@ -905,30 +953,31 @@ class TaskStore:
             if any(row['task_id'] == key and row.get('mode') == 'finish' and row['status'] in ('draft', 'sending')
                    for row in draft['rows']):
                 raise ValueError('该任务已有待处理的完成草稿，请先处理该草稿。')
-            hours = int(body.get('hours') or self.finish_hours(task, day, draft['rows'], week))
-            if not 0 <= hours <= 24:
-                raise ValueError('本次耗时须在 0 至 24 小时之间。')
-            finished_at = now().strftime('%Y-%m-%d %H:%M')
-            if monday(now().date()) != monday(day):
-                finished_at = day.isoformat() + ' 19:00'
-        # Resolve the delivery merge request outside the lock (GitLab API call).
-        delivery = self.delivery_for(task, day)
+            hours = body.get('hours')
+            if hours in ('', None):
+                hours = self.finish_hours(task, day, draft['rows'], week)
+            hours = whole_hours(hours, '本次耗时', 0, 24)
+            finished_at = body.get('finished_at') or suggested_finish_time(day)
+        external = non_code_task(task)
+        if body.get('requires_review', not external) != (not external):
+            raise ValueError('任务交付要求已变化，请重新预览后再完成。')
         manual = clean(body.get('review_url', ''), 350, '交付物链接最多 350 字。')
-        if manual:
-            gitlab = service_url(company.addresses(self.root)['gitlab_url'])
-            suffix = re.fullmatch(re.escape(gitlab) + r'/[\w./-]+/-/merge_requests/([1-9]\d*)', manual)
-            if not suffix:
-                raise ValueError('交付物链接须为本人 GitLab 的合并请求地址。')
-            delivery = {'url': manual, 'id': suffix[1]}
-        if not delivery:
+        if external and manual:
+            raise ValueError('任务无需合并请求，请重新核对完成表单。')
+        # add_finish_fields validates both manual and discovered links against the bound repository.
+        delivery = {'url': manual} if manual else None
+        if not external and not manual:
+            delivery = self.delivery_for(task, day)
+        if not external and not delivery:
             raise ValueError('未找到该任务的交付物合并请求。请先在 GitLab 提交合并请求，或核对任务的仓库和版本配置。')
         item = {
             'id': serial(), 'task_id': key, 'mode': 'finish',
             'work': clean(body.get('work', ''), 600, '完成备注最多 600 字。') or '完成',
             'hours': hours, 'finished_at': finished_at,
-            'review_url': delivery['url'], 'review_id': delivery['id'],
             'ai': int(body.get('ai') or 80),
         }
+        if delivery:
+            item['review_url'] = delivery['url']
         with self.lock():
             data = self.read()
             week = self.week(data, day)
@@ -954,7 +1003,8 @@ class TaskStore:
                 detail = '；'.join(warnings) or '禅道未确认写入结果，请到禅道核对任务状态。'
                 raise ValueError(f'任务未完成：{detail}')
             result = dict(self.state(day_id, data), warnings=warnings, finished=task['name'],
-                          hours=hours, review_url=delivery['url'])
+                          hours=hours, review_url=delivery['url'] if delivery else '',
+                          requires_review=not external)
         return result
 
     def finish_hours(self, task, day, rows, week):
@@ -972,18 +1022,19 @@ class TaskStore:
     def delivery_for(self, task, day):
         task = code_task(read_workspace(self.root), task)
         settings = company.addresses(self.root)
-        version = (task.get('mapping') or {}).get('version') or task.get('workspace', {}).get('branch') or ''
+        workspace = task.get('workspace', {})
+        version = (task.get('mapping') or {}).get('version') or workspace.get('branch') or ''
         repo = (task.get('mapping') or {}).get('repo', '')
         local_path = task.get('local_path', '')
-        if not repo and not local_path:
+        if workspace.get('repo_missing') or (not repo and not local_path):
             return None
         try:
-            if local_path:
-                _directory, folder, project_path = local_project(local_path)
-            else:
-                folder, project_path = repo_catalog(repo, root=self.root), ''
+            folder = local_project(local_path)[1] if local_path else repo_catalog(repo, root=self.root)
             api = connect_gitlab(root=self.root, folder=folder)
-            project = project_path or gitlab_project(folder, self.root)
+            # The repository the task is bound to (by GitLab path) wins over whatever the checkout
+            # or the mapped folder reports, so a multi-repository project never looks up another
+            # repository's merge requests.
+            project = workspace.get('repo_path') or gitlab_project(folder, self.root)
             return latest_delivery(api, project, version, day,
                                    gitlab=service_url(settings.get('gitlab_url')),
                                    author=settings.get('gitlab_account'),

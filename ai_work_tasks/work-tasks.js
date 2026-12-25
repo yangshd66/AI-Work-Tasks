@@ -609,18 +609,22 @@ function showFinishForm(data) {
   byId('finish-finished-at').value = localMoment(data.finished_at);
   byId('finish-hours').value = data.hours;
   const select = byId('finish-delivery');
+  select.required = data.requires_review !== false;
+  select.hidden = !select.required;
+  select.labels[0].hidden = !select.required;
   select.replaceChildren();
-  if (data.delivery) {
-    select.append(new Option(data.delivery.url + '  (标识 ' + data.delivery.id + ')', data.delivery.url));
-  } else {
-    select.append(new Option('未找到本人合并请求，请粘贴交付物链接', ''));
+  if (select.required) {
+    if (data.delivery) {
+      select.append(new Option(data.delivery.url + '  (标识 ' + data.delivery.id + ')', data.delivery.url));
+    } else {
+      select.append(new Option('未找到本人合并请求，请粘贴交付物链接', ''));
+    }
+    select.append(new Option('手动填写交付物链接…', '__manual__'));
   }
-  select.append(new Option('手动填写交付物链接…', '__manual__'));
-  select.value = data.delivery ? data.delivery.url : '';
   byId('finish-work').value = '';
   document.querySelector('input[name="finish-ai"][value="80"]').checked = true;
   finishTotals();
-  finishFeedback(data.warning || '', !data.delivery);
+  finishFeedback(data.warning || '', select.required && !data.delivery);
   finishBusy(false);
   byId('finish-hours').focus();
   byId('finish-hours').select();
@@ -693,12 +697,13 @@ byId('finish-delivery').addEventListener('change', event => {
 });
 byId('finish-form').addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy) return;
+  if (busy || byId('finish-submit').disabled || !finishTask) return;
   finishFeedback();
   finishBusy(true);
   try {
     const result = await request('finish', {
-      task_id: finishTask.id, date: state.date,
+      task_id: finishTask.id, date: state.date, confirmed: true,
+      requires_review: byId('finish-delivery').required,
       hours: byId('finish-hours').value,
       finished_at: byId('finish-finished-at').value,
       review_url: byId('finish-delivery').value,
@@ -818,6 +823,10 @@ function field(label, control) {
 
 function deliveryInfo(row) {
   const info = el('div', '', 'finish-delivery');
+  if (!row.review_url) {
+    info.textContent = row.external ? '无需合并请求' : '交付物待核对';
+    return info;
+  }
   const link = el('a', row.review_url + ' ↗');
   link.href = row.review_url;
   link.target = '_blank';

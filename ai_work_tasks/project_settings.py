@@ -274,48 +274,64 @@ def side_repos(project, side):
     return [project] if project.get('local_path') or project.get('gitlab') else []
 
 
-def backend_repos(project, parent):
-    """Backend repositories a task on ``project`` may pick, in order.
+def find_repo(repos, work):
+    """Resolve a stable selection. Never fall back to a position when that selection disappears."""
+    wanted = str(work.get('repo_id') or '').strip()
+    if wanted:
+        matches = [r for r in repos if r.get('id') == wanted
+                   or (r.get('path') or '').casefold() == wanted.casefold()]
+        return (matches[0], False) if len(matches) == 1 else ({}, True)
+    folder = str(work.get('local_path') or '').rstrip('/')
+    link = str(work.get('gitlab') or '').rstrip('/').casefold()
+    for repo in repos:
+        url = str(repo.get('url') or repo.get('gitlab') or '').rstrip('/').casefold()
+        if (folder and str(repo.get('local_path') or '').rstrip('/') == folder) or (link and url == link):
+            return repo, False
+    if 'repo_index' in work:
+        try:
+            index = int(work['repo_index'])
+        except (TypeError, ValueError):
+            return {}, True
+        if 0 <= index < len(repos):
+            return repos[index], False
+        # Legacy tasks store zero even on a project with no repositories.
+        return {}, bool(index or repos)
+    return {}, False
 
-    A main project lists its own. A sub project lists the main project's repositories first — each
-    overridden with the branch the sub project chose for it — followed by repositories the sub project
-    registered itself (services only it ships). Placeholder rows (no checkout or link) are skipped, so
-    ``repo_index`` counts usable repositories only, exactly like ``side_repos`` always did.
 
-    Repository blocks are matched by GitLab path, then by position, so a sub project keeps pointing at
-    the same repository when the main project reorders its blocks.
-    """
-    own_blocks = [r for r in repositories_of(project) if r.get('side') == 'backend']
-    if not project.get('parent_id'):
-        return own_blocks or side_repos(project, 'backend')
-    parent_rows = [r for r in repositories_of(parent) if r.get('side') == 'backend'] or \
-        side_repos(dict(backend=parent.get('backend')), 'backend')
-    # A sub project's own rows: repository blocks when it has them, else the older ``backend.repos``
-    # list, which only carries a branch per inherited row (plus optional repositories of its own).
-    own = own_blocks or [r for r in (project.get('backend') or {}).get('repos', []) if isinstance(r, dict)]
-    # Match a sub project's row to a main-project row by GitLab path when both carry one; otherwise
-    # fall back to position, which is how rows written before repository blocks were paired.
-    by_path = {r.get('path'): r for r in own if r.get('path')}
-    if project.get('company'):
-        # A sparse company override is keyed by GitLab path. It must never
-        # change another repository's branch because its position differs.
-        merged = []
-        for base in parent_rows:
-            child = by_path.pop(base.get('path'), {})
-            merged.append(dict(base, local_path=child.get('local_path') or base.get('local_path', ''),
-                               branch=child.get('branch') or base.get('branch', ''),
-                               note=child.get('note') or base.get('note', '')))
-        return merged + list(by_path.values())
-    rows = []
-    for i, base in enumerate(parent_rows):
-        chosen = by_path.get(base.get('path')) if base.get('path') else None
-        if chosen is None:
-            chosen = own[i] if i < len(own) and isinstance(own[i], dict) else {}
-        rows.append(dict(base, branch=chosen.get('branch') or base.get('branch', '')))
-    # Rows past the parent's count are the sub project's own repositories.
-    used = {id(r) for r in own if isinstance(r, dict) and r.get('path') and r.get('path') in {b.get('path') for b in parent_rows}}
-    rows.extend(r for i, r in enumerate(own) if isinstance(r, dict) and id(r) not in used and i >= len(parent_rows))
-    return rows
+def effective_repos(project, parent, side):
+    """Return the same inherited rows to both the task resolver and the repository picker."""
+    def blocks(profile):
+        rows = []
+        for source in side_repos(profile, side):
+            url = source.get('url') or source.get('gitlab') or ''
+            key = (source.get('path') or url or source.get('local_path') or '').rstrip('/')
+            # Two GitLab groups may both have a repository named "web".
+            ident = source.get('id') or company.digest([side, key])
+            rows.append(dict(source, side=side, url=url, id=ident))
+        return rows
+
+    own = blocks(project)
+    if not parent:
+        return own
+    inherited = blocks(parent)
+    if side == 'backend' and not project.get('company'):
+        # Old child records encode the inherited branches as a positional list.
+        legacy = (project.get('backend') or {}).get('repos', [])
+        for base, override in zip(inherited, legacy):
+            if isinstance(override, dict) and not (override.get('local_path') or override.get('gitlab')):
+                base['branch'] = override.get('branch') or base.get('branch', '')
+    for child in own:
+        key = child.get('path') or child['id']
+        base, missing = find_repo(inherited, {'repo_id': key})
+        if missing:
+            inherited.append(child)
+        else:
+            for name in ('branch', 'note', 'local_path'):
+                if child.get(name):
+                    base[name] = child[name]
+    return inherited
+
 
 def resolve(local, task):
     work = task.get('workspace', {})
@@ -337,52 +353,25 @@ def resolve(local, task):
 
     sides = sides_of(project, local)
     side = work.get('side') if work.get('side') in sides else (sides[0] if sides else 'frontend')
-    repo_index = work.get('repo_index', 0)
-    # Stack / conventions of the backend side come from the project, else its parent, else defaults.
-    # A sub project's ``backend`` only carries branches (and its own repositories), so each shared
-    # key has to fall back to the main project on its own — the block itself is never empty.
-    backend = {k: (project.get('backend') or {}).get(k) or (parent.get('backend') or {}).get(k) or ''
-               for k in BACKEND}
-    repos = backend_repos(project, parent) if side == 'backend' else []
+    by_side = {s: effective_repos(project, parent, s) if s in sides else [] for s in SIDES}
+    repos = by_side[side]
+    repo, missing = find_repo(repos, work)
+    if not repo and not missing and repos:
+        repo = repos[0]
+    repo_index = repos.index(repo) if repo else 0
     if side == 'backend':
-        repo = repos[repo_index:repo_index + 1] or [{}]
-        repo = repo[0] if isinstance(repo[0], dict) else {}
-        # Backend never falls back to the frontend checkout: an unset repo stays empty on purpose.
-        # Branches are chosen per sub project (per repository) / task; stale branches on main-project rows are ignored.
-        # The repository name is exposed as ``repo_name``: ``name`` is the task's own name and must not be touched.
-        # Blocks store the link as ``url``; rows folded from the older ``repos`` list call it ``gitlab``.
-        for key in ('local_path',):
-            values[key] = repo.get(key) or ''
-        values['gitlab'] = repo.get('url') or repo.get('gitlab') or ''
+        for key in BACKEND:
+            values[key] = ((project.get('backend') or {}).get(key) or (parent.get('backend') or {}).get(key)
+                           or backend_defaults.get(key) or defaults.get(key) or '')
+        values['branch'] = repo.get('branch') or backend_defaults.get('branch') or ''
+    elif repo and (project.get('parent_id') or project.get('company')):
+        values['branch'] = project.get('branch') or repo.get('branch') or values['branch']
+    if repo or side == 'backend':
+        values['local_path'] = repo.get('local_path') or ''
+        values['gitlab'] = repo.get('url') or ''
         values['repo_name'] = repo.get('name') or ''
-        values['branch'] = repo.get('branch') or (defaults.get('backend') or {}).get('branch') or ''
         if repo.get('note'):
             values['rules'] = repo['note']
-        for key in BACKEND:
-            values[key] = backend.get(key) or (defaults.get('backend') or {}).get(key) or defaults.get(key) or ''
-    else:
-        # Frontend reads the first frontend block; a block's note is the side's 开发约定. A block that
-        # carries neither a checkout nor a link (legacy data migrated before the folder was set) falls
-        # back to the flat fields, which the dialog still keeps in step.
-        blocks = side_repositories(project, 'frontend')
-        if parent.get('company'):
-            inherited = side_repositories(parent, 'frontend')
-            if not blocks:
-                blocks = inherited
-            else:
-                inherited_paths = {r['path']: r['local_path'] for r in inherited}
-                blocks = [dict(r, local_path=r.get('local_path') or inherited_paths.get(r.get('path'), ''))
-                          for r in blocks]
-        usable = blocks[0] if blocks and (blocks[0].get('local_path') or blocks[0].get('url')) else {}
-        if usable:
-            values['local_path'] = usable.get('local_path') or ''
-            values['gitlab'] = usable.get('url') or ''
-            if usable.get('note'):
-                values['rules'] = usable['note']
-        if blocks and project.get('company'):
-            values['branch'] = project.get('branch') or usable.get('branch') or values['branch']
-        if blocks:
-            values['repo_name'] = blocks[0].get('name') or ''
     # Company-wide stacks: when nothing was configured anywhere, state the standard one instead of
     # leaving the AI prompt without a stack.
     values['stack'] = values['stack'] or DEFAULT_STACKS[side]
@@ -393,6 +382,8 @@ def resolve(local, task):
         values['local_path'] = ''
         overrides['branch'] = task['mapping'].get('version', '')
     values.update(overrides)
+    if missing:
+        values.update(local_path='', gitlab='', repo_name='')
     if shared:
         rules = [shared.get('rules')]
         for scope in (parent, project):
@@ -401,12 +392,15 @@ def resolve(local, task):
                 if side == 'backend':
                     rules.append(scope.get('backend', {}).get('rules'))
                 rules.append(scope.get('personal_rules'))
-        rules += [(repo if side == 'backend' else usable).get('note'), values['rules']]
+        rules += [repo.get('note'), values['rules']]
         values['rules'] = '\n'.join(dict.fromkeys(r for r in rules if r))
+    keys = ('id', 'side', 'name', 'path', 'url', 'local_path', 'branch')
+    choices = {s: [{k: r.get(k, '') for k in keys} for r in rows] for s, rows in by_side.items()}
     values.update(profile_id=project.get('id', ''), story_id=story.get('id', ''),
                   story=story.get('title') or task.get('story', ''), overrides=overrides,
                   side=side, sides=sides, repo_index=repo_index,
-                  repos=repos if side == 'backend' else blocks or side_repos(project, side),
+                  repo_id=repo.get('id') or '', repo_path=repo.get('path') or '', repo_missing=missing,
+                  repos=repos, choices=choices[side], side_repos=choices,
                   repositories=repositories_of(project))
     if project and str(task['id']).startswith('local-'):
         values['project'] = project['project']
@@ -416,7 +410,13 @@ def resolve(local, task):
 def code_task(local, task):
     """Read-only view for daily hours. Keep inherited fields out of the task file."""
     values = resolve(local, task)
-    workspace = dict(task.get('workspace', {}), branch=values['branch'])
+    workspace = dict(task.get('workspace', {}), branch=values['branch'], repo_missing=values['repo_missing'])
+    # The repository the task resolved to (by stable key), so hour mapping and MR lookup use the
+    # same repository the task page shows — never the one that merely happens to be first.
+    workspace.update({key: values.get(key, '') for key in ('repo_id', 'repo_path', 'repo_name')})
+    if task.get('mapping') or (task.get('local_path') and not task.get('workspace', {}).get('repo_id')):
+        # A manual daily checkout must not inherit an unrelated project's GitLab path.
+        workspace['repo_path'] = ''
     if isinstance(local, WorkspaceView) and local.snapshot.member:
         workspace.update({key: values[key] for key in ('profile_id', 'gitlab', 'stack', 'rules', 'tool', 'model')})
     return dict(task, local_path=values['local_path'], workspace=workspace)

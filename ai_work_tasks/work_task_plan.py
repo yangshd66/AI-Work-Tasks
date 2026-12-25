@@ -55,6 +55,24 @@ def has_code_source(task):
     return bool(task.get('mapping') or task.get('local_path'))
 
 
+# ZenTao task types that deliver no code: the finish form needs no merge request for them. ``devel``
+# (开发) and anything unknown keep the delivery check, so a mis-typed or unrecognized task can
+# never skip GitLab verification. The type is read from the ZenTao record itself (``task_type_raw``
+# is only ever set by the ZenTao client), never from a request body.
+NON_CODE_TYPES = frozenset({'design', 'test', 'study', 'discuss', 'affair', 'misc', 'story', 'install',
+                            'ui', 'product', 'qa'})
+
+
+def non_code_task(task):
+    """True only when ZenTao itself marks the task as a non-code type.
+
+    Any value the client could have posted is ignored: only ``task_type_raw`` from the synced ZenTao
+    record counts, and only when it is one of the known non-code types.
+    """
+    kind = str(task.get('task_type_raw') or '').strip().casefold()
+    return kind in NON_CODE_TYPES
+
+
 def in_version(branch, version, *, source=False, suffixes=('dev',)):
     if branch == version or branch.startswith(version + '/'):
         return True
@@ -348,8 +366,11 @@ def generation_blockers(tasks):
     active = [task for task in tasks if task['active']]
     if not active:
         return ['本周还没有任务，请先导入禅道任务。']
+    # A task ZenTao types as non-code (UI / 测试 / 研究 …) has no code to read, so it never blocks
+    # the daily draft with a "set a local directory" nag; development tasks still do.
     missing = [f'#{task["id"]}' for task in active
-               if task.get('status', '') not in ('done', 'closed', 'cancel') and not has_code_source(task)]
+               if task.get('status', '') not in ('done', 'closed', 'cancel')
+               and not has_code_source(task) and not non_code_task(task)]
     return ['读取代码前，请为以下任务设置本地项目目录，或关联 GitLab 仓库：' + '、'.join(missing)] if missing else []
 
 
@@ -823,7 +844,7 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
                     commit_scopes[sha][task['id']].update(by_route.get(route, ()))
         if evidence['working_tree']:
             notes.append(f'{source} 有未提交改动，日期和归属待核对。')
-        finishing = [task for task in grouped if finish_date(task) == day]
+        finishing = [task for task in grouped if not non_code_task(task) and finish_date(task) == day]
         if finishing:
             try:
                 delivery_repo = repo_catalog(repo, root=root) if repo and local_path else folder

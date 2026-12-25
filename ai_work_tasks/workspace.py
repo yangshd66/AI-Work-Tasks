@@ -13,7 +13,7 @@ from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes,
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
 from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
-                               sides_of, side_repos, normalize_repositories, profile_missing)
+                               sides_of, effective_repos, normalize_repositories, profile_missing, find_repo)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, zentao_number, Rejected as BugRejected
 
@@ -457,6 +457,8 @@ class Workspace:
             for key in ('profile_id', 'side', 'story_id'):
                 if isinstance(body.get(key), str):
                     projected[key] = body[key]
+            if isinstance(body.get('repo_id'), str):
+                projected['repo_id'] = body['repo_id']
             try:
                 projected['repo_index'] = max(0, int(body.get('repo_index', projected.get('repo_index', 0))))
             except (TypeError, ValueError):
@@ -522,12 +524,26 @@ class Workspace:
         project_sides = sides_of(project, local)
         wanted = body.get('side', work.get('side'))
         fields['side'] = wanted if wanted in project_sides else project_sides[0]
-        try:
-            index = int(body.get('repo_index', work.get('repo_index', 0)))
-        except (TypeError, ValueError):
-            index = 0
-        count = len(resolve(local, dict(task, workspace=dict(work, side=fields['side'])))['repos'])
-        fields['repo_index'] = min(max(index, 0), max(count - 1, 0))
+        repos = effective_repos(project, local['profiles'].get(project.get('parent_id'), {}), fields['side'])
+        # Resolve against the target project, including when moving an existing task.
+        changed = fields['profile_id'] != item['profile_id'] or fields['side'] != item['side']
+        binding = {} if changed else work
+        if 'repo_id' in body:
+            binding = {'repo_id': field(body, 'repo_id', 400)}
+        elif 'repo_index' in body and (changed or not work.get('repo_id')
+                                     or str(body['repo_index']) != str(item.get('repo_index'))):
+            try:
+                index = int(body['repo_index'])
+            except (TypeError, ValueError):
+                index = 0
+            binding = {'repo_index': min(max(index, 0), max(len(repos) - 1, 0))}
+        chosen, missing = find_repo(repos, binding)
+        if missing or (item.get('repo_missing') and not changed and not chosen):
+            raise ValueError('该任务绑定的仓库已不在当前项目中，请重新选择仓库。')
+        if not chosen and repos:
+            chosen = repos[0]
+        fields['repo_id'] = chosen.get('path') or chosen.get('id') or ''
+        fields['repo_index'] = repos.index(chosen) if chosen else 0
         work.update(fields)
         current = resolve(local, task)
         current['mapping'] = task.get('mapping')

@@ -52,6 +52,7 @@ class TaskForm(HTMLParser):
 
     def __init__(self, html, base, path):
         super().__init__()
+        self.path = path
         self.target = base + path
         self.fields = {}
         self.active = self.complete = False
@@ -399,23 +400,36 @@ class ZenTao:
         if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
             raise Rejected(f'禅道拒绝了任务 #{key} 的工时记录，请检查工时、剩余和任务状态。')
 
-    def verify_finish_form(self, key):
+    def verify_finish_form(self, key, *, require_review=True):
+        """Accept only enabled controls on the requested task's own finish form."""
         path = f'/task-finish-{key}.html?onlybody=yes'
-        form = self.request(path)
-        if not all(re.search(r'''name=['"]''' + name + r'''['"]''', form) for name in
-                   ('currentConsumed', 'assignedTo', 'finishedDate', 'reviewLink', 'reviewId', 'finishedByAI', 'comment')):
-            raise Rejected(f'任务 #{key} 的完成表单不可用，请核对任务状态。')
-        return path
+        parser = TaskForm(self.request(path), self.base, path)
+        fields = parser.fields
+        required = {'currentConsumed', 'assignedTo', 'finishedDate', 'comment'}
+        review = {'reviewLink', 'reviewId'}
+        if require_review:
+            required.update(review)
+        elif any('required' in fields.get(k, {}) for k in review):
+            raise Rejected('禅道要求填写合并请求，请核对任务类型和完成权限。')
+        if (not parser.complete or not required.issubset(fields)
+                or fields.get('taskID', {}).get('value', key) != key):
+            raise Rejected(f'任务 #{key} 的完成表单不可用，请核对任务状态和权限。')
+        return parser
 
-    def finish(self, form, row):
+    def finish(self, form, row, *, require_review=True):
+        if require_review and not (row.get('review_url') and row.get('review_id')):
+            raise Rejected('缺少可核验的交付物合并请求，未提交完成。')
         payload = {
             'currentConsumed': work_hours_text(row['hours']),
-            'consumed': work_hours_text(row['base_consumed'] + row['hours']),
-            'assignedTo': self.account, 'finishedDate': row['finished_at'] + ':00',
-            'status': 'done', 'reviewLink': row['review_url'], 'reviewId': row['review_id'],
-            'finishedByAI': f'A{row["ai"]}', 'comment': row['work'],
+            'assignedTo': self.account, 'finishedDate': row['finished_at'] + ':00', 'comment': row['work'],
         }
-        result = self.request(form, payload, referer=form, ajax=True)
+        optional = {
+            'consumed': work_hours_text(row['base_consumed'] + row['hours']), 'status': 'done',
+            'reviewLink': row.get('review_url', ''), 'reviewId': row.get('review_id', ''),
+            'finishedByAI': f'A{row["ai"]}',
+        }
+        payload.update({k: v for k, v in optional.items() if k in form.fields})
+        result = self.request(form.path, payload, referer=form.path, ajax=True)
         if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
             raise Rejected('禅道拒绝了完成请求，请核对耗时、完成时间和交付物。')
 
