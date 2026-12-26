@@ -52,6 +52,9 @@ class Snapshot:
                 if key == 'gitlab_url' and not actual and self.scope:
                     # An external token can be pinned to the private bootstrap on first use.
                     continue
+                if key.startswith('zentao_') and not actual and self.member:
+                    # Company mapping can supply the ZenTao site and account on first bind.
+                    continue
                 if key.endswith('_url') and actual:
                     actual = service_url(actual, service=service)
                 if actual != expected:
@@ -326,6 +329,8 @@ def reject_identity(root, snapshot):
 def require_employee(root, role=None, *, verified=None):
     """Refresh before taking task locks. Nested calls may reuse this operation's server-side result."""
     from .admin_session import AccessDenied
+    from . import binding
+    binding.require(root)
     before = current(root)
     if not before.locked and (verified is None or not verified.locked):
         return before
@@ -348,6 +353,10 @@ def bound_settings(root, service):
     if service == 'gitlab' and snapshot.source:
         cfg['gitlab_url'] = snapshot.source['gitlab_url']
         cfg['gitlab_account'] = cfg.get('gitlab_account') or snapshot.user.get('username', '')
+    if service == 'zentao' and snapshot.member:
+        bindings = snapshot.bindings()
+        cfg['zentao_url'] = cfg.get('zentao_url') or bindings.get('zentao_url', '')
+        cfg['zentao_account'] = cfg.get('zentao_account') or bindings.get('zentao_account', '')
     return cfg
 
 

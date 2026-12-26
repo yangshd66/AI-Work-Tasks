@@ -73,7 +73,12 @@ def install(test, root, handler=GitLab):
 
 def authorized_workspace(test, root, *, site=None):
     if site is None:
-        install(test, root)
+        site = install(test, root)
+    from bind_fixture import bind_company
+    owner = root / '.company' / 'workspace-owner.json'
+    if owner.exists():
+        owner.unlink()
+    bind_company(test, root, site)
     admin_session.initialize(root, 'test passphrase')
     workspace = Workspace(root, Runs(), admin_password='test passphrase')
     test.addCleanup(workspace.runs.cancel)

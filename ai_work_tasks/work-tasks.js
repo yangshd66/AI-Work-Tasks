@@ -35,7 +35,12 @@ async function loadSidebar() {
   try {
     const response = await fetch('/api/workspace?summary=1');
     if (!response.ok) return;
-    const {role, tasks, week} = await response.json();
+    const payload = await response.json();
+    if (payload.binding && payload.binding.ready !== true) {
+      location.replace('/workspace');
+      return;
+    }
+    const {role, tasks, week} = payload;
     if (role === 'admin') {
       // 管理员没有工时视角，统一回管理总览，避免出现半残缺的每日工时页。
       location.replace('/workspace#overview');

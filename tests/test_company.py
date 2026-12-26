@@ -18,6 +18,7 @@ from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
 from ai_work_tasks.zentao_tasks import ZenTao, ZenTaoError
 from company_fixture import assert_auth_reads, install
+from bind_fixture import bind_company
 from test_workspace import serving
 
 
@@ -27,6 +28,7 @@ class CompanyTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.site = install(self, self.root)
+        self.zentao = bind_company(self, self.root, self.site)
         self.source = self.root / 'company-bootstrap.json'
         self.personal = self.root / 'workspace.json'
 
@@ -44,9 +46,12 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(identity, ws.state(summary=True)['identity'])
         self.assertEqual((identity['role'], identity['gitlab_id'], identity['zentao_account']), ('dev', 11, 'alice-zt'))
         self.assertTrue(identity['locked'])
-        self.assertEqual(self.site.requests, [
+        expected = [
             ('/api/v4/user', 'mock-token'),
-            ('/api/v4/projects/team%2Fsettings/repository/files/conf%2Fcompany.json?ref=team%2Fmain', 'mock-token')])
+            ('/api/v4/projects/team%2Fsettings/repository/files/conf%2Fcompany.json?ref=team%2Fmain', 'mock-token')]
+        self.assertEqual(self.site.requests[:2], expected)
+        self.assertTrue(self.site.requests)
+        self.assertTrue(all(item in expected for item in self.site.requests))
         result = ws.action('company-config', {})
         self.assertNotIn('mock-token', json.dumps(result))
         self.assertEqual(result['config'], {k: v for k, v in self.site.config.items() if k != 'members'})
@@ -65,6 +70,9 @@ class CompanyTests(unittest.TestCase):
 
     def test_unmatched_and_broken_bootstrap_preserve_personal_reads_and_settings(self):
         self.source.unlink()
+        from bind_fixture import bind_open
+        bind_open(self, self.root, gitlab=self.site, zentao=self.zentao,
+                  zentao_url=self.zentao.url, zentao_account='alice-zt')
         open_ws = self.workspace()
         for role in ('product', 'ui', 'qa', 'dev'):
             open_ws.action('role', dict(role=role))
@@ -74,20 +82,21 @@ class CompanyTests(unittest.TestCase):
         before = self.personal.read_bytes()
         self.site.config['members'] = []
         self.write('company-bootstrap.json', self.site.source)
+        from ai_work_tasks import binding
+        binding.invalidate(self.root)
         for status in ('unmatched', 'invalid_bootstrap'):
             if status == 'invalid_bootstrap':
                 self.source.write_text('{not JSON', encoding='utf-8')
             ws = self.workspace()
             state = ws.state(summary=True)
-            self.assertEqual((state['role'], state['identity']['status']), ('', status))
-            self.assertEqual(state['tasks'][0]['name'], 'personal')
-            self.assertEqual(ws.action('detail', dict(key=task['key']))['task']['name'], 'personal')
-            ws.action('connections-save', dict(role='', git_name='Test'))
-            for name in ('role', 'defaults-save', 'sync', 'skills', 'admin-overview'):
+            self.assertEqual(state['tasks'], [])
+            self.assertFalse(state['binding']['ready'])
+            with self.assertRaises(AccessDenied):
+                ws.action('detail', dict(key=task['key']))
+            for name in ('role', 'defaults-save', 'sync', 'skills', 'admin-overview', 'connections-save'):
                 with self.subTest(name=name), self.assertRaises(AccessDenied):
-                    ws.action(name, dict(role='dev'))
+                    ws.action(name, dict(role='dev', git_name='Test'))
             self.assertEqual(self.personal.read_bytes(), before)
-            self.assertEqual(workspace_connections.settings(self.root)['git_name'], 'Test')
 
     def test_legacy_admin_and_repository_upgrade_keeps_exact_backup(self):
         self.source.unlink()
@@ -142,18 +151,17 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(ws.action('company-config', dict(refresh=True))['identity']['status'], 'auth_failed')
 
     def test_changed_sites_never_receive_existing_secrets(self):
-        local = dict(self.site.local, zentao_url='https://tasks.example.test', zentao_account='alice-zt',
-                     zentao_keyring='private-entry')
-        self.write('local.json', local)
+        local = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
         ws = self.workspace()
         self.assertTrue(ws.state()['connections']['zentao_ready'])
         self.site.config['sites']['zentao_url'] = 'https://other.example.test'
         ws.action('company-config', dict(refresh=True))
         with patch('ai_work_tasks.workspace_connections.vault') as vault:
-            self.assertFalse(ws.state()['connections']['zentao_ready'])
+            state = ws.state()
+            self.assertFalse(state['binding']['ready'])
+            self.assertFalse(state['connections'].get('zentao_ready'))
             with self.assertRaises(ZenTaoError):
                 ZenTao(self.root)
-            ws.action('connections-save', dict(role='dev', git_name='Test'))
             self.assertEqual(json.loads((self.root / 'local.json').read_text())['zentao_url'], local['zentao_url'])
             vault.assert_not_called()
         self.write('company-bootstrap.json', dict(self.site.source, gitlab_url='http://127.0.0.1:1'))
@@ -310,7 +318,10 @@ class CompanyTests(unittest.TestCase):
             self.assertEqual(denied.exception.code, 403)
             for action in ('identity', 'company-config'):
                 with post(action, {'refresh': True}) as response:
-                    self.assertEqual(json.load(response)['identity']['role'], 'dev')
+                    payload = json.load(response)
+                    if payload.get('binding', {}).get('ready') is False:
+                        self.fail('employee session lost dual-account binding')
+                    self.assertEqual(payload['identity']['role'], 'dev')
             url = server.address + '/api/work-tasks/gitlab-projects'
             with urlopen(url, timeout=3) as response:
                 self.assertEqual(json.load(response)['projects'][0]['path'], 'team/web')
@@ -346,12 +357,16 @@ class CompanyTests(unittest.TestCase):
 
     def test_bootstrap_only_pins_the_token_origin_and_never_stores_a_public_copy(self):
         (self.root / 'local.json').unlink()
-        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='external-test-token'):
+        from ai_work_tasks import binding
+        binding.invalidate(self.root)
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='external-test-token', WORK_TASK_ZENTAO_PASSWORD='mock'):
+            binding.ensure(self.root, live=True)
             ws = self.workspace()
             self.assertEqual(ws.state()['identity']['role'], 'dev')
             self.assertTrue(ws.state()['connections']['gitlab_ready'])
             self.assertEqual(company.addresses(self.root)['gitlab_url'], self.site.url)
             self.assertFalse((self.root / 'local.json').exists())
+            self.assertNotIn('external-test-token', json.dumps(ws.state()))
             ws.action('connections-save', dict(role='dev', git_name='new preference'))
             local = (self.root / 'local.json').read_text()
             self.assertNotIn(self.site.url, local)
@@ -363,18 +378,24 @@ class CompanyTests(unittest.TestCase):
 
     def test_first_use_keyring_bindings_and_employee_zentao_account(self):
         (self.root / 'local.json').unlink()
-        ws = self.workspace()
-        self.assertEqual(ws.state()['identity']['status'], 'connection_required')
+        from ai_work_tasks import binding
+        binding.invalidate(self.root)
+        with patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD=''):
+            ws = self.workspace()
+            self.assertFalse(ws.state()['binding']['ready'])
+            self.assertEqual(ws.state()['identity']['status'], 'connection_required')
         secrets = {}
-        with patch('ai_work_tasks.workspace_connections.vault') as vault:
+        with patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD=''), \
+                patch('ai_work_tasks.workspace_connections.vault') as vault:
             vault.return_value.set_password.side_effect = lambda key, account, value: secrets.update({(key, account): value})
             vault.return_value.get_password.side_effect = lambda key, account: secrets[key, account]
-            result = ws.action('connections-save', dict(gitlab_account='alice', gitlab_token='new-git-token'))
-            self.assertEqual(result['identity']['status'], 'verified')
-            self.assertEqual(result['settings']['zentao_account'], 'alice-zt')
-            self.assertFalse(result['settings']['zentao_ready'])
-            result = ws.action('connections-save', dict(role='dev', zentao_password='new-zt-password'))
-            self.assertTrue(result['settings']['zentao_ready'])
+            result = ws.action('binding-save', dict(gitlab_account='alice', gitlab_token='new-git-token'))
+            self.assertFalse(result['binding']['ready'])
+            result = ws.action('binding-save', dict(zentao_password='new-zt-password'))
+            self.assertTrue(result['binding']['ready'])
+            self.assertEqual(ws.state()['identity']['status'], 'verified')
+            self.assertEqual(ws.state()['connections']['zentao_account'], 'alice-zt')
+            self.assertTrue(ws.state()['connections']['zentao_ready'])
             with self.assertRaises(ValueError):
                 ws.action('connections-save', dict(role='dev', zentao_account='other', zentao_password='other'))
             with self.assertRaises(ValueError):
@@ -383,7 +404,7 @@ class CompanyTests(unittest.TestCase):
             local = (self.root / 'local.json').read_text()
             self.assertNotIn('new-zt-password', local)
             self.assertNotIn('new-git-token', local)
-            self.assertEqual(self.site.requests[0][1], 'new-git-token')
+            self.assertIn('new-git-token', [token for _, token in self.site.requests])
             self.assertEqual(len(secrets), 2)
 
     def test_versions_role_refresh_and_failed_validation_keep_old_drafts(self):

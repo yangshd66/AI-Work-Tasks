@@ -32,6 +32,10 @@ class Rejected(ZenTaoError):
     """The worklog endpoint explicitly rejected the form."""
 
 
+class UnconfirmedWrite(ZenTaoError):
+    """The write may have reached ZenTao, but the result cannot be treated as success."""
+
+
 class SameSiteRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(req.full_url)[:2] != urlsplit(newurl)[:2]:
@@ -47,40 +51,106 @@ def zentao_number(value):
     return text if re.fullmatch(r'[1-9][0-9]{0,9}', text) else ''
 
 
+def same_site(base, url):
+    """True only when ``url`` stays on the configured ZenTao origin."""
+    try:
+        left, right = urlsplit(base), urlsplit(url)
+    except ValueError:
+        return False
+    return (left.scheme in ('http', 'https') and right.scheme == left.scheme
+            and left.netloc.casefold() == right.netloc.casefold()
+            and not right.username and not right.password)
+
+
+def form_action_ok(base, path, action):
+    """Accept the current form URL, with or without the onlybody query."""
+    if not action or action.lower().startswith(('javascript:', 'data:')):
+        return False
+    target = urljoin(base + path, action)
+    if not same_site(base, target):
+        return False
+    wanted, got = urlsplit(base + path), urlsplit(target)
+    return got.path.rstrip('/') == wanted.path.rstrip('/')
+
+
+EXTRA_AUTH = re.compile(
+    r'captcha|验证码|二次验证|二次认证|two[- ]?factor|needverify|动态口令|短信验证|安全验证', re.I)
+
+
+def extra_auth_text(value):
+    return bool(EXTRA_AUTH.search(str(value or '')))
+
+
 class TaskForm(HTMLParser):
-    """Only enabled controls inside the requested dataform grant a write path."""
+    """Only enabled controls inside the requested same-task form grant a write path."""
 
     def __init__(self, html, base, path):
         super().__init__()
+        self.base = base
         self.path = path
         self.target = base + path
         self.fields = {}
+        self.action = ''
         self.active = self.complete = False
         self.disabled = 0
+        self.form_id = 'dataform'
+        self.select = ''
         self.feed(html)
         self.close()
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
         if tag == 'form':
-            action = urljoin(self.target, attr.get('action') or '')
-            self.active = (not self.complete and attr.get('id') == 'dataform'
+            action = urljoin(self.target, attr.get('action') or self.path)
+            ident = attr.get('id') or ''
+            named = ident in ('', 'dataform', 'hiddenwin')
+            self.active = (not self.complete and named
                            and (attr.get('method') or 'post').lower() == 'post'
-                           and action in (self.target, self.target.split('?')[0]))
+                           and form_action_ok(self.base, self.path, action)
+                           and 'disabled' not in attr)
             self.controls = {}
+            self.form_id = ident or 'dataform'
+            self.action = urlsplit(action).path + (('?' + urlsplit(action).query) if urlsplit(action).query else '')
+            if self.action.startswith(self.base):
+                self.action = self.action[len(self.base):]
         elif self.active and tag == 'fieldset':
             if self.disabled or 'disabled' in attr:
                 self.disabled += 1
         elif self.active and not self.disabled and tag in ('input', 'select', 'textarea') and attr.get('name') \
-                and 'disabled' not in attr and attr.get('form', 'dataform') == 'dataform':
+                and 'disabled' not in attr and attr.get('form', self.form_id) in (self.form_id, 'dataform', ''):
             self.controls[attr['name']] = attr
+            if tag == 'select':
+                self.select = attr['name']
+        elif self.active and not self.disabled and tag == 'option' and self.select:
+            current = self.controls.get(self.select, {})
+            if 'selected' in attr or 'value' not in current:
+                current = dict(current, value=attr.get('value', ''))
+                if 'selected' in attr:
+                    current['selected'] = 'selected'
+                self.controls[self.select] = current
 
     def handle_endtag(self, tag):
         if tag == 'fieldset' and self.disabled:
             self.disabled -= 1
+        if tag == 'select':
+            self.select = ''
         if tag == 'form' and self.active:
             self.fields = self.controls
             self.active, self.complete = False, True
+
+
+def form_value(fields, name, default=''):
+    item = fields.get(name) or {}
+    value = item.get('value')
+    return default if value in (None, '') else str(value)
+
+
+def hidden_payload(fields):
+    payload = {}
+    for name, attr in fields.items():
+        if (attr.get('type') or '').lower() == 'hidden' and name not in payload:
+            payload[name] = attr.get('value', '')
+    return payload
 
 
 class PlainText(HTMLParser):
@@ -190,29 +260,31 @@ def login_file(root, filename):
 
 
 class ZenTao:
-    def __init__(self, root):
-        try:
-            settings = bound_settings(root, 'zentao')
-        except ValueError as error:
-            raise ZenTaoError(str(error)) from error
-        base = settings.get('zentao_url')
-        self.account = settings.get('zentao_account')
-        password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
-        credential_file = settings.get('zentao_login_file')
-        if settings.get('zentao_keyring'):
-            from .workspace_connections import stored_secret
+    def __init__(self, root, *, settings=None, password=None):
+        if settings is None:
             try:
-                password = stored_secret(settings, 'zentao')
+                settings = bound_settings(root, 'zentao')
             except ValueError as error:
                 raise ZenTaoError(str(error)) from error
-        elif credential_file:
-            address, account, secret = login_file(root, credential_file)
-            if ((address and base and service_url(address, service='zentao') != service_url(base, service='zentao'))
-                    or (account and self.account and account != self.account)):
-                raise ZenTaoError('禅道登录文件的站点或账号与本机配置不一致。')
-            base = address or base
-            self.account = self.account or account
-            password = password or secret
+        base = settings.get('zentao_url')
+        self.account = settings.get('zentao_account')
+        credential_file = settings.get('zentao_login_file')
+        if password is None:
+            password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
+            if settings.get('zentao_keyring'):
+                from .workspace_connections import stored_secret
+                try:
+                    password = stored_secret(settings, 'zentao')
+                except ValueError as error:
+                    raise ZenTaoError(str(error)) from error
+            elif credential_file:
+                address, account, secret = login_file(root, credential_file)
+                if ((address and base and service_url(address, service='zentao') != service_url(base, service='zentao'))
+                        or (account and self.account and account != self.account)):
+                    raise ZenTaoError('禅道登录文件的站点或账号与本机配置不一致。')
+                base = address or base
+                self.account = self.account or account
+                password = password or secret
         if not base:
             raise ZenTaoError('请先在本机 local.json 中设置禅道地址。')
         self.base = service_url(base, service='zentao')
@@ -222,19 +294,65 @@ class ZenTao:
         if not self.account or not password:
             raise ZenTaoError('本机禅道登录配置缺少账号或密码。')
         self.opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()), SameSiteRedirect())
+        self._list_route = {}
         login_path = '/user-login.html'
         login_page = self.request(login_path)
-        challenge = re.search(r'name=[\'"]verifyRand[\'"][^>]*value=[\'"]([^\'"]+)', login_page)
-        if not challenge:
-            raise ZenTaoError('禅道登录页面格式已变化。')
-        rand = challenge[1]
+        if extra_auth_text(login_page) and re.search(r'name=[\'"]captcha[\'"]', login_page, re.I):
+            raise ZenTaoError('禅道登录需要额外认证，已停止。请在禅道完成验证后再连接。')
+        rand = self.login_rand(login_page)
         hashed = hashlib.md5((hashlib.md5(password.encode()).hexdigest() + rand).encode()).hexdigest()
         reply = self.request(login_path, {
             'account': self.account, 'password': hashed, 'verifyRand': rand,
             'passwordStrength': 1, 'referer': '/', 'keepLogin': 0,
         }, ajax=True)
-        if self.json(reply).get('result') != 'success':
+        self.confirm_login(reply)
+
+    def login_rand(self, login_page):
+        """Keep the in-page verifyRand; otherwise follow the official same-site refreshRandom flow."""
+        challenge = re.search(r'name=[\'"]verifyRand[\'"][^>]*value=[\'"]([^\'"]+)', login_page)
+        if not challenge:
+            challenge = re.search(r'verifyRand[\'"]?\s*[:=]\s*[\'"]([^\'"]+)', login_page)
+        if challenge and challenge[1].strip():
+            return challenge[1].strip()
+        last_error = None
+        for path in ('/user-refreshRandom.html', '/index.php?m=user&f=refreshRandom'):
+            try:
+                raw = self.request(path, referer='/user-login.html', ajax=True).strip()
+            except ZenTaoError as error:
+                last_error = error
+                continue
+            if extra_auth_text(raw):
+                raise ZenTaoError('禅道登录需要额外认证，已停止。请在禅道完成验证后再连接。')
+            token = raw.strip().strip('"')
+            if re.fullmatch(r'[0-9A-Za-z]{1,32}', token):
+                return token
+            try:
+                parsed = self.json(raw)
+            except ZenTaoError:
+                parsed = {}
+            token = str(parsed.get('rand') or parsed.get('data') or parsed.get('verifyRand') or '').strip()
+            if re.fullmatch(r'[0-9A-Za-z]{1,32}', token):
+                return token
+        raise ZenTaoError('禅道登录页面格式已变化。' if last_error is None
+                          else '无法读取禅道登录随机数，已停止登录。')
+
+    def confirm_login(self, reply):
+        text = str(reply or '')
+        if extra_auth_text(text):
+            raise ZenTaoError('禅道登录需要额外认证，已停止。请在禅道完成验证后再连接。')
+        try:
+            result = self.json(text)
+        except ZenTaoError:
+            if extra_auth_text(text) or re.search(r'user-login|refreshRandom', text, re.I):
+                raise ZenTaoError('禅道登录失败，请核对本机登录配置。')
             raise ZenTaoError('禅道登录失败，请核对本机登录配置。')
+        locate = str(result.get('locate') or result.get('location') or '')
+        if extra_auth_text(result) or extra_auth_text(locate) or re.search(
+                r'two[-_]?factor|verify|captcha|deny', locate, re.I):
+            raise ZenTaoError('禅道登录需要额外认证，已停止。请在禅道完成验证后再连接。')
+        if result.get('result') == 'success' or result.get('status') == 'success':
+            return
+        raise ZenTaoError(result.get('message') or '禅道登录失败，请核对本机登录配置。')
 
     def request(self, path, data=None, *, referer='/user-login.html', ajax=False, timeout=20):
         headers = {'User-Agent': 'Mozilla/5.0', 'Referer': self.base + referer}
@@ -254,12 +372,32 @@ class ZenTao:
     @staticmethod
     def json(raw):
         try:
-            result = json.loads(raw)
+            result = json.loads(raw) if not isinstance(raw, (dict, list)) else raw
+            for _ in range(2):
+                if isinstance(result, str):
+                    result = json.loads(result)
+                else:
+                    break
             if isinstance(result, dict):
                 return result
         except (TypeError, ValueError):
             pass
         raise ZenTaoError('禅道返回了无法识别的响应。')
+
+    def decode_data(self, data):
+        if isinstance(data, dict):
+            return data
+        if not isinstance(data, str):
+            raise ZenTaoError('禅道未返回任务数据。')
+        try:
+            parsed = json.loads(data)
+            if isinstance(parsed, str):
+                parsed = json.loads(parsed)
+        except (TypeError, ValueError) as error:
+            raise ZenTaoError('禅道返回了无法识别的响应。') from error
+        if not isinstance(parsed, dict):
+            raise ZenTaoError('禅道未返回任务数据。')
+        return parsed
 
     def view(self, path):
         response = self.json(self.request(path))
@@ -268,7 +406,7 @@ class ZenTao:
             if re.search(r'无权|没有权限|denied|no privilege|forbidden', str(data), re.I):
                 raise ZenTaoError('禅道账号没有访问权限。')
             raise ZenTaoError('禅道未返回任务数据。')
-        result = self.json(data) if isinstance(data, str) else data
+        result = self.decode_data(data)
         if 'locate' in result:
             raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
         return result
@@ -308,9 +446,13 @@ class ZenTao:
         result['task_type_raw'] = result['task_type']
         result['task_type'] = self.CREATE_TYPES.get(result['task_type'], result['task_type'])
         result['updated_at'] = result['updated_at'][:19]
+        started = str(task.get('realStarted') or '')
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
             project_id=zentao_number(project.get('id') or task.get('projectID') or task.get('project')),
+            execution_id=zentao_number(task.get('execution') or task.get('executionID')
+                                       or project.get('execution') or ''),
+            real_started='' if started.startswith('0000') else started[:19],
             description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
         )
         return result
@@ -332,36 +474,132 @@ class ZenTao:
         result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
         return result
 
+    def listing_paths(self, kind, ident, page):
+        if kind == 'my':
+            return (f'/my-task-assignedTo-id_desc-0-100-{page}.json',
+                    f'/my-task-assignedTo-0-id_desc-0-100-{page}.json')
+        if kind == 'execution':
+            return (f'/execution-task-{ident}-all-0-id_desc-0-100-{page}.json',)
+        return (f'/project-task-{ident}-allTasks-id_desc-0-100-{page}.json',
+                f'/project-task-{ident}-allTasks-0-id_desc-0-100-{page}.json',
+                f'/project-task-{ident}-all-0-id_desc-0-100-{page}.json')
+
+    def listing_score(self, data, page, requested=100):
+        """Score a listing page. Misaligned PATH_INFO often reports recPerPage equal to the page number."""
+        rows = data.get('tasks')
+        pager = data.get('pager') or data
+        score = 0
+        if str(pager.get('pageID', page)) == str(page):
+            score += 4
+        try:
+            size = int(pager['recPerPage']) if pager.get('recPerPage') not in (None, '') else None
+            total = int(pager['recTotal']) if pager.get('recTotal') not in (None, '') else None
+        except (TypeError, ValueError):
+            size = total = None
+        if size in (20, 50, requested, 200):
+            score += 3
+        if size == page and size != requested and (total or 0) > size:
+            score -= 5
+        score += min(len(rows), 3)
+        return score
+
+    def listing_ready(self, data, page, requested=100):
+        pager = data.get('pager') or data
+        rows = data.get('tasks')
+        if str(pager.get('pageID', page)) != str(page) or not rows:
+            return False
+        try:
+            size = int(pager['recPerPage']) if pager.get('recPerPage') not in (None, '') else None
+            total = int(pager['recTotal']) if pager.get('recTotal') not in (None, '') else None
+        except (TypeError, ValueError):
+            return True
+        return not (size == page and size != requested and (total or 0) > size)
+
+    def read_page(self, kind, ident, page):
+        """Pick a listing route from explicit config or a readable first page. Never guess an execution id."""
+        cached = self._list_route.get((kind, ident))
+        paths = (cached.replace('{page}', str(page)),) if cached else self.listing_paths(kind, ident, page)
+        last_error = None
+        empty = None
+        chosen = None
+        for path in paths:
+            try:
+                data = self.view(path)
+            except ZenTaoError as error:
+                last_error = error
+                continue
+            rows = data.get('tasks')
+            pager = data.get('pager') or data
+            if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
+                last_error = ZenTaoError('禅道任务列表格式已变化。')
+                continue
+            count = len(rows)
+            total = pager.get('recTotal')
+            if count == 0 and str(total or '0') in ('0', '') and not cached:
+                empty = empty or (path, data)
+                continue
+            if cached or self.listing_ready(data, page):
+                self._list_route[(kind, ident)] = re.sub(r'-\d+\.json$', '-{page}.json', path)
+                return data
+            if chosen is None or self.listing_score(data, page) > self.listing_score(chosen[1], page):
+                chosen = (path, data)
+        if chosen:
+            path, data = chosen
+            self._list_route[(kind, ident)] = re.sub(r'-\d+\.json$', '-{page}.json', path)
+            return data
+        if empty:
+            path, data = empty
+            self._list_route[(kind, ident)] = re.sub(r'-\d+\.json$', '-{page}.json', path)
+            return data
+        if last_error:
+            raise last_error
+        raise ZenTaoError('禅道未返回任务数据。')
+
+    def page_window(self, pager, page, rows):
+        if str(pager.get('pageID', page)) != str(page):
+            raise ZenTaoError('禅道任务分页异常，请重试。')
+        try:
+            size = int(pager['recPerPage']) if pager.get('recPerPage') not in (None, '') else (len(rows) or 20)
+            if 'pageTotal' in pager:
+                pages = int(pager['pageTotal'])
+            else:
+                pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
+            total = int(pager['recTotal']) if pager.get('recTotal') not in (None, '') else None
+        except (TypeError, ValueError, ZeroDivisionError) as error:
+            raise ZenTaoError('无法读取禅道任务分页信息。') from error
+        if size <= 0:
+            raise ZenTaoError('无法读取禅道任务分页信息。')
+        return size, pages, total
+
     def assigned(self):
         """Read all pages of My tasks. Check ownership even if the server ignores the filter."""
-        found = {}
+        found, seen_pages = {}, set()
         for page in range(1, 101):
-            data = self.view(f'/my-task-assignedTo-id_desc-0-100-{page}.json')
+            data = self.read_page('my', '', page)
             rows = data.get('tasks')
             pager = data.get('pager') or data
             if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
                 raise ZenTaoError('禅道中「指派给我」的任务格式已变化。')
-            if str(pager.get('pageID', page)) != str(page):
-                raise ZenTaoError('禅道任务分页异常，请重试。')
+            size, pages, total = self.page_window(pager, page, rows)
+            keys = []
             for task in rows.values() if isinstance(rows, dict) else rows:
                 if not isinstance(task, dict) or not re.fullmatch(r'[1-9]\d{0,9}', str(task.get('id'))):
                     raise ZenTaoError('禅道返回了无效的任务。')
+                keys.append(str(task.get('id')))
                 if task.get('assignedTo') != self.account or str(task.get('deleted')) == '1':
                     continue
                 project = {'id': task.get('projectID') or task.get('project'), 'name': task.get('projectName')}
                 row = self.task_fields(task, data.get('users') or {}, project)
                 row['assigned_date'] = str(task.get('assignedDate') or task.get('openedDate') or '')[:10]
                 found[row['id']] = row
-            try:
-                if 'pageTotal' in pager:
-                    pages = int(pager['pageTotal'])
-                else:
-                    size = int(pager.get('recPerPage', 100))
-                    pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
-            except (TypeError, ValueError, ZeroDivisionError) as error:
-                raise ZenTaoError('无法读取禅道任务分页信息。') from error
+            marker = tuple(keys)
+            if marker in seen_pages:
+                raise ZenTaoError('禅道任务分页异常，请重试。')
+            seen_pages.add(marker)
             if page >= pages:
                 return list(found.values())
+            if not rows or (pager.get('recPerPage') not in (None, '') and len(rows) > size):
+                raise ZenTaoError('禅道任务分页异常，请重试。')
         raise ZenTaoError('禅道返回的任务页数过多，请先用链接导入。')
 
     def worklog(self, key):
@@ -414,107 +652,333 @@ class ZenTao:
         if (not parser.complete or not required.issubset(fields)
                 or fields.get('taskID', {}).get('value', key) != key):
             raise Rejected(f'任务 #{key} 的完成表单不可用，请核对任务状态和权限。')
+        if 'realStarted' in fields and 'required' in fields['realStarted'] and not form_value(fields, 'realStarted'):
+            started = ''
+            try:
+                started = self.details(key).get('real_started') or ''
+            except ZenTaoError:
+                started = ''
+            if not started:
+                raise Rejected(f'任务 #{key} 的完成表单需要实际开始时间，且没有可核验的已有时间。')
         return parser
 
     def finish(self, form, row, *, require_review=True):
         if require_review and not (row.get('review_url') and row.get('review_id')):
             raise Rejected('缺少可核验的交付物合并请求，未提交完成。')
-        payload = {
+        fields = form.fields
+        assigned = form_value(fields, 'assignedTo', self.account) or self.account
+        payload = hidden_payload(fields)
+        payload.update({
             'currentConsumed': work_hours_text(row['hours']),
-            'assignedTo': self.account, 'finishedDate': row['finished_at'] + ':00', 'comment': row['work'],
-        }
+            'assignedTo': assigned, 'finishedDate': row['finished_at'] + ':00', 'comment': row['work'],
+        })
+        if 'realStarted' in fields:
+            started = form_value(fields, 'realStarted') or row.get('real_started') or ''
+            if not started or str(started).startswith('0000'):
+                try:
+                    started = self.details(self.task_key(form)).get('real_started') or ''
+                except (ZenTaoError, AttributeError, ValueError):
+                    started = ''
+            if not started or str(started).startswith('0000'):
+                raise Rejected('完成表单需要实际开始时间，且没有可核验的已有时间，未提交完成。')
+            payload['realStarted'] = str(started)[:19]
         optional = {
             'consumed': work_hours_text(row['base_consumed'] + row['hours']), 'status': 'done',
             'reviewLink': row.get('review_url', ''), 'reviewId': row.get('review_id', ''),
             'finishedByAI': f'A{row["ai"]}',
         }
-        payload.update({k: v for k, v in optional.items() if k in form.fields})
-        result = self.request(form.path, payload, referer=form.path, ajax=True)
+        payload.update({k: v for k, v in optional.items() if k in fields})
+        destination = form.action or form.path
+        if not form_action_ok(self.base, form.path, destination):
+            raise Rejected('完成表单提交地址无效，未写入禅道。')
+        result = self.request(destination, payload, referer=form.path, ajax=True)
+        if extra_auth_text(result) or re.search(r'confirm\s*\(', result):
+            raise UnconfirmedWrite('禅道完成请求需要额外确认，结果未确认，请勿重复提交。')
         if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
             raise Rejected('禅道拒绝了完成请求，请核对耗时、完成时间和交付物。')
+
+    @staticmethod
+    def task_key(form):
+        match = re.search(r'task-finish-([1-9]\d{0,9})', form.path)
+        if not match:
+            raise ValueError('完成表单任务编号无效。')
+        return match[1]
 
     # ---- create task -------------------------------------------------------------
     CREATE_TYPES = {'devel': '开发', 'test': '测试', 'design': '设计', 'study': '研究',
                     'discuss': '讨论', 'affair': '事务', 'misc': '管理', 'story': '需求', 'install': '实施'}
 
-    def create_form(self, project):
+    def create_scope(self, project, execution=''):
+        project = zentao_number(project)
+        execution = zentao_number(execution) if execution else ''
+        if execution:
+            return execution, 'execution', project
+        if not project:
+            raise ValueError('请先为子项目绑定禅道项目。')
+        return project, 'project', project
+
+    def create_target_ok(self, path, target):
+        clean = urlsplit(path).path if '://' in str(path) else str(path).split('?')[0]
+        return bool(re.match(rf'/task-create-{re.escape(target)}(?:-|$)', clean))
+
+    def confirm_create_form(self, parsed, path, project, execution=''):
+        """Reject mismatched project/execution forms before any create POST."""
+        target, kind, project = self.create_scope(project, execution)
+        if not parsed.complete or 'name' not in parsed.fields:
+            label = '执行' if kind == 'execution' else '项目'
+            raise Rejected(f'禅道{label} #{target} 的建任务表单不可用，请确认编号和权限。')
+        if not self.create_target_ok(path, target):
+            raise Rejected('建任务表单地址与目标项目或执行不一致，未写入禅道。')
+        destination = parsed.action or path
+        if not form_action_ok(self.base, path, destination):
+            raise Rejected('建任务表单提交地址无效，未写入禅道。')
+        action_path = urlsplit(urljoin(self.base + path, destination)).path
+        if not self.create_target_ok(action_path, target):
+            raise Rejected('建任务表单提交地址与目标项目或执行不一致，未写入禅道。')
+        fields = parsed.fields
+        has_execution = any(name in fields for name in ('execution', 'executionID', 'execution_id'))
+        if has_execution and not execution:
+            raise Rejected('禅道建任务表单需要执行号。请先在项目中绑定禅道执行，不能把项目号当作执行号。')
+        if execution and not has_execution:
+            raise Rejected('已绑定禅道执行，但当前建任务表单不是执行表单，未写入禅道。')
+        for name in ('execution', 'executionID', 'execution_id'):
+            value = zentao_number(form_value(fields, name))
+            if value and (not execution or value != execution):
+                raise Rejected('建任务表单中的执行号与已绑定执行不一致，未写入禅道。')
+        for name in ('project', 'projectID', 'project_id'):
+            value = zentao_number(form_value(fields, name))
+            if value and value != project:
+                raise Rejected('建任务表单中的项目号与目标项目不一致，未写入禅道。')
+        return target, kind, project
+
+    def create_form(self, project, execution=''):
         """GET the create page to learn the execution's modules and confirm the form is available."""
-        path = f'/task-create-{project}-0-0.html'
+        target, kind, project = self.create_scope(project, execution)
+        path = f'/task-create-{target}-0-0.html'
         form = self.request(path, referer='/my-task-assignedTo.html')
-        if 'name' not in TaskForm(form, self.base, path).fields:
-            raise Rejected(f'禅道项目 #{project} 的建任务表单不可用，请确认项目编号和权限。')
+        parsed = TaskForm(form, self.base, path)
+        self.confirm_create_form(parsed, path, project, execution)
         modules = {}
         for value, label in re.findall(r'<option[^>]*value=[\'"](\d+)[\'"][^>]*>([^<]*)</option>',
                                        (re.search(r'<select[^>]*name=[\'"]module[\'"][^>]*>(.*?)</select>', form, re.S) or ['', ''])[1]):
             modules[value] = label.strip()
+        self._create_form = parsed
         return path, modules
 
-    def create_task(self, project, row):
-        """POST a new task. ``row`` carries name/type/pri/module/story/estimate/estStarted/deadline/assignedTo/desc."""
-        path, modules = self.create_form(project)
-        if row.get('module') and row['module'] not in modules and row['module'] != '0':
-            raise Rejected('所属模块不在该项目的可选范围内，请重新选择。')
-        payload = {
-            'project': project, 'module': row.get('module') or '0', 'type': row.get('type') or 'devel',
-            'pri': str(row.get('pri') or 3), 'story': row.get('story') or '0',
-            'assignedTo[]': row.get('assignedTo') or self.account, 'estimate': work_hours_text(row['estimate']),
-            'estStarted': row.get('estStarted') or '', 'deadline': row.get('deadline') or '',
-            'name': row['name'], 'desc': row.get('desc') or '', 'status': 'wait', 'multiple': '0',
-            'uid': f'{int(time.time() * 1000)}{random.randint(1000, 9999)}',
-        }
-        result = self.request(path, payload, referer=path, ajax=True)
+    def receipt_task_id(self, locate):
+        """Accept only a same-site task-view locate. Never guess ids from HTML or other pages."""
+        text = str(locate or '').strip()
+        if not text:
+            return ''
+        if text.lower().startswith(('javascript:', 'data:')):
+            raise UnconfirmedWrite('禅道创建回执无法核验，请勿重复提交。')
+        target = urljoin(self.base + '/', text)
+        if not same_site(self.base, target):
+            raise UnconfirmedWrite('禅道创建回执指向其他站点，结果未确认，请勿重复提交。')
+        match = re.fullmatch(r'/task-view-([1-9][0-9]{0,9})(?:\.html)?', urlsplit(target).path)
+        return match[1] if match else ''
+
+    def create_receipt(self, raw):
+        """Read a create receipt without executing scripts. Missing or conflicting ids stay unconfirmed."""
+        text = str(raw or '')
+        if extra_auth_text(text) or re.search(r'confirm\s*\(', text):
+            raise UnconfirmedWrite('禅道创建需要额外确认，结果未确认，请勿重复提交。')
+        if not text.lstrip().startswith('{'):
+            raise UnconfirmedWrite('禅道创建回执不是可核验的结构化结果，请勿重复提交。')
         try:
-            reply = self.json(result)
-        except ZenTaoError:
-            reply = {}
-        if reply.get('result') != 'success':
+            reply = self.json(text)
+        except ZenTaoError as error:
+            raise UnconfirmedWrite('禅道创建回执无法核验，请勿重复提交。') from error
+        if extra_auth_text(reply):
+            raise UnconfirmedWrite('禅道创建需要额外确认，结果未确认，请勿重复提交。')
+        if reply.get('result') == 'fail':
             raise Rejected(reply.get('message') or '禅道拒绝了新建任务，请核对必填项和权限。')
         ident = zentao_number(reply.get('id'))
-        locate = str(reply.get('locate') or '')
-        target = re.fullmatch(r'/?task-view-([1-9][0-9]{0,9})\.html', locate)
-        if target and ident and ident != target[1]:
-            raise Rejected('禅道返回的任务编号不一致，创建结果未确认，请勿重复提交。')
-        if not ident and not target:
-            raise Rejected('任务已提交，但未返回任务编号，请到禅道核对。')
-        return ident or target[1]
+        locate = str(reply.get('locate') or reply.get('location') or '')
+        located = self.receipt_task_id(locate)
+        if located and ident and ident != located:
+            raise UnconfirmedWrite('禅道返回的任务编号不一致，创建结果未确认，请勿重复提交。')
+        if not ident:
+            ident = located
+        if locate and not located and not ident:
+            raise UnconfirmedWrite('任务已提交，但回执没有有效任务号，请勿重复提交。')
+        if reply.get('result') not in (None, 'success') and not ident:
+            raise Rejected(reply.get('message') or '禅道拒绝了新建任务，请核对必填项和权限。')
+        if not ident:
+            raise UnconfirmedWrite('任务已提交，但未返回有效任务编号，请勿重复提交。')
+        return ident
+
+    def create_task(self, project, row, execution=''):
+        """POST a new task. ``row`` carries name/type/pri/module/story/estimate/estStarted/deadline/assignedTo/desc."""
+        path, modules = self.create_form(project, execution)
+        parsed = getattr(self, '_create_form', None) or TaskForm('', self.base, path)
+        target, kind, project_id = self.confirm_create_form(parsed, path, project, execution)
+        if row.get('module') and row['module'] not in modules and row['module'] != '0':
+            raise Rejected('所属模块不在该项目的可选范围内，请重新选择。')
+        fields = parsed.fields
+        assigned = row.get('assignedTo') or self.account
+        payload = hidden_payload(fields)
+        payload.update({
+            'module': row.get('module') or '0', 'type': row.get('type') or 'devel',
+            'pri': str(row.get('pri') or 3), 'story': row.get('story') or '0',
+            'estimate': work_hours_text(row['estimate']),
+            'estStarted': row.get('estStarted') or '', 'deadline': row.get('deadline') or '',
+            'name': row['name'], 'desc': row.get('desc') or '', 'status': 'wait', 'multiple': '0',
+            'uid': payload.get('uid') or f'{int(time.time() * 1000)}{random.randint(1000, 9999)}',
+        })
+        if execution:
+            payload['execution'] = execution
+        if 'project' in fields or kind == 'project' or execution:
+            payload['project'] = project_id
+        if 'assignedTo[]' in fields or 'assignedTo' not in fields:
+            payload['assignedTo[]'] = assigned
+        if 'assignedTo' in fields:
+            payload['assignedTo'] = assigned
+        destination = parsed.action or path
+        if not form_action_ok(self.base, path, destination) or not self.create_target_ok(destination, target):
+            raise Rejected('建任务表单提交地址无效，未写入禅道。')
+        try:
+            result = self.request(destination, payload, referer=path, ajax=True)
+        except ZenTaoError as error:
+            raise UnconfirmedWrite(f'禅道创建请求结果未知，请勿重复提交。{error}') from error
+        return self.create_receipt(result)
+
+    def write_form(self, key, kind, task=None):
+        """GET candidate forms for this task. POST is never retried on another route."""
+        task = task or {}
+        paths = [f'/task-{kind}-{key}.html?onlybody=yes']
+        if kind == 'assign':
+            paths[0] = f'/task-assign-{key}.html?onlybody=yes'
+            execution = zentao_number(task.get('execution_id'))
+            project = zentao_number(task.get('project_id'))
+            for scope in ((execution,) if execution else (project,)):
+                if zentao_number(scope):
+                    paths.append(f'/task-assignto-{scope}-{key}.html?onlybody=yes')
+                    paths.append(f'/task-assignTo-{scope}-{key}.html?onlybody=yes')
+        seen = []
+        for path in paths:
+            if path in seen:
+                continue
+            seen.append(path)
+            try:
+                html = self.request(path)
+            except ZenTaoError:
+                continue
+            parser = TaskForm(html, self.base, path)
+            if parser.complete and parser.fields:
+                return path, parser
+        label = '关闭' if kind == 'close' else '指派'
+        raise Rejected(f'任务 #{key} 的{label}表单不可用，请打开禅道核对任务状态和本人权限。')
 
     def change_task(self, key, kind, account, comment, check_revision):
         """Use the signed-in user's live form and POST only to this task's own endpoint."""
-        path = f'/task-{kind}-{key}.html?onlybody=yes'
-        fields = TaskForm(self.request(path), self.base, path).fields
+        task = self.details(key)
+        path, parser = self.write_form(key, kind, task)
+        fields = parser.fields
         label = '关闭' if kind == 'close' else '指派'
         target = 'assignedTo[]' if 'assignedTo[]' in fields else 'assignedTo'
         field = 'status' if kind == 'close' else target
-        if (field not in fields or 'comment' not in fields
-                or fields.get('taskID', {}).get('value', key) != key):
+        task_field = fields.get('taskID', {}).get('value') or fields.get('id', {}).get('value') or key
+        if (field not in fields or 'comment' not in fields or str(task_field) != key):
             raise Rejected(f'任务 #{key} 的{label}表单不可用，请打开禅道核对任务状态和本人权限。')
+        self.confirm_write_scope(key, kind, path, fields, task)
+        if extra_auth_text(fields) or any('confirm' in str(attr).lower() for attr in fields.values()):
+            raise Rejected(f'任务 #{key} 的{label}表单需要额外确认，未写入禅道。')
         if 'required' in fields['comment'] and not comment:
             raise ValueError('禅道要求填写备注。')
-        payload = {field: 'closed' if kind == 'close' else account, 'comment': comment}
+        payload = hidden_payload(fields)
+        payload.update({field: 'closed' if kind == 'close' else account, 'comment': comment})
+        if kind == 'assign':
+            if 'assignedTo' in fields:
+                payload['assignedTo'] = account
+            if 'assignedTo[]' in fields:
+                payload['assignedTo[]'] = account
+            if 'left' in fields and 'left' not in payload:
+                payload['left'] = form_value(fields, 'left', '')
+            if 'status' in fields and 'status' not in payload:
+                payload['status'] = form_value(fields, 'status', '')
+        destination = parser.action or path
+        if not form_action_ok(self.base, path, destination):
+            raise Rejected(f'任务 #{key} 的{label}表单提交地址无效。')
         check_revision()
-        result = self.json(self.request(path, payload, referer=path, ajax=True))
-        if result.get('result') != 'success':
-            raise Rejected(result.get('message') or f'禅道拒绝了{label}任务 #{key}，请核对任务状态和本人权限。')
+        try:
+            raw = self.request(destination, payload, referer=path, ajax=True)
+        except ZenTaoError as error:
+            raise UnconfirmedWrite(f'禅道{label}请求结果未知，请勿重复提交。{error}') from error
+        if extra_auth_text(raw) or re.search(r'confirm\s*\(', raw):
+            raise UnconfirmedWrite(f'禅道{label}需要额外确认，结果未确认，请勿重复提交。')
+        if str(raw).lstrip().startswith('{'):
+            result = self.json(raw)
+            if result.get('result') != 'success':
+                raise Rejected(result.get('message') or f'禅道拒绝了{label}任务 #{key}，请核对任务状态和本人权限。')
+        # HTML/JS receipts are ignored; the caller confirms by reading the task back.
 
-    def project_tasks(self, project):
+    def confirm_write_scope(self, key, kind, path, fields, task):
+        """Live assign/close forms must stay on this task's project and execution."""
+        label = '关闭' if kind == 'close' else '指派'
+        execution = zentao_number(task.get('execution_id'))
+        project = zentao_number(task.get('project_id'))
+        scoped = re.search(rf'task-assign(?:to|To)-([1-9]\d{{0,9}})-{re.escape(key)}', path)
+        if scoped:
+            expected = execution or project
+            if not expected or scoped[1] != expected:
+                raise Rejected(f'任务 #{key} 的{label}表单执行范围不一致，未写入禅道。')
+        for name in ('execution', 'executionID', 'execution_id'):
+            value = zentao_number(form_value(fields, name))
+            if value and (not execution or value != execution):
+                raise Rejected(f'任务 #{key} 的{label}表单执行号不一致，未写入禅道。')
+        for name in ('project', 'projectID', 'project_id'):
+            value = zentao_number(form_value(fields, name))
+            if value and project and value != project:
+                raise Rejected(f'任务 #{key} 的{label}表单项目号不一致，未写入禅道。')
+
+    def task_scope_ok(self, task, project, execution=''):
+        if any(zentao_number(task[k]) != project for k in ('projectID', 'project', 'project_id')
+               if task.get(k) not in (None, '')):
+            return False
+        if execution and any(zentao_number(task[k]) != execution for k in ('execution', 'executionID', 'execution_id')
+                             if task.get(k) not in (None, '')):
+            return False
+        return True
+
+    def project_tasks(self, project, execution=None):
         """Keep readable rows, but only confirm a consistent, fully enumerated project."""
         project = zentao_number(project)
+        execution = zentao_number(execution) if execution else ''
         if not project:
             raise ValueError('项目编号只能是正整数。')
-        rows, seen = {}, set()
+        kind, ident = ('execution', execution) if execution else ('project', project)
+        rows, seen, seen_pages = {}, set(), set()
         expected = None
         valid = True
         for page in range(1, 101):
             try:
-                data = self.view(f'/project-task-{project}-allTasks-id_desc-0-100-{page}.json')
+                data = self.read_page(kind, ident, page)
             except ZenTaoError:
                 if page == 1:
                     raise
                 break
-            info = data.get('project') or {}
-            if not isinstance(info, dict) or any(
-                    zentao_number(value) != project for value in (info.get('id'), data.get('projectID'))
-                    if value not in (None, '')):
+            info = data.get('project') or data.get('execution') or {}
+            if not isinstance(info, dict):
+                if page == 1:
+                    raise ZenTaoError('禅道返回的项目编号与所选项目不一致。')
+                break
+            if execution:
+                execution_info = data.get('execution') if isinstance(data.get('execution'), dict) else {}
+                exec_ids = [execution_info.get('id'), data.get('executionID')]
+                if any(zentao_number(value) != execution for value in exec_ids if value not in (None, '')):
+                    if page == 1:
+                        raise ZenTaoError('禅道返回的执行编号与所选执行不一致。')
+                    break
+                project_ids = [data.get('projectID'), (data.get('project') or {}).get('id')
+                               if isinstance(data.get('project'), dict) else None,
+                               execution_info.get('project')]
+                if any(zentao_number(value) != project for value in project_ids if value not in (None, '')):
+                    if page == 1:
+                        raise ZenTaoError('禅道返回的项目编号与所选项目不一致。')
+                    break
+            elif any(zentao_number(value) != project for value in (info.get('id'), data.get('projectID'))
+                     if value not in (None, '')):
                 if page == 1:
                     raise ZenTaoError('禅道返回的项目编号与所选项目不一致。')
                 break
@@ -524,26 +988,31 @@ class ZenTao:
                 break
             if str(pager.get('pageID', page)) != str(page):
                 break
+            page_keys = []
             for task in tasks.values() if isinstance(tasks, dict) else tasks:
                 key = zentao_number(task.get('id')) if isinstance(task, dict) else ''
+                page_keys.append(key)
                 if not key or key in seen:
                     valid = False
                     continue
                 seen.add(key)
                 if task.get('deleted') in (1, '1'):
                     continue
-                if any(zentao_number(task[k]) != project for k in ('projectID', 'project', 'project_id')
-                       if task.get(k) not in (None, '')):
+                if not self.task_scope_ok(task, project, execution):
                     valid = False
                     continue
                 row = self.task_fields(task, data.get('users'), dict(info, id=project))
                 row.update(project_start=info.get('begin') or info.get('start'), project_end=info.get('end'))
                 rows[key] = row
+            marker = tuple(page_keys)
+            if marker in seen_pages:
+                break
+            seen_pages.add(marker)
             if not ('pageTotal' in pager or 'recTotal' in pager) or any(
                     not re.fullmatch('[0-9]{1,10}', str(pager[k]))
                     for k in ('recPerPage', 'pageTotal', 'recTotal') if k in pager):
                 break
-            size = int(pager.get('recPerPage', 100))
+            size = int(pager['recPerPage']) if 'recPerPage' in pager else (len(tasks) or 20)
             if not size or len(tasks) > size or (page > 1 and not tasks):
                 break
             total = int(pager['recTotal']) if 'recTotal' in pager else None
@@ -558,7 +1027,9 @@ class ZenTao:
                 if len(tasks) != min(size, total - (page - 1) * size):
                     break
             if page >= pages:
-                return list(rows.values()), valid and (total is None or len(seen) == total)
+                complete = valid and (total is None or len(seen) == total)
+                # A single configured execution is not proof that the whole project was listed.
+                return list(rows.values()), complete and not execution
             if not tasks or ('recPerPage' in pager and len(tasks) != size):
                 break
         return list(rows.values()), False

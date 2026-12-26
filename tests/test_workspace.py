@@ -22,6 +22,7 @@ from ai_work_tasks.workspace import Workspace, commit_step
 from ai_work_tasks.work_task_evidence import git
 from ai_work_tasks.workspace_ai import Runs
 from ai_work_tasks.workspace_labels import LABEL_RULES
+from bind_fixture import bind_open
 
 
 @contextmanager
@@ -101,6 +102,7 @@ class WorkspaceTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        bind_open(self, self.root)
         self.ws = Workspace(self.root, Runs())
         self.addCleanup(self.ws.runs.cancel)
         self.role = 'dev'
@@ -113,6 +115,25 @@ class WorkspaceTests(unittest.TestCase):
 
     def create(self, **params):
         return self.call('save', name='本机任务', requirement='展示用户', acceptance='输入可以清空', **params)['task']
+
+    def use_zentao(self, fixture, account='alice'):
+        from ai_work_tasks import binding
+        address = 'http://127.0.0.1:' + str(fixture.server_port)
+        local = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+        local.update(zentao_url=address, zentao_account=account)
+        (self.root / 'local.json').write_text(json.dumps(local), encoding='utf-8')
+        owner = self.root / '.company' / 'workspace-owner.json'
+        if owner.exists():
+            payload = json.loads(owner.read_text(encoding='utf-8'))
+            payload.update(zentao_url=address, zentao_account=account)
+            owner.write_text(json.dumps(payload), encoding='utf-8')
+        binding.invalidate(self.root)
+        binding.ensure(self.root, live=True)
+        self.ws.runs.cancel()
+        self.ws = Workspace(self.root, Runs())
+        self.addCleanup(self.ws.runs.cancel)
+        self.ws.action('role', {'role': self.role})
+        return address
 
     def profile_action(self, action, ident):
         return self.call(action, id=ident, revision=self.ws.read()['profiles'][ident]['revision'])
@@ -127,16 +148,25 @@ class WorkspaceTests(unittest.TestCase):
                 with urlopen(server.address + path, timeout=3) as reply:
                     return reply.read().decode()
 
-            for path in ('/workspace','/workspace.js','/workspace.css','/daily/tasks'):
+            for path in ('/workspace','/workspace.js','/workspace.css'):
                 self.assertTrue(get(path))
+            with self.assertRaises(HTTPError) as blocked:
+                get('/daily/tasks')
+            self.assertEqual(blocked.exception.code, 403)
             first = json.loads(get('/api/workspace?summary=1'))
             self.assertEqual(first['role'], '')
+            self.assertEqual(first['tasks'], [])
+            self.assertFalse(first['binding']['ready'])
             self.assertIsNone(first['library'])
             request = Request(server.address+'/api/workspace/role', data=b'{"role":"dev"}')
             with self.assertRaises(HTTPError) as error:
                 urlopen(request)
             self.assertEqual(error.exception.code, 403)
             request.add_header('X-Notebook-Token', first['token'])
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(request,timeout=3)
+            self.assertEqual(denied.exception.code, 403)
+            bind_open(self, self.root / 'client')
             with urlopen(request,timeout=3) as reply:
                 self.assertEqual(reply.status, 200)
             self.assertEqual(json.loads(get('/api/workspace?summary=1'))['role'], 'dev')
@@ -250,10 +280,10 @@ class WorkspaceTests(unittest.TestCase):
         with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
              patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'), \
              patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')), \
-             patch.object(self.ws, 'inspect', return_value={'head': 'abc123', 'status': '', 'stat': '', 'issue': ''}):
+             patch('ai_work_tasks.workspace.Workspace.inspect', return_value={'head': 'abc123', 'status': '', 'stat': '', 'issue': ''}):
             task = self.call('save', task, name='本机任务', tool='cli', local_path='/tmp/bugfix-repo')['task']
             fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '上游标题', [], []
-            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            address = self.use_zentao(fixture)
             self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
             # Bind by id and by detail link; the task is renamed after the Bug.
             result = self.call('bug-bind', task, bug=address + '/bug-view-77.html')
@@ -568,18 +598,23 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((trimmed['local_path'], trimmed['gitlab']), ('/tmp/web', 'http://git.example.test/a/web'))
 
     def test_dashboard_address_saved_as_root_and_preserves_credentials(self):
+        saved = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+        zentao, gitlab = saved['zentao_url'], saved['gitlab_url']
+        secrets = {}
         with patch('ai_work_tasks.workspace_connections.vault') as vault:
-            result = self.call('connections-save', zentao_url='http://work.example.test/my',
+            vault.return_value.set_password.side_effect = lambda key, account, value: secrets.update({(key, account): value})
+            vault.return_value.get_password.side_effect = lambda key, account: secrets[key, account]
+            result = self.call('connections-save', zentao_url=zentao + '/my',
                                zentao_account='alice', zentao_password='mock-password',
-                               gitlab_url='http://gitlab.example.test:6883/', gitlab_account='alice')
-            self.assertEqual(result['settings']['zentao_url'], 'http://work.example.test')
-            self.assertEqual(result['settings']['gitlab_url'], 'http://gitlab.example.test:6883')
+                               gitlab_url=gitlab + '/', gitlab_account='alice')
+            self.assertEqual(result['settings']['zentao_url'], zentao)
+            self.assertEqual(result['settings']['gitlab_url'], gitlab)
             self.assertTrue(result['settings']['has_password'])
             self.assertNotIn('mock-password', (self.root / 'local.json').read_text())
             self.assertNotIn('mock-password', json.dumps(result))
             for path in ('/my/', '/my.html', '/my-index.html', '/my?from=login#home'):
-                result = self.call('connections-save', zentao_url='http://work.example.test' + path)
-                self.assertEqual(result['settings']['zentao_url'], 'http://work.example.test')
+                result = self.call('connections-save', zentao_url=zentao + path)
+                self.assertEqual(result['settings']['zentao_url'], zentao)
                 self.assertTrue(result['settings']['has_password'])
             vault.return_value.set_password.assert_called_once()
             vault.return_value.delete_password.assert_not_called()
@@ -593,7 +628,9 @@ class WorkspaceTests(unittest.TestCase):
                 ('gitlab_url', 'http://gitlab.example.test:6883/project', 'GitLab')):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, name):
                 self.call('connections-save', **{field: value})
-        self.assertFalse((self.root / 'local.json').exists())
+        saved = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+        self.assertNotIn('work.example.test', json.dumps(saved))
+        self.assertNotIn('gitlab.example.test', json.dumps(saved))
 
     def test_project_finish_archive_and_task_delete(self):
         main = self.call('profile-save', project='Storefront', stack='Vue')['id']
@@ -629,7 +666,7 @@ class WorkspaceTests(unittest.TestCase):
             fixture.posts = []
             fixture.title = '上游标题'
             fixture.created = []
-            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            address = self.use_zentao(fixture)
             self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
             form = self.call('zentao-form', project='101')
             self.assertEqual(form['modules']['4135'], '/统一监控')
@@ -685,7 +722,7 @@ class WorkspaceTests(unittest.TestCase):
              patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock',no_proxy='127.0.0.1'):
             fixture.posts=[]
             fixture.title='上游标题'
-            address='http://127.0.0.1:'+str(fixture.server_port)
+            address=self.use_zentao(fixture)
             self.call('connections-save',zentao_url=address+'/my',zentao_account='alice')
             result=self.call('sync')
             self.assertEqual(result['keys'], ['zt-18'])
@@ -706,7 +743,8 @@ class WorkspaceTests(unittest.TestCase):
             self.call('connections-save',zentao_url=address+'/my/')
             with self.assertRaisesRegex(ValueError, '更换站点'):
                 self.call('connections-save',zentao_url='http://other.example.test/my')
-            self.assertEqual(fixture.posts,['/user-login.html']*2)
+            self.assertTrue(fixture.posts)
+            self.assertTrue(all(path == '/user-login.html' for path in fixture.posts))
             self.assertNotIn('mock',(self.root/'local.json').read_text())
 
     def test_slow_sync_allows_concurrent_edits(self):

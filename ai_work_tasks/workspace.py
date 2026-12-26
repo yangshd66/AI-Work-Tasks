@@ -5,7 +5,7 @@ import shutil
 from urllib.parse import urlsplit
 
 from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
-from . import admin_session, company, company_config, work_progress
+from . import admin_session, binding, company, company_config, work_progress
 from .admin_session import AccessDenied
 from .runtime import disk_lock, now
 from pathlib import Path
@@ -215,17 +215,21 @@ class Workspace:
         self.path = root / 'workspace.json'
         self.runs = runs
         self.admin = admin_password is not None
-        snapshot = company.refresh(root, management=self.admin)
-        self._company = snapshot.locked
         if self.admin:
+            binding.require_admin(root)
+            snapshot = company.refresh(root, management=True)
+            self._company = snapshot.locked
             self._principal = admin_session.authorize(root, snapshot, admin_password)
             return
+        snapshot = company.refresh(root, management=False)
+        self._company = snapshot.locked
         self._store = TaskStore(root)
         if self.path.exists():
             with self.store.lock():
                 local = read_workspace(root, snapshot)
                 if local.migrating:
                     local.write(self.path)
+        binding.ensure(root, live=True)
 
     def _personal(self):
         if self.admin:
@@ -242,8 +246,10 @@ class Workspace:
         # Never overlay private tasks, folders or project overrides in management.
         if self._principal:
             try:
+                if not binding.ready(self.root) or not binding.owner_matches(self.root):
+                    raise AccessDenied('管理员入口需要先完成并验证 GitLab 与禅道双账号绑定。')
                 snapshot = company.refresh(self.root, management=True)
-            except (OSError, ValueError):
+            except (OSError, ValueError, AccessDenied):
                 self._principal = ''
             else:
                 if (snapshot.member.get('admin') is True and snapshot.principal
@@ -256,6 +262,7 @@ class Workspace:
 
     def check_daily(self, write=False, role=None):
         self._personal()
+        binding.require(self.root)
         snapshot = company.current(self.root)
         if role is not None and (role == 'admin' or role != read_workspace(self.root, snapshot)['role']):
             raise AccessDenied('每日任务岗位与本人身份不一致。')
@@ -332,6 +339,13 @@ class Workspace:
         return item
 
     def state(self, summary=False):
+        if not self.admin and (not binding.ready(self.root) or not binding.owner_matches(self.root)):
+            snapshot = company.current(self.root)
+            status = binding.public_status(self.root)
+            return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
+                        tasks=[], role='', identity=snapshot.identity(''),
+                        defaults={}, recommendations={}, team_rules='', profiles=[],
+                        library=None, connections={}, directory='', runs=[], binding=status)
         local = self.read()
         role = local['role']
         if self.admin:
@@ -369,7 +383,7 @@ class Workspace:
                     team_rules=local.snapshot.config.get('rules', ''),
                     profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
                     library=library, connections=connections.settings(self.root), directory=str(self.root),
-                    runs=self.runs.state(summary))
+                    runs=self.runs.state(summary), binding=binding.public_status(self.root))
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
@@ -378,6 +392,7 @@ class Workspace:
         return record
 
     def attachment(self, key, ident):
+        binding.require(self.root)
         data = self.store.read()
         week, task = self.record(self.read(), data, key)
         files = self.store.attachments(data, task['id']) if week else task.get('attachments', [])
@@ -887,12 +902,24 @@ class Workspace:
             if not project:
                 raise ValueError('请填写项目名称。')
             zt = field(body, 'zentao_id', 200)
+            execution = field(body, 'zentao_execution_id', 200)
             # Accept pasted ZenTao links such as .../project-task-101-unclosed.html.
+            # execution-task links carry the execution id, which must not be stored as the project id.
+            if re.search(r'execution(?:-task)?-(\d+)', zt):
+                raise ValueError('请填写禅道项目编号；执行号请填在执行编号中，不能把执行链接当作项目。')
             link = re.search(r'project(?:-task)?-(\d+)', zt)
             if link:
                 zt = link.group(1)
             if zt and not zt.isdigit():
                 raise ValueError('请填写禅道项目编号，或直接粘贴禅道项目链接。')
+            execution_link = re.search(r'execution(?:-task)?-(\d+)', execution)
+            if execution_link:
+                execution = execution_link.group(1)
+            if execution and not zentao_number(execution):
+                raise ValueError('请填写禅道执行编号，或直接粘贴执行任务链接。')
+            if execution and not zt:
+                raise ValueError('填写执行号前请先绑定禅道项目编号。')
+            execution = zentao_number(execution)
             # Two-level structure: a main project (e.g. a storefront)
             # owns sub projects (e.g. "Storefront 2.3"). Sub projects carry the
             # zentao binding; main projects are local-only containers.
@@ -983,6 +1010,7 @@ class Workspace:
                                  note=values['rules'] if values['rules'] else front.get('note', ''))
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
+                                   zentao_execution_id=execution,
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
                                    status=old.get('status', ''), sides=chosen, backend=backend,
                                    repositories=repositories)
@@ -1066,6 +1094,29 @@ class Workspace:
     def action(self, name, body, *, staged=None):
         if self.admin:
             return self._admin_action(name, body)
+        if name in ('binding-save', 'binding-verify', 'binding-oauth-start'):
+            if name == 'binding-save':
+                return binding.save(self.root, body)
+            if name == 'binding-verify':
+                binding.invalidate(self.root)
+                binding.verify(self.root)
+                return {'binding': binding.public_status(self.root)}
+            origin = getattr(self, 'http_origin', '')
+            redirect = (origin + '/oauth/gitlab/callback') if origin else (body.get('redirect_uri') or '')
+            return binding.oauth_start(self.root, redirect)
+        if not binding.ready(self.root):
+            if name in ('identity', 'company-config'):
+                if body.get('refresh') is True:
+                    company.refresh(self.root)
+                    binding.ensure(self.root, live=True)
+                if not binding.ready(self.root):
+                    snapshot = company.current(self.root)
+                    result = {'identity': snapshot.identity(''), 'binding': binding.public_status(self.root)}
+                    if name == 'company-config':
+                        result['config'] = {}
+                    return result
+            else:
+                raise AccessDenied(binding.public_status(self.root)['message'])
         local = self.read()
         role = local['role']
         requested = body.get('role', role)
@@ -1086,9 +1137,10 @@ class Workspace:
         if name in ('identity', 'company-config'):
             if body.get('refresh') is True:
                 company.refresh(self.root)
+                binding.ensure(self.root, live=True)
                 local = self.read()
             snapshot = local.snapshot
-            result = {'identity': snapshot.identity(local['role'])}
+            result = {'identity': snapshot.identity(local['role']), 'binding': binding.public_status(self.root)}
             if name == 'company-config':
                 # The employee client already has its own binding in identity.
                 # Only the management editor needs the directory of other staff.
@@ -1097,11 +1149,15 @@ class Workspace:
         if name in ('connections-save', 'connections-test'):
             if role and body.get('role') != role:
                 raise AccessDenied('请使用当前岗位更新连接设置。')
-            result = connections.action(self.root, name, body)
+            if name == 'connections-save':
+                result = binding.save_connections(self.root, body)
+            else:
+                result = connections.action(self.root, name, body)
             if name == 'connections-save' and local.snapshot.locked:
                 company.refresh(self.root)
                 local = self.read()
                 result.update(identity=local.snapshot.identity(local['role']), settings=connections.settings(self.root))
+            result['binding'] = binding.public_status(self.root)
             return result
         if name == 'detail':
             data = self.store.read()

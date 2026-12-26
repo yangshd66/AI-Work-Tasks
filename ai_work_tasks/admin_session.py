@@ -27,6 +27,8 @@ def _derive(password, salt):
 
 def initialize(root, password):
     """Private CLI/desktop entry only. No HTTP enrollment or overwrite."""
+    from . import binding
+    binding.require_admin(root)
     identity = _designated(company.refresh(root, management=True))
     salt = secrets.token_bytes(32)
     record = dict(identity=identity, salt=salt.hex(), verifier=_derive(password, salt))
@@ -37,6 +39,9 @@ def initialize(root, password):
 
 
 def authorize(root, snapshot, password):
+    from . import binding
+    if not binding.ready(root):
+        raise AccessDenied('管理员入口需要先完成并验证 GitLab 与禅道双账号绑定。')
     identity = _designated(snapshot)
     try:
         record = json.loads((root / '.company' / 'admin.json').read_text(encoding='utf-8'))

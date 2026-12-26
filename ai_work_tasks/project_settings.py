@@ -108,7 +108,8 @@ class WorkspaceView(dict):
             personal = original or {}
             custom = overrides.get(ident, {})
             project = dict.fromkeys(PROFILE, '')
-            project.update(repositories=[], release='', parent_id='', zentao_id='', start='', end='', status='')
+            project.update(repositories=[], release='', parent_id='', zentao_id='', zentao_execution_id='',
+                           start='', end='', status='')
             project.update(source)
             project.update(company=True, stories=custom.get('stories', personal.get('stories', [])),
                            revision=company.digest([snapshot.version, source, custom, personal]))

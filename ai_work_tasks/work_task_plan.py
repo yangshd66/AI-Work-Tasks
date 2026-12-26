@@ -159,20 +159,28 @@ def gitlab_token(root, settings):
     return token
 
 
-def gitlab_api(root, settings=None):
+def gitlab_auth_headers(token, settings=None):
+    """Send one GitLab auth header: Bearer for OAuth tokens, PRIVATE-TOKEN otherwise."""
+    if (settings or {}).get('gitlab_auth') == 'oauth':
+        return {'Authorization': 'Bearer ' + token}
+    return {'PRIVATE-TOKEN': token}
+
+
+def gitlab_api(root, settings=None, *, token=None):
     """GET-only GitLab client. Never follow a redirect carrying the token off site."""
     if settings is None:
         settings = bound_settings(root, 'gitlab')
     if not settings.get('gitlab_url'):
         return None
     base = service_url(settings['gitlab_url'], service='gitlab')
-    token = gitlab_token(root, settings)
+    token = token if token is not None else gitlab_token(root, settings)
     if not token:
         return None
     opener = build_opener(SameSiteRedirect())
+    headers = gitlab_auth_headers(token, settings)
 
     def api(path):
-        request = Request(base + '/api/v4/' + path, headers={'PRIVATE-TOKEN': token})
+        request = Request(base + '/api/v4/' + path, headers=headers)
         try:
             with opener.open(request, timeout=20) as response:
                 return json.load(response)

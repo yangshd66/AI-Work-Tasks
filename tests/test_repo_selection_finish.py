@@ -54,6 +54,8 @@ class WorkspaceRepoTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        from bind_fixture import bind_open
+        bind_open(self, self.root)
         self.ws = Workspace(self.root, Runs())
         self.addCleanup(self.ws.runs.cancel)
         self.role = 'dev'
@@ -178,6 +180,8 @@ class NonCodeFinishTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        from bind_fixture import bind_open
+        bind_open(self, self.root)
         self.store = TaskStore(self.root)
         self.data = {}
         self.week = self.store.week(self.data, self.day)

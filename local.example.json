@@ -11,5 +11,6 @@
   "gitlab_aliases": [],
   "gitlab_account": "",
   "gitlab_token_file": "",
+  "gitlab_oauth_client_id": "",
   "branch_suffixes": ["dev"]
 }

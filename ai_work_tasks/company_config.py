@@ -11,8 +11,8 @@ ACCOUNT = r'[A-Za-z0-9_.@-]{1,100}'
 PATH = r'[\w.-]+(?:/[\w.-]+)+'
 BRANCH = r'[\w./-]+'
 RECOMMENDED = {'branch': 180, 'stack': 200, 'rules': 6000, 'ide': 100, 'tool': 20, 'model': 100}
-PROJECT = dict(RECOMMENDED, id=64, parent_id=64, project=200, zentao_id=10, release=100,
-               start=10, end=10, status=20)
+PROJECT = dict(RECOMMENDED, id=64, parent_id=64, project=200, zentao_id=10, zentao_execution_id=10,
+               release=100, start=10, end=10, status=20)
 REPO = {'id': 64, 'name': 100, 'side': 20, 'path': 400, 'url': 1500, 'branch': 180, 'note': 6000}
 
 
@@ -50,7 +50,8 @@ def bootstrap(root):
     check(isinstance(source, dict))
     if type(source.get('project')) is int:
         source['project'] = str(source['project'])
-    fields(source, {'gitlab_url': 1500, 'project': 400, 'file': 400, 'branch': 180})
+    fields(source, {'gitlab_url': 1500, 'project': 400, 'file': 400, 'branch': 180,
+                    'gitlab_oauth_client_id': 200})
     check(source.get('file') and safe_path('root/' + source['file']) and source.get('branch'))
     project = source.get('project', '')
     check(re.fullmatch(r'[1-9]\d*', project) or safe_path(project))
@@ -94,9 +95,12 @@ def validate(config, source):
               '请填写项目名称和唯一项目 ID。')
         ids[ident] = row
         number = row.get('zentao_id', '')
+        execution = row.get('zentao_execution_id', '')
         if row.get('parent_id') or number:
             check(re.fullmatch(r'[1-9]\d*', number) and number not in zentao, '禅道项目编号缺失或重复。')
             zentao.add(number)
+        if execution:
+            check(number and re.fullmatch(r'[1-9]\d*', execution), '禅道执行号须为数字，且需同时填写项目编号。')
         start, end = row.get('start'), row.get('end')
         check(all(not v or date.fromisoformat(v).isoformat() == v for v in (start, end))
               and not (start and end and start > end), '项目日期无效。')

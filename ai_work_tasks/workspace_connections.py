@@ -12,7 +12,7 @@ from .runtime import atomic, configuration, json_text, service_url
 from .project_settings import read_workspace
 from .work_task_plan import connect_gitlab
 from .work_tasks import TaskStore, clean, monday, workday
-from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id, zentao_number
+from .zentao_tasks import UnconfirmedWrite, ZenTao, ZenTaoError, login_file, task_id, zentao_number
 from .workspace_ai import TOOLS as TOOL_ORDER
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
@@ -167,6 +167,8 @@ def save_settings(root, body):
         if changed_binding('zentao'):
             if old.get('zentao_url') and any(w['tasks'] for w in store.read().values()):
                 raise ValueError('当前目录已有禅道记录，更换站点或账号请使用新的数据目录。')
+        from . import binding
+        binding.guard_settings_write(root, old, cfg, body)
         added, retired = [], []
         try:
             for service, field in SERVICES.items():
@@ -243,6 +245,25 @@ def assignee(value):
     return account
 
 
+def bound_execution(root, project, requested=''):
+    """Use only an explicitly bound execution id. Never infer one from the project number."""
+    requested = zentao_number(requested) if requested not in (None, '') else ''
+    local = read_workspace(root)
+    bound = set()
+    for profile in (local.get('profiles') or {}).values():
+        if zentao_number(profile.get('zentao_id')) == project:
+            ident = zentao_number(profile.get('zentao_execution_id'))
+            if ident:
+                bound.add(ident)
+    if requested:
+        if requested not in bound:
+            raise ValueError('执行号与已绑定配置不一致，不能猜测禅道执行号。')
+        return requested
+    if len(bound) > 1:
+        raise ValueError('同一禅道项目绑定了多个执行号，请核对配置。')
+    return next(iter(bound), '')
+
+
 def action(root, name, body, *, management=None):
     if management is not None:
         if (name not in ('zentao-scores', 'zentao-competence') or not management.principal
@@ -258,7 +279,8 @@ def action(root, name, body, *, management=None):
         if not project:
             raise ValueError('请先为子项目绑定禅道项目。')
         company.require_employee(root, body.get('role'))
-        _, modules = ZenTao(root).create_form(project)
+        execution = bound_execution(root, project, body.get('zentao_execution_id') or body.get('execution'))
+        _, modules = ZenTao(root).create_form(project, execution)
         return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
     if name == 'zentao-create':
         if body.get('confirmed') is not True:
@@ -295,13 +317,23 @@ def action(root, name, body, *, management=None):
             raise ValueError('截止日期不能早于开始日期。')
         day = workday(body.get('day'))
         verified = company.require_employee(root, body.get('role'))
+        execution = bound_execution(root, project, body.get('zentao_execution_id') or body.get('execution'))
         client = ZenTao(root)
-        ident = client.create_task(project, row)
+        try:
+            ident = client.create_task(project, row, execution)
+        except UnconfirmedWrite as error:
+            return dict(id='', keys=[], confirmed=False, warning=str(error),
+                        message=str(error) if '请勿重复' in str(error) else str(error) + '请勿重复提交。')
+        except ZenTaoError:
+            raise
         expected = dict(id=ident, project_id=project, zentao_story_id=zentao_number(row['story']),
                         name=row['name'], task_type_raw=row['type'],
                         assignee_account=row['assignedTo'] or client.account)
+        if execution:
+            expected['execution_id'] = execution
         result = sync(root, day, ident, client=client, expected=expected, verified=verified)
-        result.update(id=ident, url=f'/task-view-{ident}.html', confirmed='zt-' + ident in result['keys'])
+        result.update(id=ident, url=f'/task-view-{ident}.html', confirmed='zt-' + ident in result['keys'],
+                      project_id=project, execution_id=execution)
         if not result['confirmed']:
             result['warning'] = result['message'] = f'禅道已返回任务 #{ident}，回读未确认，请勿重复创建。'
         return result
@@ -374,21 +406,31 @@ def zentao_write(root, name, body, original, check_revision, *, verified=None):
         raise ZenTaoError(f'任务 #{ident} 已关闭，无需重复操作。')
     if kind == 'assign' and before['assignee_account'] == account:
         raise ZenTaoError(f'任务 #{ident} 已指派给 {account}，无需重复操作。')
-    fields = ('url', 'project_id', 'zentao_story_id', 'name', 'status', 'assignee_account', 'updated_at')
+    fields = ('url', 'project_id', 'execution_id', 'zentao_story_id', 'name', 'status', 'assignee_account', 'updated_at')
     if not before['status'] or any(original[k] != before[k] for k in fields if k in original):
         raise FileExistsError('禅道任务已经变化，请同步后重新确认。')
-    client.change_task(ident, kind, account, comment, check_revision)
+    if original.get('execution_id') and before.get('execution_id') != original.get('execution_id'):
+        raise FileExistsError('禅道任务已经变化，请同步后重新确认。')
+    if original.get('project_id') and before.get('project_id') != original.get('project_id'):
+        raise FileExistsError('禅道任务已经变化，请同步后重新确认。')
+    warning = ''
+    try:
+        client.change_task(ident, kind, account, comment, check_revision)
+    except UnconfirmedWrite as error:
+        warning = str(error)
     result = dict(key='zt-' + ident, id=ident, confirmed=False, task=None,
                   before={k: before[k] for k in ('status', 'assignee_account', 'owner')})
     try:
         after = client.details(ident)
     except (ZenTaoError, OSError, ValueError) as error:
-        result['warning'] = result['message'] = f'禅道已接受请求，回读未确认，请勿重复提交。{error}'
+        result['warning'] = result['message'] = warning or f'禅道已接受请求，回读未确认，请勿重复提交。{error}'
+        if '请勿重复' not in result['warning']:
+            result['warning'] = result['message'] = result['warning'] + '请勿重复提交。'
         return result
     result['task'] = after
     expected = ('assignee_account', account) if kind == 'assign' else ('status', 'closed')
     if (after.get(expected[0]) != expected[1] or not after.get('status')
-            or any(after.get(k) != before.get(k) for k in ('id', 'project_id', 'zentao_story_id'))):
+            or any(after.get(k) != before.get(k) for k in ('id', 'project_id', 'execution_id', 'zentao_story_id'))):
         result['warning'] = result['message'] = '禅道已接受请求，回读内容不一致，结果未确认，请勿重复提交。'
         return result
     return dict(result, confirmed=True, message='已写入禅道并回读确认。')

@@ -16,6 +16,8 @@ class WorkHoursTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+        from bind_fixture import bind_open
+        bind_open(self, self.root)
         self.task = dict(id='12345', name='页面问题修复', active=True, remaining=32, status='doing',
                          mapping=dict(repo='web', version='v1/dev'))
         self.store = TaskStore(self.root)

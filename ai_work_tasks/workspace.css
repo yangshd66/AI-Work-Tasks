@@ -127,6 +127,10 @@ button.mini[data-action*=delete]:hover,button.mini[data-action^=remove]:hover { 
 .choice[aria-pressed=true] { border-color:var(--tone); box-shadow:0 0 0 1px var(--tone),0 8px 20px #152e230b; background:linear-gradient(180deg,var(--card) 15%,var(--pale)) }
 .choice[aria-pressed=true] i { color:white; border-color:var(--tone); background:var(--tone) }
 .onboarding .actions,.blank .actions { justify-content:center }
+.binding-page main { text-align:left; width:min(100%,640px) }
+.binding-page .stack { display:grid; gap:12px; margin-top:20px }
+.binding-page .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px }
+@media (max-width:640px) { .binding-page .grid { grid-template-columns:1fr } }
 .enter.primary { min-width:195px; min-height:46px; font-size:15px; gap:16px; border-radius:10px }
 .enter.primary:disabled { opacity:1; background:var(--chip); color:var(--muted); border-color:var(--line-strong); box-shadow:none; filter:none }
 .shell { display:grid; height:100vh; grid-template-columns:204px minmax(0,1fr); grid-template-rows:minmax(0,1fr) }

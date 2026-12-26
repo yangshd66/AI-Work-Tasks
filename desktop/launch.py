@@ -108,7 +108,8 @@ def run(root, test=False, daily=False):
             webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
             webview.settings['ALLOW_DOWNLOADS'] = True
             route = '/workspace'
-            if daily and (test or read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa')):
+            from ai_work_tasks import binding
+            if daily and (test or (binding.ready(root) and read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa'))):
                 route = '/daily/tasks?from=workspace&generate=1'
             window = webview.create_window('AI Work · 工时填报' if daily else 'AI Work Tasks', server.address + route,
                                            width=1320, height=860, min_size=(980, 670),
@@ -152,24 +153,7 @@ def run(root, test=False, daily=False):
                         if wait_until("document.querySelector('#draft-feedback')?.innerText.includes('本周还没有任务')"):
                             passed.set()
                         return
-                    if not wait_until("document.querySelectorAll('[data-role]').length >= 4"):
-                        return
-                    window.run_js("document.querySelector('[data-role=dev]').click()")
-                    window.run_js("document.querySelector('[data-action=choose-role]').click()")
-                    if not wait_until("!!document.querySelector('[data-action=nav][data-id=tasks]')"):
-                        return
-                    window.run_js("document.querySelector('[data-action=nav][data-id=tasks]').click()")
-                    if not wait_until("!!document.querySelector('[data-action=new]')"):
-                        return
-                    window.run_js("document.querySelector('[data-action=new]').click()")
-                    if not wait_until("!!document.querySelector('[name=name]')"):
-                        return
-                    window.run_js("""document.querySelector('[name=name]').value = '工作台自测';
-                                    document.querySelector('[data-action=save]').click()""")
-                    if not wait_until("document.querySelector('.row.selected')?.innerText.includes('工作台自测')"):
-                        return
-                    window.run_js("document.querySelector('a.nav[href*=daily]').click()")
-                    if wait_until("!!document.querySelector('#generate-draft')"):
+                    if wait_until("!!document.querySelector('#binding-form') && !document.querySelector('[data-role]')"):
                         passed.set()
                 finally:
                     window.destroy()

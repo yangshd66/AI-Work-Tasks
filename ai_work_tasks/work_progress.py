@@ -222,7 +222,11 @@ def progress(root, local, *, project='', today=None, client=None, api=None):
 
     for number, profile in bindings.items():
         try:
-            tasks, complete = client.project_tasks(number)
+            execution = zentao_number(profile.get('zentao_execution_id'))
+            if execution:
+                tasks, complete = client.project_tasks(number, execution)
+            else:
+                tasks, complete = client.project_tasks(number)
         except (ZenTaoError, OSError, ValueError) as error:
             unconfirmed.append(dict(scope=f'project:{number}', project=number, reason=str(error)))
             continue
@@ -264,8 +268,10 @@ def progress(root, local, *, project='', today=None, client=None, api=None):
                 risks.append(dict(risk, kind='missing', field='zentao_story_id'))
             items.append(task)
         if not complete:
-            unconfirmed.insert(0, dict(scope=f'project:{number}', project=number,
-                                       reason='禅道项目任务分页或编号不完整，仅展示已核实的记录。'))
+            reason = ('仅读取了已配置的执行任务，不能视为整个项目已确认。'
+                      if profile.get('zentao_execution_id') else
+                      '禅道项目任务分页或编号不完整，仅展示已核实的记录。')
+            unconfirmed.insert(0, dict(scope=f'project:{number}', project=number, reason=reason))
         for story, members in grouped.items():
             group = _story_group(number, story, members, complete)
             stories.append(group)

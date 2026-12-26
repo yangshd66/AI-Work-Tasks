@@ -555,7 +555,8 @@ function editProfile(id, source={}) {
         sub?'例如订单管理 2.3':'主项目名称，如示例商城、库存系统','maxlength="200"')}
       ${select('parent_id','所属主项目',{'':sub?'':'无 · 作为主项目',...choiceMap(parents,item=>item.project)},p.parent_id)}</div>
     <div class="stack small-gap">${input('zentao_id','禅道项目',p.zentao_id,'粘贴禅道项目链接或编号，如 101','maxlength="200"')}
-      <p class="hint">粘贴 project-task-101-unclosed.html 这类链接会自动提取编号；该项目下的禅道任务会归到这个子项目。</p></div>
+      ${sub?input('zentao_execution_id','禅道执行（可选）',p.zentao_execution_id||'','新版执行模型填写执行号或 execution-task 链接','maxlength="200"'):''}
+      <p class="hint">粘贴 project-task-101-unclosed.html 这类链接会自动提取项目编号。新版站点如需按执行读取，请另行填写执行号，不要把执行号当成项目号。</p></div>
     <div class="grid">${input('start','开始日期',p.start,'','type="date"')+input('end','结束日期',p.end,'','type="date"')}</div>
     ${sub?subProjectBranches(p):`<p class="hint">按「涉及端」绑定代码仓库；子项目会沿用这里的仓库，只挑选自己的分支。</p>
     ${projectConfiguration(p,inherited(p))}`}`;
@@ -567,6 +568,11 @@ function editProfile(id, source={}) {
   zt.addEventListener('input',() => {
     const m=zt.value.match(/(?:^|\/)project(?:-task)?-(\d+)(?=[./?#-]|$)/i);
     if (m) zt.value=m[1];
+  });
+  const execution=$('#dialog-body [name=zentao_execution_id]');
+  execution?.addEventListener('input',() => {
+    const m=execution.value.match(/(?:^|\/)execution(?:-task)?-(\d+)(?=[./?#-]|$)/i);
+    if (m) execution.value=m[1];
   });
   if (!sub) {
     // Seed the hidden field with the current blocks, then fill the GitLab pickers when the list arrives.
@@ -875,9 +881,11 @@ async function projectAction(action,id,el) {
       const story=(values.zentao_story_id || '').trim();
       if (story && !/^[1-9][0-9]{0,9}$/.test(story)) throw new Error('请填写有效的禅道需求编号，或留空不关联。');
       const assignedTo=values.assignedTo.trim() || state.connections.zentao_account;
+      const execution=project?.zentao_execution_id || '';
       const summary=[
         '确认在禅道创建以下任务？',
         `项目：${project ? projectLabel(project) : ''} #${id}`,
+        execution ? `执行：#${execution}` : '执行：未绑定（仅经典项目表单）',
         `任务：${values.name.trim()}`,
         `禅道需求：${story ? '#'+story : '不关联'}`,
         `指派给：${assignedTo || '本人'}`,
@@ -887,9 +895,12 @@ async function projectAction(action,id,el) {
       if (!confirm(summary.join('\n'))) return;
       const result=await post('zentao-create',{project:id,day:state.week,confirmed:true,
         name:values.name,type:values.type,pri:values.pri,module:values.module,zentao_story_id:story,assignedTo,
-        estimate:values.estimate,estStarted:values.estStarted,deadline:values.deadline,desc:values.desc});
-      const key='zt-'+result.id;
-      if (result.confirmed!==true || !result.keys?.includes(key)) {
+        estimate:values.estimate,estStarted:values.estStarted,deadline:values.deadline,desc:values.desc,
+        zentao_execution_id:project?.zentao_execution_id || ''});
+      const key=result.id ? 'zt-'+result.id : '';
+      if (result.confirmed!==true || !key || !result.keys?.includes(key)
+          || (result.project_id && result.project_id!==id)
+          || (execution && result.execution_id!==execution)) {
         return notice(result.warning || '禅道回读未确认，请勿重复创建。',true);
       }
       closeModal(true);
@@ -897,7 +908,7 @@ async function projectAction(action,id,el) {
       if (!state.tasks.some(t=>t.key===key)) return notice('本机未找到回读的任务，请重新同步，勿重复创建。',true);
       await navigate('tasks','',true);
       await openTask(key);
-      return notice(result.message || '已在禅道创建任务。');
+      return notice(result.message || `已在禅道创建任务。项目 #${id}${execution ? ' · 执行 #'+execution : ''}`);
     }
     // Local task: ZenTao-only fields are folded into the description so nothing is lost.
     const notes=[
@@ -986,7 +997,8 @@ async function newTaskDialog(profileId, storyId='') {
 /* Module options come from ZenTao's create form; runs in the background so the dialog is usable at once. */
 async function loadModules(zt, sel, submit, dialog) {
   try {
-    const {modules={}}=await post('zentao-form',{project:zt});
+    const profile=state.profiles.find(p=>p.zentao_id===zt);
+    const {modules={}}=await post('zentao-form',{project:zt,zentao_execution_id:profile?.zentao_execution_id || ''});
     if (!document.contains(dialog)) return;
     sel.innerHTML=options({'0':'/',...modules},sel.value);
   } catch (error) {

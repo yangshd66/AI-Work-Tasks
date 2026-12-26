@@ -17,6 +17,7 @@ from ai_work_tasks.work_tasks import TaskStore
 from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
 from company_fixture import assert_auth_reads, install
+from bind_fixture import bind_company
 from test_workspace import serving
 
 
@@ -26,6 +27,7 @@ class PermissionTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.site = install(self, self.root)
+        bind_company(self, self.root, self.site)
         self.member = self.site.config['members'][0]
         self.site.config['members'].append(dict(gitlab_id=12, gitlab_account='coworker',
                                                 zentao_account='coworker-zt', role='qa'))
@@ -42,9 +44,10 @@ class PermissionTests(unittest.TestCase):
         personal.write_text(json.dumps(dict(role='admin', tasks={'private': dict(name='private')},
             profiles={'team': dict(project='private', local_path='/private')},
             defaults=dict(model='private', skills={'dev': ['private']}))), encoding='utf-8')
+        current = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
         (self.root / 'local.json').write_text(json.dumps(dict(
-            self.site.local, git_roots=['/private'], git_email='private', git_name='private',
-            git_root='/private', tool_order=['cursor'], zentao_account='private')), encoding='utf-8')
+            current, git_roots=['/private'], git_email='private', git_name='private',
+            git_root='/private', tool_order=['cursor'])), encoding='utf-8')
         before = personal.read_bytes()
         admin_session.initialize(self.root, 'passphrase')
         with patch('ai_work_tasks.workspace.read_workspace', side_effect=AssertionError), \
@@ -163,8 +166,11 @@ class PermissionTests(unittest.TestCase):
                 ws.store.mutate(name, dict(body, links='18'))
             self.assertEqual(company.current(self.root).status, 'auth_failed')
         ws.store.connect.assert_not_called()
-        self.assertEqual(ws.action('detail', {'key': personal['key']})['task']['name'], 'keep')
-        self.assertEqual(ws.action('connections-save', dict(git_name='repair'))['settings']['git_name'], 'repair')
+        with self.assertRaises(AccessDenied):
+            ws.action('detail', {'key': personal['key']})
+        self.assertEqual(json.loads((self.root / 'workspace.json').read_text())['tasks'][personal['key']]['name'], 'keep')
+        with self.assertRaises(AccessDenied):
+            ws.action('connections-save', dict(git_name='repair'))
 
     def test_changed_role_no_role_and_forged_role(self):
         with serving(TaskServer(0, self.root)) as server, \

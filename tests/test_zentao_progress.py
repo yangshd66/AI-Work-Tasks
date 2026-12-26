@@ -26,6 +26,7 @@ from ai_work_tasks.zentao_tasks import ZenTaoError
 
 from company_fixture import GitLab, assert_auth_reads, authorized_workspace, install
 from test_workspace import serving
+from bind_fixture import bind_company, bind_open
 
 TODAY = now().date().isoformat()
 
@@ -210,16 +211,17 @@ class ZentaoWriteTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        self.ws = Workspace(self.root, Runs())
-        self.addCleanup(self.ws.runs.cancel)
-        self.role = 'dev'
-        self.ws.action('role', {'role': self.role})
         env = patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1',
                          WORK_TASK_GITLAB_TOKEN='')
         env.start()
         self.addCleanup(env.stop)
         server = self.site = start_zentao(self)
         self.address = f'http://127.0.0.1:{server.server_port}'
+        bind_open(self, self.root, zentao_url=self.address)
+        self.ws = Workspace(self.root, Runs())
+        self.addCleanup(self.ws.runs.cancel)
+        self.role = 'dev'
+        self.ws.action('role', {'role': self.role})
 
     def call(self, action, **params):
         return self.ws.action(action, dict(role=self.role, **params))
@@ -322,6 +324,7 @@ class ZentaoWriteTests(unittest.TestCase):
 
     def test_create_requires_explicit_boolean_confirmation_before_login(self):
         self.connect()
+        self.site.gets, self.site.posts, self.site.created = [], [], []
         for body in ({}, {'confirmed': False}, {'confirmed': 1}, {'confirmed': 'true'}, {'confirmed': None}):
             with self.subTest(body=body), self.assertRaisesRegex(ValueError, '确认'):
                 self.call('zentao-create', project='42', name='未确认任务', **body)
@@ -552,6 +555,7 @@ class ProgressTests(unittest.TestCase):
         vault.get_password.side_effect = lambda key, user: secrets[key, user]
 
     def admin(self):
+        bind_company(self, self.root, self.site, zentao=self.zentao)
         employee = Workspace(self.root, Runs())
         self.addCleanup(employee.runs.cancel)
         result = employee.action('connections-save', dict(role='dev', zentao_password='mock'))
@@ -560,6 +564,7 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(ws.state(summary=True)['role'], 'admin')
         with self.assertRaises(AccessDenied):
             ws.action('connections-save', dict(role='admin', zentao_password='mock'))
+        self.zentao.gets, self.zentao.posts = [], []
         return ws
 
     def call(self, ws, action, **params):
@@ -824,6 +829,7 @@ class ProgressTests(unittest.TestCase):
     def test_http_progress_requires_the_management_session(self):
         self.admin()
         with serving(TaskServer(0, self.root, admin_password='test passphrase')) as server:
+            self.zentao.gets = []
             req = Request(server.address + '/api/workspace/project-progress',
                           data=b'{"role":"admin","project":"42"}', headers={'X-Notebook-Token': server.token})
             with self.assertRaises(HTTPError) as denied:

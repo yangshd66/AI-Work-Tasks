@@ -489,6 +489,31 @@ function markDirty(value=true) {
 function leave() {
   return !dirty || confirm('有未保存的修改，确认放弃并离开？');
 }
+function bindingPage() {
+  const bind = state.binding || {};
+  const company = bind.mode === 'company';
+  const locked = (flag) => flag ? 'readonly' : '';
+  app.innerHTML = `<div class="onboarding binding-page">
+    <header>${brand}<span class="local">${icon('laptop')}本地工作区</span></header>
+    <main>
+      <h1>绑定本人账号</h1>
+      <p>${h(bind.message || '首次使用需要验证 GitLab 与禅道账号后才能进入工作台。')}</p>
+      <form id="binding-form" class="stack">
+        <div class="grid">${input('gitlab_url','GitLab 站点', bind.gitlab_url || '', 'https://git.example.test', locked(bind.gitlab_locked))}
+          ${input('gitlab_account','GitLab 账号', bind.gitlab_account || '', '本人用户名', locked(company && bind.gitlab_account))}</div>
+        ${bind.oauth_available ? `<p class="hint">该站点已配置公开授权应用。可在 GitLab 官方页面登录，本机不会保存网页密码。</p>
+          <div class="actions">${button('binding-oauth','使用 GitLab 官方登录','external','primary')}</div>`
+          : `<p class="hint">当前站点未配置公开 OAuth 应用，请使用只读令牌。不要把网页登录密码当作令牌。</p>`}
+        ${input('gitlab_token','GitLab 只读令牌', '', '仅保存在系统凭据库，不会写入配置文件', 'type="password" autocomplete="off"')}
+        <div class="grid">${input('zentao_url','禅道站点', bind.zentao_url || '', 'https://tasks.example.test', locked(bind.zentao_locked))}
+          ${input('zentao_account','禅道账号', bind.zentao_account || '', '本人禅道账号', locked(bind.zentao_locked))}</div>
+        ${input('zentao_password','禅道密码', '', '使用本人禅道密码登录核验', 'type="password" autocomplete="off"')}
+        <div class="actions">${button('binding-save','验证并进入','check','primary')}</div>
+      </form>
+    </main>
+  </div>`;
+}
+const companyLocked = () => !!(state?.identity && state.identity.locked);
 function rolePicker() {
   selectedRole = currentRole();
   const switching = !!currentRole();
@@ -501,19 +526,6 @@ function rolePicker() {
         `<button type="button" data-role="${id}" class="choice ${id}" aria-pressed="${id === selectedRole}">
           <i>${icon('check')}</i>${art(id)}<strong>${name}</strong><span>${sub}</span>
         </button>`).join('')}</div>
-      <div class="admin-zone ${selectedRole === 'admin' ? 'picked' : ''}">
-        <button type="button" data-role="admin" class="choice admin" aria-pressed="${selectedRole === 'admin'}">
-          <i>${icon('check')}</i>${art('admin')}<strong>管理员</strong>
-          <span>${roles.admin[1]}</span>
-        </button>
-        <div class="admin-note">
-          <h3>管理视角包含</h3>
-          <ul><li>项目总览：周期、进度、逾期与工时预算</li>
-          <li>流转泳道：每个项目的任务卡在哪个阶段、卡在哪</li>
-          <li>公司设置：禅道 / GitLab 地址与凭据</li></ul>
-          <small>不包含：个人任务、每日工时、开发配置</small>
-        </div>
-      </div>
       <div class="actions">${currentRole() ? button('cancel-role','取消','','quiet') : ''}
         <button type="button" class="primary enter" data-action="choose-role" ${selectedRole ? '' : 'disabled'}>进入工作台 ${icon('arrow')}</button>
       </div>
@@ -623,7 +635,8 @@ const openTaskCount = week => TaskScope.openCount(state.tasks, week || state.wee
 const taskWeekOf = t => TaskScope.weekOf(t, state.week);
 function shell() {
   const role = currentRole();
-  if (!role || page === 'roles') return rolePicker();
+  if (!role || (page === 'roles' && !companyLocked() && !isAdmin())) return rolePicker();
+  if (page === 'roles') page = 'home';
   const active = openTaskCount(state.week);
   const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
     class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
@@ -663,9 +676,11 @@ function shell() {
     </nav>`}
     <div class="bottom">${nav('settings','settings',settingsDot)}
       ${themePicker()}
-      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
-        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已设定'}</small></span>${icon('switch')}
-      </button>
+      ${companyLocked() || isAdmin()
+        ? `<div class="who ${role}" title="当前角色：${roles[role][0]}"><i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '岗位已绑定'}</small></span></div>`
+        : `<button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
+        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>角色已设定</small></span>${icon('switch')}
+      </button>`}
     </div>
   </aside>
   <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
@@ -1893,10 +1908,10 @@ function showSettings() {
     <section class="settings stack"><h2>飞书发布</h2>
       ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
       <p class="hint">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
-    <details class="settings stack advanced"><summary>高级设置</summary>
+    ${companyLocked() ? '' : `<details class="settings stack advanced"><summary>高级设置</summary>
       <div class="between"><div><strong>工作角色</strong><p>当前：${roles[currentRole()][0]}。角色决定工作台展示的内容，一般不需要切换。</p></div>
         ${button('nav','切换角色','switch','',data('roles'))}</div>
-    </details>
+    </details>`}
     <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
 }
 function editSkill(id) {
@@ -2350,6 +2365,23 @@ async function dispatch(b) {
   }
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
+    case 'binding-save': {
+      const form = $('#binding-form');
+      const values = formData(form);
+      const result = await post('binding-save', values);
+      state = await load();
+      if (!state.binding?.ready) {
+        bindingPage();
+        throw new Error(result.message || state.binding?.message || '双账号尚未验证通过。');
+      }
+      await initialize();
+      break;
+    }
+    case 'binding-oauth': {
+      const started = await post('binding-oauth-start', {});
+      location.href = started.url;
+      break;
+    }
     case 'cancel-role': await navigate('home'); break;
     case 'nav': if (leave()) await navigate(id); break;
     case 'theme': {
@@ -2531,6 +2563,11 @@ async function dispatch(b) {
       const body = formData($('#settings'));
       for (const key of ['clear_zentao','clear_gitlab']) body[key]=!!body[key];
       const result = await post('connections-save',body);
+      state = await load();
+      if (!isAdmin() && state.binding && state.binding.ready !== true) {
+        bindingPage();
+        throw new Error(result.message || state.binding?.message || '双账号尚未验证通过。');
+      }
       state.connections=result.settings;
       markDirty(false);
       showSettings();
@@ -2724,6 +2761,10 @@ window.addEventListener('beforeunload',e=>{
 async function initialize() {
   try {
     state=await load();
+    if (state.binding && state.binding.ready !== true) {
+      bindingPage();
+      return;
+    }
     // ?week=YYYY-MM-DD (any day of the wanted week) opens the tasks page on that week.
     const wanted = new URLSearchParams(location.search).get('week');
     if (wanted && /^\d{4}-\d{2}-\d{2}$/.test(wanted)) viewWeek = mondayOf(wanted);

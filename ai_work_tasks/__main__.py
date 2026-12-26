@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from .admin_session import AccessDenied, initialize
 from .runtime import configuration, default_data_dir
 from .work_task_materials import MAX_UPLOAD
-from . import work_tasks, workspace
+from . import binding, work_tasks, workspace
 from .workspace_ai import Runs
 from .zentao_tasks import ZenTaoError
 
@@ -28,6 +28,7 @@ class TaskServer(ThreadingHTTPServer):
         self._ticket = secrets.token_urlsafe(32) if self.workspace.admin else None
         self._ticket_lock = threading.Lock()
         super().__init__(('127.0.0.1', port), Handler)
+        self.workspace.http_origin = self.address
 
     @property
     def launch_url(self):
@@ -132,6 +133,21 @@ class Handler(BaseHTTPRequestHandler):
             self.authorize_path(url)
             if url.path == '/favicon.ico':
                 return self.send(204, b'')
+            if url.path == '/oauth/gitlab/callback':
+                if self.server.workspace.admin:
+                    raise AccessDenied('管理会话不能完成员工绑定。')
+                binding.oauth_callback(self.server.root, parse_qs(url.query),
+                                       self.server.address + '/oauth/gitlab/callback')
+                self.send_response(303)
+                self.send_header('Location', '/workspace')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
+            if not binding.ready(self.server.root):
+                if url.path in ('/daily/tasks',) or url.path.startswith(('/api/work-tasks', '/daily/')):
+                    raise AccessDenied('请先完成禅道和 Git 账号绑定。')
+                if url.path.startswith('/api/') and url.path != '/api/workspace':
+                    raise AccessDenied('请先完成禅道和 Git 账号绑定。')
             if url.path in workspace.ASSETS:
                 asset, mime = workspace.ASSETS[url.path]
                 charset = '' if mime.startswith('image/') else '; charset=utf-8'
@@ -163,6 +179,9 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         try:
             self.authorize_path(url, write=True)
+            if (not binding.ready(self.server.root)
+                    and url.path not in {'/api/workspace/' + name for name in binding.ALLOWED_ACTIONS}):
+                raise AccessDenied('请先完成禅道和 Git 账号绑定。')
             length = int(self.headers.get('Content-Length', '0'))
             if url.path == '/api/workspace/attachment-upload':
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
@@ -221,7 +240,8 @@ def main():
         parser.error('本机管理口令已存在。' if args.init_admin else str(error))
     del password
     with server:
-        url = server.address + '/daily/tasks' if args.daily else server.launch_url
+        url = (server.address + '/daily/tasks' if args.daily and (server.workspace.admin or binding.ready(root))
+               else server.launch_url)
         print(url, flush=True)
         if args.open:
             webbrowser.open(url)
