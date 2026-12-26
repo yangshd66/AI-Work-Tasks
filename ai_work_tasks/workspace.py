@@ -12,12 +12,14 @@ from pathlib import Path
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
-from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
+from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, WorkspaceView, read_workspace, resolve, code_task,
                                sides_of, effective_repos, normalize_repositories, profile_missing, find_repo)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, zentao_number, Rejected as BugRejected
 
 ROLES = company_config.EMPLOYEES
+ADMIN_ONLY = ('admin-overview', 'admin-config-export', 'zentao-competence', 'project-progress')
+ADMIN_ACTIONS = (*ADMIN_ONLY, 'identity', 'company-config', 'zentao-scores')
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
 LABELS = dict(zip(STAGES, ('需求', '设计', '研发', '测试', '待发布', '已发布')))
 FIELDS = {**PROFILE, **STORY,
@@ -211,33 +213,53 @@ class Workspace:
     def __init__(self, root, runs, *, admin_password=None):
         self.root = root
         self.path = root / 'workspace.json'
-        self.store = TaskStore(root)
         self.runs = runs
-        snapshot = company.refresh(root)
         self.admin = admin_password is not None
-        self._principal = admin_session.authorize(root, snapshot, admin_password) if self.admin else ''
+        snapshot = company.refresh(root, management=self.admin)
+        self._company = snapshot.locked
+        if self.admin:
+            self._principal = admin_session.authorize(root, snapshot, admin_password)
+            return
+        self._store = TaskStore(root)
         if self.path.exists():
             with self.store.lock():
                 local = read_workspace(root, snapshot)
                 if local.migrating:
                     local.write(self.path)
 
-    def read(self):
-        local = read_workspace(self.root)
+    def _personal(self):
         if self.admin:
-            if not self._principal or local.snapshot.principal != self._principal:
+            raise AccessDenied('管理会话不能访问个人工作区，请使用员工入口。')
+
+    @property
+    def store(self):
+        self._personal()
+        return self._store
+
+    def read(self):
+        if not self.admin:
+            return read_workspace(self.root)
+        # Never overlay private tasks, folders or project overrides in management.
+        if self._principal:
+            try:
+                snapshot = company.refresh(self.root, management=True)
+            except (OSError, ValueError):
                 self._principal = ''
-                raise AccessDenied('管理身份已变化，请通过独立入口重新登录。')
-            local['role'] = 'admin'
-        return local
+            else:
+                if (snapshot.member.get('admin') is True and snapshot.principal
+                        and snapshot.principal == self._principal):
+                    local = WorkspaceView({}, snapshot)
+                    local['role'] = 'admin'
+                    return local
+                self._principal = ''
+        raise AccessDenied('管理身份已变化或暂时无法核验，请通过独立入口重新登录。')
 
     def check_daily(self, write=False, role=None):
-        if self.admin:
-            raise AccessDenied('请通过员工入口使用每日任务。')
+        self._personal()
         snapshot = company.current(self.root)
         if role is not None and (role == 'admin' or role != read_workspace(self.root, snapshot)['role']):
             raise AccessDenied('每日任务岗位与本人身份不一致。')
-        if write and snapshot.locked and not snapshot.member:
+        if write and (self._company or snapshot.locked) and not snapshot.member:
             raise AccessDenied('请先验证公司身份。')
 
     def records(self, local, data):
@@ -312,6 +334,14 @@ class Workspace:
     def state(self, summary=False):
         local = self.read()
         role = local['role']
+        if self.admin:
+            snapshot = local.snapshot
+            today = now().date()
+            return dict(today=today.isoformat(), week=monday(today).isoformat(), role=role,
+                        identity=snapshot.identity(role), tasks=[], runs=[], library=None, defaults={}, directory='',
+                        profiles=snapshot.config.get('projects', []), recommendations=snapshot.config.get('defaults', {}),
+                        team_rules=snapshot.config.get('rules', ''), connections=connections.settings(
+                            self.root, management=snapshot))
         visible = role or not summary or local.snapshot.locked
         data = self.store.read() if visible else {}
         records = self.records(local, data) if visible else {}
@@ -358,6 +388,7 @@ class Workspace:
 
     def board_tasks(self):
         """Flatten task rows and per-day worklog hours for the personal dashboard."""
+        self._personal()
         local = self.read()
         data = self.store.read()
         rows = []
@@ -393,15 +424,19 @@ class Workspace:
 
     def admin_overview(self):
         """The cards, lanes and recent tasks are projections of one authorized read."""
-        report = self.project_progress()
+        if not self.admin:
+            raise AccessDenied('仅管理员可查看管理总览。')
+        local = self.read()
+        report = work_progress.progress(self.root, local)
         projects, tasks = report['projects'], report['tasks']
         return dict(today=report['today'], source=report['source'], confirmed=report['confirmed'],
                     unconfirmed=report['unconfirmed'], projects=projects, flow=work_progress.flow(projects, tasks),
                     tasks=sorted(tasks, key=lambda t: t['updated'], reverse=True)[:60],
-                    progress=report, connections=connections.settings(self.root))
+                    progress=report, connections=connections.settings(self.root, management=local.snapshot))
 
     def zentao_write(self, name, body):
         """Serialize writes per imported task. Never replace local edits or daily drafts."""
+        self._personal()
         if body.get('confirmed') is not True:
             raise ValueError('请先确认后再写入禅道。')
         key = field(body, 'key', 60)
@@ -424,9 +459,10 @@ class Workspace:
                 raise FileExistsError('任务或禅道数据已更新，请刷新后再操作。')
             return week, task
 
+        verified = company.require_employee(self.root, body.get('role'))
         with disk_lock(self.root, key + '.lock'):
             week, task = original()
-            result = connections.zentao_write(self.root, name, body, task, original)
+            result = connections.zentao_write(self.root, name, body, task, original, verified=verified)
             if not result['confirmed']:
                 return result
             with self.store.lock():
@@ -607,8 +643,10 @@ class Workspace:
         """Bug-fix progress: which Bug, which step is next, and the record of every step."""
         return work.setdefault('bugfix', {'bug': '', 'step': BUG_STEPS[0], 'records': []})
 
-    def bug_bind(self, work, task, body):
+    def bug_bind(self, work, task, body, *, verified=None):
         """Read the ZenTao Bug the user pointed at and attach it to the task. Resets progress."""
+        self._personal()
+        company.require_employee(self.root, body.get('role'), verified=verified)
         key = clean(body.get('bug', ''), 2000, 'Bug 链接过长。')
         key = bug_id(key, self.root) if key else ''
         if not key:
@@ -696,8 +734,10 @@ class Workspace:
         progress['step'] = 'resolve'
         return f'已提交改动 {message}，提交信息：fix(bug #{progress["bug"]}): {title}'
 
-    def bug_resolve(self, work, progress, body):
+    def bug_resolve(self, work, progress, body, *, verified=None):
         """Write the handling record back to the ZenTao Bug and mark it resolved."""
+        self._personal()
+        company.require_employee(self.root, body.get('role'), verified=verified)
         commits = [r['commit'] for r in progress['records'] if r.get('commit')]
         comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
         if not comment and not commits:
@@ -1004,12 +1044,33 @@ class Workspace:
                 profiles[ident] = dict(old, stories=stories, revision=serial())
         return {'id': ident}
 
+    def _admin_action(self, name, body):
+        if not self.admin or name not in ADMIN_ACTIONS or body.get('role', 'admin') != 'admin':
+            raise AccessDenied('管理会话仅可读取公司数据。')
+        if name == 'admin-overview':
+            return self.admin_overview()
+        if name == 'project-progress':
+            return self.project_progress(body.get('project', ''))
+        snapshot = self.read().snapshot
+        if name == 'admin-config-export':
+            return company_config.export(snapshot, body)
+        if name in ('identity', 'company-config'):
+            result = {'identity': snapshot.identity('admin')}
+            if name == 'company-config':
+                result['config'] = snapshot.config
+            return result
+        if name == 'zentao-competence' and not connections.settings(self.root, management=snapshot)['zentao_ready']:
+            raise ValueError('尚未连接禅道，请先通过员工入口保存禅道连接。')
+        return connections.action(self.root, name, body, management=snapshot)
+
     def action(self, name, body, *, staged=None):
+        if self.admin:
+            return self._admin_action(name, body)
         local = self.read()
         role = local['role']
         requested = body.get('role', role)
         if name == 'role':
-            if self.admin or local.snapshot.locked or requested not in ROLES:
+            if self._company or local.snapshot.locked or requested not in ROLES:
                 raise AccessDenied('当前身份不能自行选择该岗位。')
             with self.store.lock():
                 local = self.read()
@@ -1018,7 +1079,7 @@ class Workspace:
                 local['role'] = requested
                 local.write(self.path)
             return {}
-        if name in ('admin-overview', 'admin-config-export', 'zentao-competence', 'project-progress') and not self.admin:
+        if name in ADMIN_ONLY:
             raise AccessDenied('仅管理员可访问。')
         if requested != role:
             raise AccessDenied('当前角色发生变化，请刷新工作台。')
@@ -1031,22 +1092,8 @@ class Workspace:
             if name == 'company-config':
                 # The employee client already has its own binding in identity.
                 # Only the management editor needs the directory of other staff.
-                result['config'] = {k: v for k, v in snapshot.config.items()
-                                    if self.admin or k != 'members'}
+                result['config'] = {k: v for k, v in snapshot.config.items() if k != 'members'}
             return result
-        if self.admin:
-            if name == 'admin-config-export':
-                return company_config.export(local.snapshot, body)
-            if name == 'admin-overview':
-                return self.admin_overview()
-            if name == 'project-progress':
-                return self.project_progress(body.get('project', ''))
-            if name == 'zentao-competence':
-                if not connections.settings(self.root).get('zentao_ready'):
-                    raise ValueError('尚未连接禅道，请先在「公司设置」保存禅道连接。')
-                return connections.action(self.root, name, body)
-            if name not in ('zentao-scores', 'pipeline-state', 'detail'):
-                raise AccessDenied('管理会话不能修改个人工作区，请使用员工入口。')
         if name in ('connections-save', 'connections-test'):
             if role and body.get('role') != role:
                 raise AccessDenied('请使用当前岗位更新连接设置。')
@@ -1060,17 +1107,11 @@ class Workspace:
             data = self.store.read()
             key = field(body, 'key', 60)
             return {'task': self.view(local, data, key, *self.record(local, data, key))}
-        if not role or body.get('role') != role:
+        if not role or body.get('role') != role or (self._company and not local.snapshot.locked):
             raise AccessDenied('当前角色发生变化，请刷新工作台。')
         if name in ('zentao-close', 'zentao-assign'):
             return self.zentao_write(name, body)
         if name in ('sync', 'zentao-form', 'zentao-create', 'zentao-scores'):
-            if name == 'zentao-scores' and not self.admin:
-                account = connections.settings(self.root)['zentao_account']
-                if body.get('account') and body['account'] != account:
-                    raise AccessDenied('员工只可查看本人评分。')
-                result = connections.action(self.root, name, dict(body, account=''))
-                return {k: v for k, v in result.items() if k not in ('peers', 'roster')}
             return connections.action(self.root, name, body)
         if name == 'stop':
             self.runs.cancel(field(body, 'id', 40))
@@ -1086,6 +1127,8 @@ class Workspace:
             return skills.skills_state(self.root, role)
         if name.startswith(('skill-', 'skills-')):
             return skills.action(self.root, name, body)
+        if name in ('bug-bind', 'bug-resolve'):
+            verified = company.require_employee(self.root, role)
         with self.store.lock():
             local = self.read()
             if role not in ROLES or role != local['role']:
@@ -1153,7 +1196,7 @@ class Workspace:
                 if 'bug' not in (work.get('labels') or []):
                     raise ValueError('只有「修 Bug」标签的任务才能关联禅道 Bug。')
                 if name == 'bug-bind':
-                    result['bug'] = self.bug_bind(work, task, body)
+                    result['bug'] = self.bug_bind(work, task, body, verified=verified)
                     result['message'] = '已读取禅道 Bug。'
                 elif name == 'bug-step':
                     result['message'] = self.bug_step(work, item, role, body)
@@ -1161,7 +1204,7 @@ class Workspace:
                     result['message'] = self.bug_accept(work, item, body)
                 else:
                     progress = self.bugfix(work)
-                    result['message'] = self.bug_resolve(work, progress, body)
+                    result['message'] = self.bug_resolve(work, progress, body, verified=verified)
             elif name == 'attachment-add' and staged:
                 file, pending = staged
                 with self.store.materials.install(task['id'], file, pending):

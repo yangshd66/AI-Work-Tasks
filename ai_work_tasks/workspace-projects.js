@@ -871,12 +871,32 @@ async function projectAction(action,id,el) {
     if (values.estStarted && values.deadline && values.estStarted > values.deadline) throw new Error('截止日期不能早于开始日期。');
     const profileId=id || openedProject;
     if (action==='zentao-create') {
-      const result=await post('zentao-create',{...values,project:id,day:state.week});
+      const project=state.profiles.find(p=>p.zentao_id===id);
+      const story=(values.zentao_story_id || '').trim();
+      if (story && !/^[1-9][0-9]{0,9}$/.test(story)) throw new Error('请填写有效的禅道需求编号，或留空不关联。');
+      const assignedTo=values.assignedTo.trim() || state.connections.zentao_account;
+      const summary=[
+        '确认在禅道创建以下任务？',
+        `项目：${project ? projectLabel(project) : ''} #${id}`,
+        `任务：${values.name.trim()}`,
+        `禅道需求：${story ? '#'+story : '不关联'}`,
+        `指派给：${assignedTo || '本人'}`,
+        `类型：${ZENTAO_TYPES[values.type]} · 优先级：${values.pri} · 模块：#${values.module || '0'}`,
+        `预计工时：${values.estimate || '0'} 小时 · 日期：${values.estStarted || '未定'} 至 ${values.deadline || '未定'}`,
+      ];
+      if (!confirm(summary.join('\n'))) return;
+      const result=await post('zentao-create',{project:id,day:state.week,confirmed:true,
+        name:values.name,type:values.type,pri:values.pri,module:values.module,zentao_story_id:story,assignedTo,
+        estimate:values.estimate,estStarted:values.estStarted,deadline:values.deadline,desc:values.desc});
+      const key='zt-'+result.id;
+      if (result.confirmed!==true || !result.keys?.includes(key)) {
+        return notice(result.warning || '禅道回读未确认，请勿重复创建。',true);
+      }
       closeModal(true);
       state=await load();
+      if (!state.tasks.some(t=>t.key===key)) return notice('本机未找到回读的任务，请重新同步，勿重复创建。',true);
       await navigate('tasks','',true);
-      // The imported task is bound to this sub project through its ZenTao project id.
-      await openTask('zt-'+result.id);
+      await openTask(key);
       return notice(result.message || '已在禅道创建任务。');
     }
     // Local task: ZenTao-only fields are folded into the description so nothing is lost.
@@ -945,14 +965,15 @@ async function newTaskDialog(profileId, storyId='') {
     <div class="grid">${select('pri','优先级',{1:'1 · 最高',2:'2 · 较高',3:'3 · 普通',4:'4 · 较低'},3)}
       ${input('estimate','预计工时（小时）','','如 8 或 0.5','inputmode="decimal"')}
       ${canZentao?select('module','所属模块',{'0':'正在读取模块…'} , '0'):''}
-      ${select('story_id','关联需求',storyChoices,story?.id || '')}</div>
+      ${select('story_id','本机需求（仅本机创建）',storyChoices,story?.id || '')}
+      ${canZentao?input('zentao_story_id','禅道需求编号（仅禅道创建）','','留空不关联','inputmode="numeric" maxlength="10"'):''}</div>
     <div class="grid">${input('estStarted','开始日期',defaultStart,'','type="date"')}
       ${input('deadline','截止日期',defaultEnd,'','type="date"')}
       ${canZentao?input('assignedTo','指派给',state.connections.zentao_account || '','留空则指派给自己','maxlength="100"'):''}</div>
     ${canZentao?'':'<p class="hint">该子项目未绑定禅道项目或禅道尚未连接，只能在本机创建任务。绑定后即可直接在禅道创建。</p>'}
     ${area('desc','任务描述',story?.requirement || '','目标、范围和注意事项',5,20000)}
     ${area('acceptance','验收条件',story?.acceptance || '','怎样算完成',3,8000)}
-    <p class="hint">本机创建：工时、开始日期会记入任务，截止日期写入任务说明。禅道创建：所有字段按禅道任务提交，创建后自动导入本周清单。</p>`,
+    <p class="hint">本机创建：工时、开始日期会记入任务，截止日期写入任务说明。禅道创建：仅按禅道需求编号关联，不提交本机需求和验收条件。回读确认后导入本周清单。</p>`,
     button('close','取消')+
     button('task-create','仅本机创建','check','',data(profileId||''))+
     (canZentao?button('zentao-create','在禅道创建','external','primary',`${data(zt)} disabled`):''),'task-create',true);

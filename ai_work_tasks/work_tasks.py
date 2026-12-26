@@ -463,7 +463,7 @@ class TaskStore:
         self.store_logs(week, key, day, entries)
         week['tasks'][key] = detail
 
-    def update_tasks(self, action, week, day, body, *, data=None):
+    def update_tasks(self, action, week, day, body, *, data=None, verified=None):
         tasks = week['tasks']
         if action in ('remove', 'map', 'routes', 'config'):
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
@@ -501,6 +501,7 @@ class TaskStore:
             keys = [key for key, task in tasks.items() if task['active']]
         if not keys:
             return []
+        company.require_employee(self.root, body.get('role'), verified=verified)
         client = self.connect(self.root)
         warnings = []
         for key in keys:
@@ -764,11 +765,12 @@ class TaskStore:
         self.save_draft(week, target, {'version': body.get('version', ''), 'rows': rows, 'note': current['note']},
                         replace_task=key, history=self.history(data).values() if data is not None else ())
 
-    def task_submit(self, data, week, day, body):
+    def task_submit(self, data, week, day, body, *, verified=None):
         """Write every draft row of one task (any day this week) to ZenTao, one day at a time."""
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         if body.get('confirmed') is not True:
             raise ValueError('请先核对并确认要写入禅道的草稿。')
+        verified = company.require_employee(self.root, body.get('role'), verified=verified)
         start = monday(day)
         warnings = []
         for offset in range(7):
@@ -777,10 +779,10 @@ class TaskStore:
             if not any(row['task_id'] == key and row['status'] == 'draft' for row in draft['rows']):
                 continue
             warnings += self.submit(data, week, current, {'version': draft['version'], 'confirmed': True},
-                                    recheck=False, task=key)
+                                    recheck=False, task=key, verified=verified)
         return warnings
 
-    def submit(self, data, week, day, body, *, recheck, only=None, task=None):
+    def submit(self, data, week, day, body, *, recheck, only=None, task=None, verified=None):
         draft = self.draft(week, day)
         self.check_version(draft, body)
         status = 'sending' if recheck else 'draft'
@@ -793,6 +795,7 @@ class TaskStore:
             return []
         if not recheck and body.get('confirmed') is not True:
             raise ValueError('请先核对并确认要写入禅道的草稿。')
+        company.require_employee(self.root, body.get('role'), verified=verified)
         client = self.connect(self.root)
         warnings = []
         blocked = {row['task_id'] for row in draft['rows'] if row['status'] == 'sending'} if not recheck else set()
@@ -869,6 +872,7 @@ class TaskStore:
 
         Network IO (ZenTao + GitLab) runs outside the disk lock so the single-threaded server stays responsive.
         """
+        company.require_employee(self.root, body.get('role'))
         day_id = day.isoformat()
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         with self.lock():
@@ -917,6 +921,7 @@ class TaskStore:
         """Submit only the explicitly confirmed task and verify the resulting ZenTao state."""
         if body.get('confirmed') is not True:
             raise ValueError('请先核对并确认要在禅道完成的任务。')
+        verified = company.require_employee(self.root, body.get('role'))
         day_id = day.isoformat()
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         with self.lock():
@@ -995,7 +1000,7 @@ class TaskStore:
             # submit() is designed to run under the caller's lock; pass only this row.
             warnings = self.submit(data, week, day, {
                 'version': draft['version'], 'confirmed': True,
-            }, recheck=False, only=target)
+            }, recheck=False, only=target, verified=verified)
             self.write(data)
             row = next((item for item in self.draft(week, day)['rows'] if item['id'] == target), {})
             if row.get('status') != 'written':
@@ -1126,6 +1131,7 @@ class TaskStore:
                         ceiling=ceiling)
 
     def generate(self, day, body):
+        verified = company.require_employee(self.root, body.get('role'))
         day_id = day.isoformat()
         moment = now()
         top_up = day == moment.date() and moment.hour >= 17
@@ -1135,7 +1141,7 @@ class TaskStore:
         blockers = initial['generation_blockers']
         if blockers:
             return dict(initial, warnings=blockers)
-        refreshed = self.mutate('refresh', {'date': day_id})
+        refreshed = self.mutate('refresh', {'date': day_id}, verified=verified)
         self.check_version(refreshed['draft'], {'version': initial['draft']['version']})
         warnings = refreshed['warnings'] + refreshed['generation_blockers']
         unavailable = {message.partition('：')[0].lstrip('#') for message in refreshed['warnings']}
@@ -1171,8 +1177,12 @@ class TaskStore:
             return dict(self.state(day_id, data), warnings=warnings, generated=len(rows), supplemented=extra,
                         hours_gap=gap)
 
-    def mutate(self, action, body, *, scheduled=False):
+    def mutate(self, action, body, *, scheduled=False, verified=None):
         day = workday(body.get('date'))
+        # Refresh before taking work-tasks.lock. Only this operation can pass the
+        # checked snapshot through to nested reads, submissions and receipts.
+        if action in ('import', 'refresh', 'submit', 'recheck', 'task-submit'):
+            verified = company.require_employee(self.root, body.get('role'), verified=verified)
         if action == 'generate':
             return self.generate(day, body)
         if action == 'supplement':
@@ -1184,8 +1194,6 @@ class TaskStore:
         if action == 'task-week':
             return self.task_week(day, body)
         if action in ('task-save', 'task-submit'):
-            # Lock-free network rule: save is disk-only; submit talks to ZenTao while holding the
-            # lock only between rows (submit() writes after each row and does its own IO outside).
             with disk_lock(self.root, 'work-tasks.lock'):
                 data = self.read()
                 week = self.week(data, day)
@@ -1194,7 +1202,7 @@ class TaskStore:
                     self.task_save(week, day, body, data=data)
                     self.write(data)
                     return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data))
-                warnings = self.task_submit(data, week, day, body)
+                warnings = self.task_submit(data, week, day, body, verified=verified)
                 self.write(data)
                 return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data), warnings=warnings)
         with disk_lock(self.root, 'work-tasks.lock'):
@@ -1202,11 +1210,11 @@ class TaskStore:
             week = self.week(data, day)
             warnings = []
             if action in ('import', 'refresh', 'remove', 'map', 'routes', 'config'):
-                warnings = self.update_tasks(action, week, day, body, data=data)
+                warnings = self.update_tasks(action, week, day, body, data=data, verified=verified)
             elif action == 'save':
                 self.save_draft(week, day, body, scheduled=scheduled, history=self.history(data).values())
             elif action in ('submit', 'recheck'):
-                warnings = self.submit(data, week, day, body, recheck=action == 'recheck')
+                warnings = self.submit(data, week, day, body, recheck=action == 'recheck', verified=verified)
             else:
                 raise ValueError('每日任务操作不存在。')
             self.write(data)

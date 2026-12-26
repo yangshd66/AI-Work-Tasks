@@ -27,7 +27,7 @@ def _derive(password, salt):
 
 def initialize(root, password):
     """Private CLI/desktop entry only. No HTTP enrollment or overwrite."""
-    identity = _designated(company.refresh(root))
+    identity = _designated(company.refresh(root, management=True))
     salt = secrets.token_bytes(32)
     record = dict(identity=identity, salt=salt.hex(), verifier=_derive(password, salt))
     path = root / '.company' / 'admin.json'

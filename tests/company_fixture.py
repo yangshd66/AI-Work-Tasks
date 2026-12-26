@@ -15,6 +15,12 @@ class GitLab(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        self.server.writes.append((self.command, self.path))
+        self.send_error(405)
+
+    do_PUT = do_PATCH = do_DELETE = do_POST
+
     def do_GET(self):
         site = self.server
         site.requests.append((self.path, self.headers.get('PRIVATE-TOKEN')))
@@ -49,6 +55,7 @@ def install(test, root, handler=GitLab):
     test.addCleanup(site.shutdown)
     site.url = f'http://127.0.0.1:{site.server_port}'
     site.requests = []
+    site.writes = []
     site.user = dict(id=11, username='alice')
     site.user_status = site.file_status = 200
     site.version = 'v1'
@@ -71,3 +78,11 @@ def authorized_workspace(test, root, *, site=None):
     workspace = Workspace(root, Runs(), admin_password='test passphrase')
     test.addCleanup(workspace.runs.cancel)
     return workspace
+
+
+def assert_auth_reads(test, site, previous, *, count=None):
+    """Only read-only GitLab identity and configuration checks may be added."""
+    extra = site.requests[len(previous):]
+    test.assertFalse(site.writes)
+    test.assertEqual(site.requests[:len(previous)], previous)
+    test.assertEqual(extra, site.requests[:2] * (count if count is not None else len(extra) // 2))

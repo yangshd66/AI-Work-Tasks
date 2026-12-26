@@ -101,7 +101,10 @@ class Handler(BaseHTTPRequestHandler):
         provided = self.headers.get('X-Admin-Token') or (item.value if item else '')
         if not secrets.compare_digest(provided.encode(), self.server.admin_token.encode()):
             raise AccessDenied('仅限独立管理会话。')
-        self.server.workspace.read()
+        # Workspace authorizes each data operation online, including direct calls.
+        if (url.path not in {'/api/workspace/' + name for name in workspace.ADMIN_ACTIONS}
+                if write else url.path != '/api/workspace'):
+            raise AccessDenied('管理会话仅可读取公司数据。')
 
     def do_GET(self):
         if not self.local_host():

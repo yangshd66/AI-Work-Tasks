@@ -13,6 +13,7 @@ import re
 from urllib.parse import urlsplit
 
 from . import company
+from .admin_session import AccessDenied
 from .company_config import EMPLOYEES
 from .runtime import atomic, json_text
 
@@ -129,6 +130,8 @@ class WorkspaceView(dict):
             profiles[ident] = project
 
     def write(self, path):
+        if self.get('role') == 'admin':
+            raise AccessDenied('管理会话不能写入个人工作区。')
         record = dict(self, profiles=dict(self['profiles']))
         if self.snapshot.locked:
             record['role'] = self.personal_role

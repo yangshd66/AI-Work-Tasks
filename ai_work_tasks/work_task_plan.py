@@ -10,6 +10,7 @@ import subprocess
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -176,12 +177,12 @@ def gitlab_api(root, settings=None):
             with opener.open(request, timeout=20) as response:
                 return json.load(response)
         except HTTPError as error:
-            if error.code in (401, 403):
+            if error.code in (401, 403, 404):
                 raise GitLabDenied('GitLab 认证失败或无访问权限。') from error
-            if 500 <= error.code <= 599:
+            if error.code in (408, 429) or 500 <= error.code <= 599:
                 raise GitLabOffline('GitLab 服务暂不可用。') from error
             raise ValueError('GitLab 请求失败，请核对配置和权限。') from error
-        except (URLError, OSError) as error:
+        except (URLError, OSError, HTTPException) as error:
             if isinstance(getattr(error, 'reason', error), ssl.SSLError):
                 raise GitLabDenied('GitLab 证书验证失败。') from error
             raise GitLabOffline('无法连接 GitLab。') from error

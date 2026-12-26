@@ -17,7 +17,7 @@ from ai_work_tasks.work_task_plan import gitlab_repositories, GitLabOffline
 from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
 from ai_work_tasks.zentao_tasks import ZenTao, ZenTaoError
-from company_fixture import install
+from company_fixture import assert_auth_reads, install
 from test_workspace import serving
 
 
@@ -251,7 +251,7 @@ class CompanyTests(unittest.TestCase):
         self.assertTrue(output['valid'])
         self.assertIn('new recommendation', output['diff'])
         self.assertEqual(json.loads(output['content']), proposed)
-        self.assertEqual(self.site.requests, requests)
+        assert_auth_reads(self, self.site, requests, count=1)
         active = admin.action('company-config', {})['config']
         self.assertNotIn('rules', active)
         self.assertEqual(active, self.site.config)
@@ -287,7 +287,6 @@ class CompanyTests(unittest.TestCase):
             with browser.open(req, timeout=3) as response:
                 self.assertIn('projects', json.load(response))
             self.site.config['members'][0]['admin'] = False
-            company.refresh(self.root)
             with self.assertRaises(HTTPError) as denied:
                 browser.open(req, timeout=3)
             self.assertEqual(denied.exception.code, 403)
@@ -403,13 +402,14 @@ class CompanyTests(unittest.TestCase):
             ws.action('save', dict(role='dev', name='forged'))
         self.assertEqual(ws.state()['role'], 'qa')
         self.assertEqual(ws.store.state()['draft']['note'], 'important')
+        snapshots = [p for p in (self.root / '.company').glob('*/*.json') if p.name != 'active.json']
+        self.assertEqual(len(snapshots), 2)
         self.site.config['defaults'] = {'gitlab_token_file': 'forbidden'}
         self.assertEqual(self.workspace().state()['identity']['status'], 'invalid_config')
         self.assertFalse(ws.state()['role'])
         self.assertEqual(ws.store.path.read_bytes(), original)
-        snapshots = [p for p in (self.root / '.company').glob('*/*.json') if p.name != 'active.json']
-        self.assertEqual(len(snapshots), 2)
-        self.assertTrue(all('forbidden' not in p.read_text() for p in snapshots))
+        self.assertTrue(all(not p.exists() for p in snapshots))
+        self.assertTrue(all('forbidden' not in p.read_text() for p in (self.root / '.company').glob('*/*.json')))
 
     def test_gitlab_project_user_failure_returns_warning(self):
         def fail(_path):

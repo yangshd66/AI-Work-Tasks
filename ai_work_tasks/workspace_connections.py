@@ -7,6 +7,7 @@ from datetime import timedelta, date
 from pathlib import Path
 
 from . import company
+from .admin_session import AccessDenied
 from .runtime import atomic, configuration, json_text, service_url
 from .project_settings import read_workspace
 from .work_task_plan import connect_gitlab
@@ -65,8 +66,16 @@ def external(cfg, service):
                 or os.environ.get('WORK_TASK_GITLAB_TOKEN'))
 
 
-def settings(root):
+def settings(root, *, management=None):
     cfg = configuration(root)
+    if management is not None:
+        # Management only needs the company sites, signed-in accounts and readiness.
+        try:
+            ready = management.matches(cfg, 'zentao') and bool(cfg.get('zentao_keyring') or external(cfg, 'zentao'))
+        except ValueError:
+            ready = False
+        return dict(management.bindings(), gitlab_account=management.user['username'],
+                    gitlab_ready=True, zentao_ready=ready)
     snapshot = company.current(root)
     result = {key: str(cfg.get(key) or '') for key in FIELDS}
     result.update(snapshot.bindings())
@@ -234,7 +243,13 @@ def assignee(value):
     return account
 
 
-def action(root, name, body):
+def action(root, name, body, *, management=None):
+    if management is not None:
+        if (name not in ('zentao-scores', 'zentao-competence') or not management.principal
+                or management.member.get('admin') is not True):
+            raise AccessDenied('管理会话仅可读取公司数据。')
+    elif name == 'zentao-competence' or body.get('role') == 'admin':
+        raise AccessDenied('请从独立管理入口访问。')
     if name == 'connections-save':
         return save_settings(root, body)
     if name == 'zentao-form':
@@ -242,9 +257,12 @@ def action(root, name, body):
         project = zentao_number(body.get('project'))
         if not project:
             raise ValueError('请先为子项目绑定禅道项目。')
+        company.require_employee(root, body.get('role'))
         _, modules = ZenTao(root).create_form(project)
         return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
     if name == 'zentao-create':
+        if body.get('confirmed') is not True:
+            raise ValueError('请先确认要在禅道创建的任务。')
         # Create a real task in ZenTao, then import it into this week's list like a normal sync.
         # ``zentao_story_id`` is ZenTao's own story number. The local ``story_id`` (a profile-level
         # requirement serial) is deliberately never read here: it belongs to another numbering space.
@@ -276,12 +294,13 @@ def action(root, name, body):
         if row['deadline'] and row['estStarted'] > row['deadline']:
             raise ValueError('截止日期不能早于开始日期。')
         day = workday(body.get('day'))
+        verified = company.require_employee(root, body.get('role'))
         client = ZenTao(root)
         ident = client.create_task(project, row)
-        expected = dict(project_id=project, zentao_story_id=zentao_number(row['story']),
+        expected = dict(id=ident, project_id=project, zentao_story_id=zentao_number(row['story']),
                         name=row['name'], task_type_raw=row['type'],
                         assignee_account=row['assignedTo'] or client.account)
-        result = sync(root, day, ident, client=client, expected=expected)
+        result = sync(root, day, ident, client=client, expected=expected, verified=verified)
         result.update(id=ident, url=f'/task-view-{ident}.html', confirmed='zt-' + ident in result['keys'])
         if not result['confirmed']:
             result['warning'] = result['message'] = f'禅道已返回任务 #{ident}，回读未确认，请勿重复创建。'
@@ -289,6 +308,7 @@ def action(root, name, body):
     if name == 'connections-test':
         service = body.get('service')
         if service == 'zentao':
+            company.require_employee(root, body.get('role'))
             ZenTao(root)
         elif service == 'gitlab':
             connect_gitlab(root, settings(root)['git_root'] or root)
@@ -309,7 +329,15 @@ def action(root, name, body):
         end = str(body.get('end') or '').strip() or None
         if period == 'custom' and not (start and end):
             raise ValueError('请选择开始和结束日期。')
-        return ZenTao(root).scores(role=role, period=period, account=account or None, start=start, end=end)
+        if management is None:
+            company.require_employee(root, body.get('role'))
+            if account and account != settings(root)['zentao_account']:
+                raise AccessDenied('员工只可查看本人评分。')
+            account = ''
+        result = ZenTao(root).scores(role=role, period=period, account=account or None, start=start, end=end)
+        if management is None:
+            return {k: v for k, v in result.items() if k not in ('peers', 'roster')}
+        return result
     if name == 'zentao-competence':
         # Read-only: company-wide competence data for the admin capability view. One request to the
         # scoring endpoint carries everybody; ``trend`` adds that many earlier periods (0 = none).
@@ -330,11 +358,12 @@ def action(root, name, body):
         return ZenTao(root).competence(period=period, trend=trend, project=project, current_only=current)
     if name != 'sync':
         raise ValueError('未知连接操作。')
-    return sync(root, workday(body.get('date')), body.get('links'))
+    return sync(root, workday(body.get('date')), body.get('links'), role=body.get('role'))
 
 
-def zentao_write(root, name, body, original, check_revision):
+def zentao_write(root, name, body, original, check_revision, *, verified=None):
     """Check the live task before POST. Only a matching read-back confirms the change."""
+    company.require_employee(root, body.get('role'), verified=verified)
     ident = str(original['id'])
     kind = 'assign' if name == 'zentao-assign' else 'close'
     comment = clean(body.get('comment', ''), 2000, '备注最多 2000 字。')
@@ -365,7 +394,8 @@ def zentao_write(root, name, body, original, check_revision):
     return dict(result, confirmed=True, message='已写入禅道并回读确认。')
 
 
-def sync(root, day, links=None, *, client=None, expected=None):
+def sync(root, day, links=None, *, client=None, expected=None, role=None, verified=None):
+    company.require_employee(root, role, verified=verified)
     store = TaskStore(root)
     # HTTP requests may take minutes on a VPN. Only lock while merging into
     # the latest local copy, and skip any upstream rows changed meanwhile.

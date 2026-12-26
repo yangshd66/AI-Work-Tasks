@@ -63,11 +63,18 @@ def service_hosts(value, aliases, *, service=''):
     return hosts
 
 
-def atomic(path, text):
+def atomic(path, text, *, shared=False):
+    """Restrict private records before writing any bytes, including the temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if shared else 0o600)
     try:
-        with temporary.open('w', encoding='utf-8', newline='') as output:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as output:
+            if os.name == 'posix':
+                if not shared:
+                    os.fchmod(output.fileno(), 0o600)
+                elif path.is_file() and not path.is_symlink():
+                    os.fchmod(output.fileno(), path.stat().st_mode & 0o777)
             output.write(text)
             output.flush()
             os.fsync(output.fileno())

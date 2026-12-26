@@ -214,13 +214,13 @@ def _change(directory, role, name, body, state):
     if creating or not folder.exists():
         folder.mkdir(parents=True)
     if name == 'skill-save':
-        atomic(active, _document(role, ident, *_fields(body)))
+        atomic(active, _document(role, ident, *_fields(body)), shared=state['shared'])
     elif restoring:
         archive.rename(active)
     elif active.exists():
         active.rename(archive)
     else:
-        atomic(archive, _document(role, ident, *EXAMPLES[role][ident]))
+        atomic(archive, _document(role, ident, *EXAMPLES[role][ident]), shared=state['shared'])
 
 
 def action(root, name, body):

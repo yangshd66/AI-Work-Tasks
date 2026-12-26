@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -58,6 +59,12 @@ class Snapshot:
         return True
 
     @property
+    def employee_key(self):
+        if not self.member:
+            return None
+        return (self.scope, self.user, self.member['role'], self.bindings())
+
+    @property
     def principal(self):
         return digest([self.scope, self.user, self.member]) if self.status == 'verified' else ''
 
@@ -111,28 +118,100 @@ def _read(path):
     return data
 
 
-def _match(snapshot, data):
+def _employee_data(data):
+    """Never retain the staff directory, names or management grants on disk."""
+    user, config = data['user'], data['config']
+    members = [{key: m[key] for key in ('gitlab_id', 'gitlab_account', 'zentao_account', 'role')}
+               for m in config['members']
+               if m['gitlab_id'] == user['id'] and m['gitlab_account'] == user['username']]
+    return dict(user=dict(id=user['id'], username=user['username']),
+                config=dict(config, members=members), version=data['version'])
+
+
+def _versions(folder):
+    """Recognize only our own content-addressed files, never backups or symlinks."""
+    for path in folder.glob('*.json'):
+        if not re.fullmatch(r'[0-9a-f]{64}', path.stem) or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = _read(path)
+            if (set(data) == {'user', 'config', 'version'} and digest([folder.name, data]) == path.stem
+                    and isinstance(data['config'], dict) and isinstance(data['config'].get('members'), list)):
+                yield path, data
+        except (ValueError, OSError, RecursionError):
+            continue
+
+
+def _invalidate(folder, status):
+    # Publish the denial first. No historical file is a fallback for a missing cursor.
+    atomic(folder / 'active.json', json_text(dict(status=status, format=2)))
+    for path, _ in _versions(folder):
+        path.unlink(missing_ok=True)
+
+
+def _upgrade_caches(directory):
+    """Under company.lock, move legacy active cursors before retiring full snapshots."""
+    for folder in directory.iterdir():
+        if not re.fullmatch(r'[0-9a-f]{64}', folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        active = folder / 'active.json'
+        if active.is_symlink():
+            continue
+        try:
+            cursor = _read(active)
+        except (FileNotFoundError, ValueError, RecursionError):
+            cursor = {}
+        if cursor.get('format') == 2:
+            continue
+        old = []
+        for path, data in _versions(folder):
+            old.append(path)
+            if cursor.get('version_key') != path.stem:
+                continue
+            try:
+                personal = _employee_data(data)
+                if not personal['config']['members']:
+                    cursor = dict(status='unmatched')
+                    continue
+            except (KeyError, TypeError):
+                cursor = dict(status='invalid_config')
+                continue
+            key = digest([folder.name, personal])
+            atomic(folder / (key + '.json'), json_text(personal))
+            cursor['version_key'] = key
+        if old:
+            atomic(active, json_text(dict(cursor, format=2)))
+            for path in old:
+                if path.stem != cursor.get('version_key'):
+                    path.unlink(missing_ok=True)
+
+
+def _match(snapshot, data, *, management=False):
     user = data['user']
     check(isinstance(user, dict) and type(user.get('id')) is int and user['id'] > 0
           and isinstance(user.get('username'), str) and user['username'])
     config = validate(data['config'], snapshot.source)
+    if not management:
+        config = _employee_data(data)['config']
     member = next((m for m in config['members'] if m['gitlab_id'] == user['id']
                    and m['gitlab_account'] == user['username']), {})
+    if management and member.get('admin') is not True:
+        return _match(snapshot, data)
     check(isinstance(data['version'], str) and isinstance(data['updated'], str))
     return Snapshot('verified' if member else 'unmatched', snapshot.source, config if member else {},
                     user, member, data['version'], data['updated'], snapshot.scope)
 
 
-def _cached(snapshot, folder, online_user=None):
+def _cached(snapshot, folder):
     cursor = _read(folder / 'active.json')
     if 'version_key' not in cursor:
-        check(cursor.get('status') in ('auth_failed', 'invalid_config', 'offline', 'connection_required'))
+        check(cursor.get('status') in ('auth_failed', 'invalid_config', 'offline', 'connection_required', 'unmatched'))
         snapshot.status = cursor['status']
         return snapshot
     key = cursor['version_key']
-    check(isinstance(key, str) and len(key) == 64 and key.isalnum())
+    check(isinstance(key, str) and re.fullmatch(r'[0-9a-f]{64}', key))
     data = _read(folder / (key + '.json'))
-    check(digest([snapshot.scope, data]) == key and (online_user is None or online_user == data['user']))
+    check(digest([snapshot.scope, data]) == key)
     cached = _match(snapshot, dict(data, updated=cursor['updated']))
     if cursor.get('offline') and cached.member:
         cached.status = 'offline'
@@ -167,7 +246,8 @@ def _download(api, source):
     return config, version
 
 
-def refresh(root):
+def refresh(root, *, management=False):
+    """One live user/config lookup. Only a designated, online management read gets the directory."""
     from .work_task_plan import GitLabDenied, GitLabOffline, gitlab_api
     root = Path(root)
     context = _context(root)
@@ -175,11 +255,17 @@ def refresh(root):
         return context
     with disk_lock(root, 'company.lock'):
         (root / '.company').mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (root / '.company').is_symlink():
+            return Snapshot('invalid_config', context.source)
+        _upgrade_caches(root / '.company')
         context = _context(root, enroll=True)
         if not context.scope:
             return context
         folder = root / '.company' / context.scope
+        if folder.is_symlink():
+            return Snapshot('invalid_config', context.source)
         active = folder / 'active.json'
+        previous = current(root)
         cfg = configuration(root)
         user = None
         try:
@@ -195,19 +281,17 @@ def refresh(root):
                     or (cfg.get('gitlab_account') and cfg['gitlab_account'] != who['username'])):
                 raise GitLabDenied()
             user = dict(id=who['id'], username=who['username'])
+            if previous.user and previous.user != user:
+                raise GitLabDenied()
             config, version = _download(api, context.source)
             data = dict(user=user, config=config, version=version)
-            snapshot = _match(context, dict(data, updated=now().isoformat(timespec='seconds')))
+            snapshot = _match(context, dict(data, updated=now().isoformat(timespec='seconds')),
+                              management=management)
         except GitLabOffline:
-            try:
-                previous = _cached(context, folder, user)
-                if previous.member:
-                    cursor = _read(active)
-                    atomic(active, json_text(dict(cursor, offline=True)))
-                    previous.status = 'offline'
-                    return previous
-            except (OSError, ValueError, TypeError, KeyError, RecursionError):
-                pass
+            if previous.member and previous.scope == context.scope == _context(root).scope:
+                atomic(active, json_text(dict(_read(active), offline=True)))
+                previous.status = 'offline'
+                return previous
             context.status = 'offline'
         except GitLabDenied:
             context.status = 'auth_failed'
@@ -216,13 +300,15 @@ def refresh(root):
         else:
             if _context(root).scope != context.scope:
                 return Snapshot('connection_required', context.source)
+            if not snapshot.member:
+                _invalidate(folder, 'unmatched')
+                return snapshot
+            data = _employee_data(data)
             key = digest([context.scope, data])
             atomic(folder / (key + '.json'), json_text(data))
-            atomic(active, json_text(dict(version_key=key, updated=snapshot.updated)))
+            atomic(active, json_text(dict(version_key=key, updated=snapshot.updated, format=2)))
             return snapshot
-        # A denied token, changed account or malformed document must invalidate
-        # the pointer, including for the next offline startup. Keep historical files.
-        atomic(active, json_text(dict(status=context.status)))
+        _invalidate(folder, context.status)
         return context
 
 
@@ -234,7 +320,21 @@ def reject_identity(root, snapshot):
     with disk_lock(root, 'company.lock'):
         latest = current(root)
         if (latest.scope, latest.user, latest.updated) == (snapshot.scope, snapshot.user, snapshot.updated):
-            atomic(root / '.company' / snapshot.scope / 'active.json', json_text(dict(status='auth_failed')))
+            _invalidate(root / '.company' / snapshot.scope, 'auth_failed')
+
+
+def require_employee(root, role=None, *, verified=None):
+    """Refresh before taking task locks. Nested calls may reuse this operation's server-side result."""
+    from .admin_session import AccessDenied
+    before = current(root)
+    if not before.locked and (verified is None or not verified.locked):
+        return before
+    if not before.member or (role is not None and role != before.member['role']):
+        raise AccessDenied('请先核对公司身份与岗位。')
+    snapshot = verified if verified is not None else refresh(root)
+    if not snapshot.member or snapshot.employee_key != before.employee_key:
+        raise AccessDenied('公司身份或岗位已变化，请刷新工作台。')
+    return snapshot
 
 
 def bound_settings(root, service):

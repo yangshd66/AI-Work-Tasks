@@ -24,7 +24,7 @@ from ai_work_tasks.workspace import Workspace
 from ai_work_tasks.workspace_ai import Runs
 from ai_work_tasks.zentao_tasks import ZenTaoError
 
-from company_fixture import GitLab, authorized_workspace, install
+from company_fixture import GitLab, assert_auth_reads, authorized_workspace, install
 from test_workspace import serving
 
 TODAY = now().date().isoformat()
@@ -320,13 +320,21 @@ class ZentaoWriteTests(unittest.TestCase):
                           assignedTo='alice', comment='转交')
         self.assertFalse(any(path.startswith('/task-') for path, _ in self.site.posts))
 
+    def test_create_requires_explicit_boolean_confirmation_before_login(self):
+        self.connect()
+        for body in ({}, {'confirmed': False}, {'confirmed': 1}, {'confirmed': 'true'}, {'confirmed': None}):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, '确认'):
+                self.call('zentao-create', project='42', name='未确认任务', **body)
+        self.assertEqual((self.site.gets, self.site.posts, self.site.created), ([], [], []))
+        self.assertFalse(self.ws.store.path.exists())
+
     def test_create_passes_only_the_zentao_story_number(self):
         self.connect()
         with self.assertRaisesRegex(ValueError, '数字'):
-            self.call('zentao-create', project='42', name='新任务', zentao_story_id='local-abc123')
+            self.call('zentao-create', confirmed=True, project='42', name='新任务', zentao_story_id='local-abc123')
         with self.assertRaisesRegex(ValueError, '数字'):
-            self.call('zentao-create', project='42', name='新任务', story='501x')
-        result = self.call('zentao-create', project='42', name='新任务', zentao_story_id='501',
+            self.call('zentao-create', confirmed=True, project='42', name='新任务', story='501x')
+        result = self.call('zentao-create', confirmed=True, project='42', name='新任务', zentao_story_id='501',
                            type='test', module=0, pri=2, assignedTo='bob', estimate='1.5',
                            estStarted='2026-12-01', deadline='2026-12-02', desc='描述')
         self.assertTrue(result['confirmed'])
@@ -339,9 +347,9 @@ class ZentaoWriteTests(unittest.TestCase):
                            'estimate': '1.5', 'estStarted': '2026-12-01', 'deadline': '2026-12-02',
                            'desc': '描述', 'name': '新任务', 'status': 'wait'}.items():
             self.assertEqual(fields[key], value)
-        self.call('zentao-create', project='42', name='旧写法', story='77')
+        self.call('zentao-create', confirmed=True, project='42', name='旧写法', story='77')
         # Even a numeric local story serial must never become a ZenTao association.
-        self.call('zentao-create', project='42', name='仅本机需求', story_id='123')
+        self.call('zentao-create', confirmed=True, project='42', name='仅本机需求', story_id='123')
         sent = [p[1]['story'] for p in self.site.posts if p[0] == '/task-create-42-0-0.html']
         self.assertEqual(sent, ['501', '77', '0'])
         self.assertEqual(self.call('detail', key='zt-62722')['task']['zentao_story_id'], '')
@@ -478,10 +486,10 @@ class ZentaoWriteTests(unittest.TestCase):
                        dict(estimate=-1), dict(module=19), dict(assignedTo='invalid account'),
                        dict(deadline='2026-12-01', estStarted='2026-12-02')):
             with self.subTest(change=change), self.assertRaises((ValueError, ZenTaoError)):
-                self.call('zentao-create', **dict(dict(project='42', name='创建任务'), **change))
+                self.call('zentao-create', confirmed=True, **dict(dict(project='42', name='创建任务'), **change))
         self.assertFalse(self.site.created)
         self.site.created_fields = dict(story=502)
-        result = self.call('zentao-create', project='42', name='创建任务', zentao_story_id='501')
+        result = self.call('zentao-create', confirmed=True, project='42', name='创建任务', zentao_story_id='501')
         self.assertFalse(result['confirmed'])
         self.assertIn('未确认', result['warning'])
         self.assertEqual(result['keys'], [])
@@ -670,7 +678,7 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual((other['projects'], other['stories'], other['tasks']), ([], [], []))
         self.assertFalse(other['confirmed'])
         self.assertEqual(self.zentao.gets, [])
-        self.assertEqual(self.site.requests, requests)
+        assert_auth_reads(self, self.site, requests)
         result = self.call(ws, 'project-progress', project='42')
         self.assertTrue(result['confirmed'])
         self.assertEqual([p['zentao_id'] for p in result['projects']], ['42'])
@@ -682,7 +690,7 @@ class ProgressTests(unittest.TestCase):
         self.assertFalse(result['confirmed'])
         self.assertEqual(result['projects'], [])
         self.assertEqual([u['scope'] for u in result['unconfirmed']], ['project:43'])
-        self.assertEqual(self.site.requests, requests)
+        assert_auth_reads(self, self.site, requests)
 
     def test_same_story_and_task_numbers_stay_with_each_project_and_unlinked_tasks_are_separate(self):
         self.site.config['projects'].append(dict(id='other', project='Other', zentao_id='43'))
@@ -763,7 +771,7 @@ class ProgressTests(unittest.TestCase):
             result = self.call(ws, 'project-progress')
             self.assertFalse(result['confirmed'])
             self.assertFalse(result['tasks'])
-            self.assertEqual(self.site.requests, requests)
+            assert_auth_reads(self, self.site, requests)
 
     def test_unknown_type_status_owner_and_missing_fields_are_not_fabricated(self):
         ws = self.admin()
@@ -811,7 +819,7 @@ class ProgressTests(unittest.TestCase):
             result = self.call(ws, 'admin-overview')
             self.assertFalse(result['confirmed'])
             self.assertNotIn(self.zentao.mr_link, json.dumps(result))
-        self.assertEqual(self.site.requests, requests)
+        assert_auth_reads(self, self.site, requests)
 
     def test_http_progress_requires_the_management_session(self):
         self.admin()
@@ -831,11 +839,10 @@ class ProgressTests(unittest.TestCase):
 
     def test_admin_overview_keeps_legacy_shape_and_adds_progress(self):
         ws = self.admin()
-        local = ws.read()
-        local['profiles']['personal'] = dict(id='personal', project='本机项目', zentao_id='91')
-        local['tasks']['private'] = dict(id='private', name='个人草稿', workspace=dict(stage='done'))
-        local.write(ws.path)
-        with patch.object(ws.store, 'read', side_effect=AssertionError('不应读取个人工时或任务')):
+        ws.path.write_text(json.dumps(dict(
+            profiles={'personal': dict(id='personal', project='本机项目', zentao_id='91')},
+            tasks={'private': dict(id='private', name='个人草稿', workspace=dict(stage='done'))})), encoding='utf-8')
+        with patch('ai_work_tasks.workspace.TaskStore.read', side_effect=AssertionError('不应读取个人工时或任务')):
             result = self.call(ws, 'admin-overview')
         self.assertEqual(result['source'], 'zentao')
         self.assertEqual(result['projects'], result['progress']['projects'])

@@ -634,10 +634,10 @@ class WorkspaceTests(unittest.TestCase):
             form = self.call('zentao-form', project='101')
             self.assertEqual(form['modules']['4135'], '/统一监控')
             with self.assertRaisesRegex(ValueError, '请先为子项目绑定禅道项目'):
-                self.call('zentao-create', project='', name='x')
+                self.call('zentao-create', confirmed=True, project='', name='x')
             with self.assertRaisesRegex(ValueError, '请填写任务名称'):
-                self.call('zentao-create', project='101', name='')
-            result = self.call('zentao-create', project='101', name='新建的禅道任务', type='devel', pri=2,
+                self.call('zentao-create', confirmed=True, project='101', name='')
+            result = self.call('zentao-create', confirmed=True, project='101', name='新建的禅道任务', type='devel', pri=2,
                                module='4135', estimate=8, estStarted='2026-12-14', deadline='2026-12-20')
             self.assertEqual((result['id'], result['url']), ('62720', '/task-view-62720.html'))
             sent = fixture.created[0]
