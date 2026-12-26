@@ -63,6 +63,35 @@ def _clear_repair(root):
         pass
 
 
+def _company_mapping_ok(root, source):
+    if not source:
+        return True
+    snapshot = company.current(root)
+    return bool(snapshot.member) and snapshot.status == 'verified'
+
+
+def _release_repair_after_live_verify(root, session, source=None):
+    """Clear repair only after original dual accounts pass a live full check."""
+    if (not session.get('ready') or session.get('offline') or session.get('status') != 'verified'
+            or not owner_matches(root)):
+        return False
+    try:
+        cfg = configuration(root)
+    except (OSError, ValueError):
+        return False
+    if not _credentials_present(root, cfg, 'gitlab') or not _credentials_present(root, cfg, 'zentao'):
+        return False
+    if source is None:
+        try:
+            source = bootstrap(root)
+        except (OSError, ValueError, RecursionError):
+            return False
+    if not _company_mapping_ok(root, source):
+        return False
+    _clear_repair(root)
+    return True
+
+
 def _fingerprint(cfg, user=None, member=None):
     return hashlib.sha256(json.dumps({
         'gitlab_url': cfg.get('gitlab_url') or '',
@@ -71,6 +100,9 @@ def _fingerprint(cfg, user=None, member=None):
         'zentao_url': cfg.get('zentao_url') or '',
         'zentao_account': (member or {}).get('zentao_account') or cfg.get('zentao_account') or '',
     }, sort_keys=True).encode()).hexdigest()
+
+
+REPAIR_MESSAGE = '上次换绑未完成，请用原 GitLab 与禅道账号在线重新验证。配置和个人数据已保留。'
 
 
 def public_status(root):
@@ -90,11 +122,20 @@ def public_status(root):
     gitlab_url = (source or {}).get('gitlab_url') or cfg.get('gitlab_url') or ''
     client_id = (source or {}).get('gitlab_oauth_client_id') or cfg.get('gitlab_oauth_client_id') or ''
     unlocked = ready(root)
+    status = session.get('status') or 'required'
+    message = session.get('message') or '请先绑定并验证本人的 GitLab 与禅道账号。'
+    verified_at = session.get('verified_at') or ''
+    if not unlocked and (status == 'verified' or (status == 'offline' and session.get('ready'))):
+        status = 'required'
+        message = REPAIR_MESSAGE if _repair_pending(root) else '请先绑定并验证本人的 GitLab 与禅道账号。'
+        verified_at = ''
+    elif not unlocked and _repair_pending(root) and status == 'required' and not session.get('message'):
+        message = REPAIR_MESSAGE
     return dict(
         ready=unlocked,
         mode='company' if source else 'open',
-        status=session.get('status') or 'required',
-        message=session.get('message') or '请先绑定并验证本人的 GitLab 与禅道账号。',
+        status=status,
+        message=message,
         gitlab_url=gitlab_url,
         gitlab_account=session.get('gitlab_account') or cfg.get('gitlab_account') or '',
         zentao_url=session.get('zentao_url') or cfg.get('zentao_url') or '',
@@ -103,7 +144,7 @@ def public_status(root):
         zentao_locked=bool(source and (session.get('zentao_account') or cfg.get('zentao_account'))),
         oauth_available=bool(client_id),
         offline=bool(session.get('offline')) and unlocked,
-        verified_at=session.get('verified_at') or '',
+        verified_at=verified_at if unlocked else '',
     )
 
 
@@ -137,9 +178,11 @@ def require(root):
 def require_admin(root):
     """Admin entry needs a live dual-account bind. Does not read personal tasks."""
     ensure(root, live=True)
-    if not ready(root):
+    session = SESSION.get(_root(root), {})
+    if (not ready(root) or session.get('offline') or session.get('status') != 'verified'
+            or not owner_matches(root)):
         raise AccessDenied('管理员入口需要先完成并验证 GitLab 与禅道双账号绑定。')
-    return SESSION[_root(root)]
+    return session
 
 
 def invalidate(root, message='请重新绑定并验证本人的 GitLab 与禅道账号。'):
@@ -234,6 +277,60 @@ def owner_matches_payload(root, payload):
     current = _identity_tuple(payload)
     stored = _identity_tuple(owner)
     return bool(current and stored and current == stored)
+
+
+MISMATCH = '当前账号与本机已有个人数据所属账号不一致。请改回原账号，或使用新的数据目录。已有数据未被删除。'
+
+
+def _probed_identity(probed):
+    user = probed.get('user') or {}
+    return dict(
+        gitlab_url=probed.get('gitlab_url') or '',
+        gitlab_id=user.get('id') if user else probed.get('gitlab_id'),
+        gitlab_account=probed.get('gitlab_account') or user.get('username') or '',
+        zentao_url=probed.get('zentao_url') or '',
+        zentao_account=probed.get('zentao_account') or '',
+    )
+
+
+def owner_allows_candidate(root, probed):
+    """True when this directory has no owner yet, or the live candidate is the same owner."""
+    state, owner = _owner_state(root)
+    if state == 'missing':
+        return True
+    if state != 'ok':
+        return False
+    identity = _probed_identity(probed)
+    if probed.get('complete'):
+        return owner_matches_payload(root, identity)
+    stored = _identity_tuple(owner)
+    current = _identity_tuple(identity)
+    if not stored or not current:
+        return False
+    if current[0] != stored[0] or current[1] != stored[1] or current[2] != stored[2]:
+        return False
+    if identity.get('zentao_url') and current[3] != stored[3]:
+        return False
+    if identity.get('zentao_account') and current[4] != stored[4]:
+        return False
+    return True
+
+
+def actor_key(root):
+    """Stable opaque id for the bound actor. Never reads request bodies or secrets."""
+    session = require(root)
+    gitlab_url = _normalized(session.get('gitlab_url'), 'gitlab')
+    zentao_url = _normalized(session.get('zentao_url'), 'zentao')
+    gitlab_id = session.get('gitlab_id')
+    zentao_account = session.get('zentao_account') or ''
+    if (not gitlab_url or not zentao_url or type(gitlab_id) is not int or gitlab_id <= 0
+            or not zentao_account):
+        raise AccessDenied(public_status(root)['message'])
+    material = json.dumps(dict(
+        gitlab_url=gitlab_url, zentao_url=zentao_url,
+        gitlab_id=gitlab_id, zentao_account=zentao_account,
+    ), sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(material.encode()).hexdigest()
 
 
 def _write_owner(root, payload):
@@ -423,16 +520,22 @@ def _commit_session(root, probed):
                    gitlab_id=probed['user']['id'], zentao_url=probed['zentao_url'],
                    zentao_account=probed['zentao_account'],
                    verified_at=now().isoformat(timespec='seconds'))
-    _write_marker(root, payload)
     state, owner = _owner_state(root)
+    if state != 'missing' and (state != 'ok' or not owner_matches_payload(root, payload)):
+        cfg = {}
+        try:
+            cfg = configuration(root)
+        except (OSError, ValueError):
+            cfg = {}
+        return _store(root, ready=False, status='account_mismatch', offline=False, message=MISMATCH,
+                      gitlab_account=cfg.get('gitlab_account') or '',
+                      gitlab_id=owner.get('gitlab_id') if state == 'ok' else '',
+                      zentao_account=cfg.get('zentao_account') or '',
+                      zentao_url=cfg.get('zentao_url') or '',
+                      gitlab_url=cfg.get('gitlab_url') or '')
     if state == 'missing':
         _write_owner(root, payload)
-    elif state != 'ok' or not owner_matches_payload(root, payload):
-        return _store(root, ready=False, status='account_mismatch', offline=False,
-                      message='当前账号与本机已有个人数据所属账号不一致。请改回原账号，或使用新的数据目录。已有数据未被删除。',
-                      gitlab_account=payload['gitlab_account'], gitlab_id=payload['gitlab_id'],
-                      zentao_account=payload['zentao_account'], zentao_url=payload['zentao_url'],
-                      gitlab_url=payload['gitlab_url'])
+    _write_marker(root, payload)
     return _store(root, ready=True, status='verified', offline=False, message='双账号已验证。',
                   **{k: payload[k] for k in payload if k != 'fingerprint'})
 
@@ -473,13 +576,18 @@ def verify(root, *, live=True):
                               gitlab_account=probed['gitlab_account'],
                               message='当前 GitLab 身份未匹配到岗位，请联系管理员。已有个人数据仍保留。',
                               offline=False)
-        return _commit_session(root, probed)
+        committed = _commit_session(root, probed)
+        _release_repair_after_live_verify(root, committed, source)
+        return committed
     except GitLabOffline:
         snapshot = company.current(root)
         if snapshot.locked and snapshot.status in ('auth_failed', 'unmatched', 'invalid_config',
                                                    'invalid_bootstrap', 'site_changed'):
             return _store(root, ready=False, status=snapshot.status, offline=False,
                           message='公司身份验证失败，不能沿用离线缓存。')
+        if _repair_pending(root):
+            return _store(root, ready=False, status='offline', offline=True,
+                          message='无法在离线状态下完成绑定修复。请连接网络后用原双账号重新验证。配置和个人数据已保留。')
         if _offline_allowed(root, cfg, previous):
             stored = _store(root, ready=True, status='offline', offline=True,
                             message='网络不可用，已沿用最近一次成功绑定。',
@@ -567,6 +675,7 @@ def save(root, body):
     from .workspace_connections import save_settings
     root = Path(root)
     body = dict(body or {})
+    body.pop('_binding_probed', None)
     invalidate(root, '正在验证新的绑定，完成前不能查看数据。')
     try:
         payload, source = _candidate_cfg(root, body)
@@ -586,7 +695,10 @@ def save(root, body):
     for secret in ('gitlab_token', 'zentao_password'):
         if body.get(secret):
             persist[secret] = body.get(secret)
-    persist['_binding_probed'] = True
+    persist.pop('_binding_probed', None)
+    if not owner_allows_candidate(root, probed):
+        status = _store(root, ready=False, status='account_mismatch', offline=False, message=MISMATCH)
+        return dict(binding=public_status(root), ready=False, message=status.get('message'))
     try:
         save_settings(root, persist)
         cfg = configuration(root)
@@ -601,7 +713,6 @@ def save(root, body):
         _mark_repair(root)
         return dict(binding=public_status(root), ready=False, message=str(error) or '无法保存绑定。')
     if not probed.get('complete'):
-        _clear_repair(root)
         status = _store(root, ready=False, status='zentao_required', offline=False,
                         gitlab_account=probed['gitlab_account'], gitlab_id=probed['user']['id'],
                         gitlab_url=probed['gitlab_url'], zentao_url=probed.get('zentao_url') or '',
@@ -611,29 +722,34 @@ def save(root, body):
     if source:
         company.refresh(root)
     status = _commit_session(root, probed)
-    if status.get('ready'):
-        _clear_repair(root)
-    else:
+    if not _release_repair_after_live_verify(root, status, source):
         _mark_repair(root)
-    return dict(binding=public_status(root), ready=status.get('ready'), message=status.get('message'))
+    view = public_status(root)
+    return dict(binding=view, ready=view['ready'],
+                message=status.get('message') if view['ready'] else view['message'])
 
 
 def guard_settings_write(root, old, cfg, body):
     """Reject a connections write that would replace secrets before the candidate is proven."""
-    if body.get('_binding_probed') or _habit_only(root, body):
+    body = dict(body or {})
+    body.pop('_binding_probed', None)
+    if _habit_only(root, body):
         return
     changing = any(body.get(key) for key in ('gitlab_token', 'zentao_password')) or any(
         body.get('clear_' + service) is True for service in ('gitlab', 'zentao'))
     changing = changing or _binding_changed(old, cfg, 'gitlab') or _binding_changed(old, cfg, 'zentao')
     if not changing:
         return
-    probe(root, cfg, body)
+    probed = probe(root, cfg, body, oauth=body.get('gitlab_auth') == 'oauth' or cfg.get('gitlab_auth') == 'oauth')
+    if not owner_allows_candidate(root, probed):
+        raise ValueError(MISMATCH)
 
 
 def save_connections(root, body):
     from .workspace_connections import save_settings
     root = Path(root)
     body = dict(body or {})
+    body.pop('_binding_probed', None)
     if _habit_only(root, body):
         result = save_settings(root, body)
         result['binding'] = public_status(root)
@@ -642,8 +758,19 @@ def save_connections(root, body):
     before = configuration(root)
     invalidate(root, '正在验证新的绑定，完成前不能查看数据。')
     try:
+        payload, _source = _candidate_cfg(root, body)
+        probed = probe(root, payload, body, oauth=body.get('gitlab_auth') == 'oauth')
+        if probed.get('complete') and not owner_allows_candidate(root, probed):
+            _store(root, ready=False, status='account_mismatch', offline=False, message=MISMATCH)
+            raise AccessDenied(MISMATCH)
+        if not probed.get('complete') and not owner_allows_candidate(root, probed):
+            gitlab_only = dict(probed, complete=False, zentao_url='', zentao_account='')
+            if not owner_allows_candidate(root, gitlab_only):
+                _store(root, ready=False, status='account_mismatch', offline=False, message=MISMATCH)
+                raise AccessDenied(MISMATCH)
         result = save_settings(root, body)
-        probed = probe(root, configuration(root), body)
+    except AccessDenied:
+        raise
     except (GitLabDenied, GitLabOffline, ZenTaoError, ValueError, OSError) as error:
         unchanged = configuration(root) == before
         if unchanged and previous.get('ready') and isinstance(error, ValueError) and not isinstance(
@@ -659,10 +786,10 @@ def save_connections(root, body):
                message=probed.get('message'))
         raise AccessDenied(probed.get('message') or public_status(root)['message'])
     status = _commit_session(root, probed)
-    if status.get('ready'):
-        _clear_repair(root)
+    if not _release_repair_after_live_verify(root, status):
+        _mark_repair(root)
     result['binding'] = public_status(root)
-    if not status.get('ready'):
+    if not ready(root):
         raise AccessDenied(status.get('message') or public_status(root)['message'])
     return result
 

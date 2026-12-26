@@ -225,9 +225,21 @@ class BindingTests(unittest.TestCase):
                              before_owner)
             self.assertNotIn('bad', json.dumps(list(vault.data.values())))
             self.assertNotIn('mock-gitlab-token', before_local)
+            self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+            locked = binding.public_status(self.root)
+            self.assertFalse(locked['ready'])
+            self.assertNotEqual(locked['status'], 'verified')
+            self.assertNotIn('已验证', locked['message'])
+            with self.assertRaises(AccessDenied):
+                binding.require(self.root)
+            self.assertFalse(binding.ready(self.root))
+            self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+            binding.verify(self.root)
+            self.assertTrue(binding.ready(self.root))
+            self.assertEqual(binding.public_status(self.root)['status'], 'verified')
+            self.assertFalse((self.root / '.company' / 'binding-repair.json').exists())
             ws = self.workspace()
-            self.assertEqual(ws.state(summary=True)['tasks'], [])
-            self.assertFalse(ws.state()['binding']['ready'])
+            self.assertTrue(ws.state()['binding']['ready'])
 
     def test_oauth_without_prefilled_username_verifies_user_then_zentao_step(self):
         gitlab = start_gitlab_user(self)
@@ -334,6 +346,277 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertTrue(binding.ready(self.root))
         self.assertEqual(json.loads((self.root / 'local.json').read_text())['git_name'], 'habit')
+
+    def _snapshot_bind(self, vault):
+        company = self.root / '.company'
+        def read(path):
+            return path.read_bytes() if path.exists() else None
+        return dict(
+            local=read(self.root / 'local.json'),
+            owner=read(company / 'workspace-owner.json'),
+            marker=read(company / 'binding-verified.json'),
+            vault=dict(vault.data),
+            workspace=read(self.root / 'workspace.json'),
+            zentao=read(self.root / '禅道任务.json'),
+        )
+
+    def _bind_alice(self, vault, gitlab, zentao):
+        (self.root / 'workspace.json').write_text(json.dumps(dict(
+            role='dev', tasks={'keep': dict(name='keep')})), encoding='utf-8')
+        (self.root / '禅道任务.json').write_text(json.dumps(dict(keep=True)), encoding='utf-8')
+        saved = binding.save(self.root, dict(
+            gitlab_url=gitlab.url, gitlab_account='alice', gitlab_token='mock-gitlab-token',
+            zentao_url=zentao.url, zentao_account='alice', zentao_password='mock'))
+        self.assertTrue(saved['ready'])
+        return self._snapshot_bind(vault)
+
+    def _assert_original_kept(self, vault, before):
+        self.assertEqual(self._snapshot_bind(vault), before)
+        self.assertFalse((self.root / '.company' / 'binding-repair.json').exists())
+
+    def _reenter_alice(self, gitlab, zentao):
+        binding.verify(self.root)
+        self.assertTrue(binding.ready(self.root))
+        binding.invalidate(self.root)
+        saved = binding.save(self.root, dict(
+            gitlab_url=gitlab.url, gitlab_account='alice', gitlab_token='mock-gitlab-token',
+            zentao_url=zentao.url, zentao_account='alice', zentao_password='mock'))
+        self.assertTrue(saved['ready'])
+        self.assertTrue(binding.ready(self.root))
+
+    def test_foreign_valid_account_cannot_replace_original_bind(self):
+        gitlab = start_gitlab_user(self)
+        zentao = start_bind_zentao(self)
+        vault = FakeVault()
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='', WORK_TASK_ZENTAO_PASSWORD='',
+                        no_proxy='127.0.0.1'), \
+                patch('ai_work_tasks.workspace_connections.vault', return_value=vault):
+            before = self._bind_alice(vault, gitlab, zentao)
+            other = start_gitlab_user(self, username='alice', token='other-token')
+            other.user['id'] = 11
+            failed = binding.save(self.root, dict(
+                gitlab_url=other.url, gitlab_account='alice', gitlab_token='other-token',
+                zentao_url=zentao.url, zentao_account='alice', zentao_password='mock',
+                _binding_probed=True))
+            self.assertFalse(failed['ready'])
+            self.assertFalse(binding.ready(self.root))
+            self._assert_original_kept(vault, before)
+            self.assertNotIn('other-token', json.dumps(list(vault.data.values())))
+            self._reenter_alice(gitlab, zentao)
+
+            before = self._snapshot_bind(vault)
+            gitlab.user['id'] = 77
+            gitlab.user['username'] = 'bob'
+            gitlab.tokens.add('bob-token')
+            failed = binding.save(self.root, dict(
+                gitlab_url=gitlab.url, gitlab_account='bob', gitlab_token='bob-token',
+                zentao_url=zentao.url, zentao_account='alice', zentao_password='mock'))
+            self.assertFalse(failed['ready'])
+            self.assertFalse(binding.ready(self.root))
+            self._assert_original_kept(vault, before)
+            self.assertNotIn('bob-token', json.dumps(list(vault.data.values())))
+            gitlab.user['id'] = 11
+            gitlab.user['username'] = 'alice'
+            self._reenter_alice(gitlab, zentao)
+
+    def test_connections_and_oauth_reuse_owner_check_before_replacing_secrets(self):
+        gitlab = start_gitlab_user(self)
+        zentao = start_bind_zentao(self)
+        vault = FakeVault()
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='', WORK_TASK_ZENTAO_PASSWORD='',
+                        no_proxy='127.0.0.1'), \
+                patch('ai_work_tasks.workspace_connections.vault', return_value=vault):
+            before = self._bind_alice(vault, gitlab, zentao)
+            other = start_gitlab_user(self, username='alice', token='other-token')
+            other.user['id'] = 11
+            with self.assertRaises(AccessDenied):
+                binding.save_connections(self.root, dict(
+                    gitlab_url=other.url, gitlab_account='alice', gitlab_token='other-token',
+                    zentao_url=zentao.url, zentao_account='alice', zentao_password='mock',
+                    _binding_probed=True))
+            self._assert_original_kept(vault, before)
+            from ai_work_tasks.workspace_connections import save_settings
+            with self.assertRaises(ValueError):
+                save_settings(self.root, dict(
+                    gitlab_url=other.url, gitlab_account='alice', gitlab_token='other-token',
+                    zentao_url=zentao.url, zentao_account='alice', zentao_password='mock',
+                    _binding_probed=True))
+            self._assert_original_kept(vault, before)
+
+            current = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+            current['gitlab_oauth_client_id'] = 'public-client'
+            (self.root / 'local.json').write_text(json.dumps(current), encoding='utf-8')
+            before = self._snapshot_bind(vault)
+            gitlab.user['id'] = 77
+            gitlab.user['username'] = 'bob'
+            redirect = 'http://127.0.0.1:9/oauth/gitlab/callback'
+            started = binding.oauth_start(self.root, redirect)
+            query = parse_qs(urlparse(started['url']).query)
+            verifier = binding.OAUTH[started['state']]['verifier']
+            gitlab.challenge_to_verifier[query['code_challenge'][0]] = verifier
+            gitlab.codes['code-1'] = dict(verifier=verifier, redirect_uri=redirect, used=False,
+                                          state=started['state'], challenge=query['code_challenge'][0])
+            with self.assertRaises(ValueError):
+                binding.oauth_callback(self.root, dict(code=['code-1'], state=[started['state']]), redirect)
+            self.assertEqual(vault.data, before['vault'])
+            self.assertEqual((self.root / 'local.json').read_bytes(), before['local'])
+            self.assertEqual((self.root / '.company' / 'workspace-owner.json').read_bytes(), before['owner'])
+            self.assertEqual((self.root / '.company' / 'binding-verified.json').read_bytes(), before['marker'])
+            gitlab.user['id'] = 11
+            gitlab.user['username'] = 'alice'
+            self._reenter_alice(gitlab, zentao)
+
+    def test_first_two_step_login_and_actor_key_are_stable(self):
+        gitlab = start_gitlab_user(self)
+        zentao = start_bind_zentao(self)
+        vault = FakeVault()
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='', WORK_TASK_ZENTAO_PASSWORD='',
+                        no_proxy='127.0.0.1'), \
+                patch('ai_work_tasks.workspace_connections.vault', return_value=vault):
+            first = binding.save(self.root, dict(
+                gitlab_url=gitlab.url, gitlab_account='alice', gitlab_token='mock-gitlab-token'))
+            self.assertFalse(first['ready'])
+            self.assertEqual(first['binding']['status'], 'zentao_required')
+            self.assertFalse((self.root / '.company' / 'workspace-owner.json').exists())
+            second = binding.save(self.root, dict(
+                zentao_url=zentao.url, zentao_account='alice', zentao_password='mock'))
+            self.assertTrue(second['ready'])
+            key = binding.actor_key(self.root)
+            self.assertEqual(key, binding.actor_key(self.root))
+            self.assertEqual(len(key), 64)
+            self.assertNotIn('mock-gitlab-token', key)
+            self.assertNotIn('alice', key)
+            binding.invalidate(self.root)
+            with self.assertRaises(AccessDenied):
+                binding.actor_key(self.root)
+
+    def test_admin_requires_live_verified_bind_not_offline_ready(self):
+        gitlab, zentao = bind_open(self, self.root)
+        self.assertTrue(binding.ready(self.root))
+        self.assertEqual(binding.require_admin(self.root)['status'], 'verified')
+        gitlab.user_status = 503
+        binding.verify(self.root)
+        self.assertTrue(binding.ready(self.root))
+        self.assertTrue(binding.public_status(self.root)['offline'])
+        with self.assertRaises(AccessDenied):
+            binding.require_admin(self.root)
+
+    def test_commit_session_mismatch_does_not_rewrite_marker(self):
+        gitlab, zentao = bind_open(self, self.root)
+        marker = self.root / '.company' / 'binding-verified.json'
+        before = marker.read_bytes()
+        other = start_gitlab_user(self, username='alice')
+        other.user['id'] = 11
+        (self.root / 'local.json').write_text(json.dumps(dict(
+            gitlab_url=other.url, gitlab_account='alice',
+            zentao_url=zentao.url, zentao_account='alice')), encoding='utf-8')
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='mock-gitlab-token',
+                        WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            binding.verify(self.root)
+        self.assertFalse(binding.ready(self.root))
+        self.assertEqual(marker.read_bytes(), before)
+
+    def _fail_rebind(self, vault, gitlab, zentao):
+        before_local = (self.root / 'local.json').read_text(encoding='utf-8')
+        before_vault = dict(vault.data)
+        before_owner = (self.root / '.company' / 'workspace-owner.json').read_text(encoding='utf-8')
+        failed = binding.save(self.root, dict(gitlab_token='bad'))
+        self.assertFalse(failed['ready'])
+        self.assertFalse(binding.ready(self.root))
+        self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+        self.assertEqual((self.root / 'local.json').read_text(encoding='utf-8'), before_local)
+        self.assertEqual(vault.data, before_vault)
+        self.assertEqual((self.root / '.company' / 'workspace-owner.json').read_text(encoding='utf-8'),
+                         before_owner)
+        status = binding.public_status(self.root)
+        self.assertFalse(status['ready'])
+        self.assertNotEqual(status['status'], 'verified')
+        self.assertNotIn('mock-gitlab-token', json.dumps(status))
+        self.assertNotIn('bad', json.dumps(status))
+        return before_local, before_vault, before_owner
+
+    def test_failed_rebind_recovers_only_after_live_original_dual_verify(self):
+        gitlab = start_gitlab_user(self)
+        zentao = start_bind_zentao(self)
+        vault = FakeVault()
+        (self.root / 'workspace.json').write_text(json.dumps(dict(
+            role='dev', tasks={'keep': dict(id='keep', name='keep')})), encoding='utf-8')
+        with patch.dict(os.environ, WORK_TASK_GITLAB_TOKEN='', WORK_TASK_ZENTAO_PASSWORD='',
+                        no_proxy='127.0.0.1'), \
+                patch('ai_work_tasks.workspace_connections.vault', return_value=vault):
+            saved = binding.save(self.root, dict(
+                gitlab_url=gitlab.url, gitlab_account='alice', gitlab_token='mock-gitlab-token',
+                zentao_url=zentao.url, zentao_account='alice', zentao_password='mock'))
+            self.assertTrue(saved['ready'])
+
+            self._fail_rebind(vault, gitlab, zentao)
+            gitlab.user_status = 503
+            binding.verify(self.root)
+            self.assertFalse(binding.ready(self.root))
+            self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+            offline = binding.public_status(self.root)
+            self.assertFalse(offline['ready'])
+            self.assertNotEqual(offline['status'], 'verified')
+            self.assertFalse(offline['offline'])
+            gitlab.user_status = 200
+
+            secrets = dict(vault.data)
+            vault.data.clear()
+            binding.verify(self.root)
+            self.assertFalse(binding.ready(self.root))
+            self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+            vault.data.update(secrets)
+
+            gitlab.user['id'] = 77
+            gitlab.user['username'] = 'bob'
+            binding.verify(self.root)
+            self.assertFalse(binding.ready(self.root))
+            self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+            gitlab.user['id'] = 11
+            gitlab.user['username'] = 'alice'
+
+            binding.invalidate(self.root)
+            binding.verify(self.root)
+            verified = binding.public_status(self.root)
+            self.assertTrue(verified['ready'])
+            self.assertEqual(verified['status'], 'verified')
+            self.assertTrue(binding.ready(self.root))
+            self.assertFalse((self.root / '.company' / 'binding-repair.json').exists())
+            ws = self.workspace()
+            self.assertEqual(ws.state(summary=True)['tasks'][0]['name'], 'keep')
+
+            self._fail_rebind(vault, gitlab, zentao)
+            binding.SESSION.pop(binding._root(self.root), None)
+            binding.ensure(self.root, live=True)
+            self.assertTrue(binding.ready(self.root))
+            self.assertEqual(binding.public_status(self.root)['status'], 'verified')
+            self.assertFalse((self.root / '.company' / 'binding-repair.json').exists())
+
+    def test_company_failed_rebind_needs_live_mapping_before_unlock(self):
+        site = install(self, self.root)
+        zentao = bind_company(self, self.root, site)
+        self.assertTrue(binding.ready(self.root))
+        before_owner = (self.root / '.company' / 'workspace-owner.json').read_text(encoding='utf-8')
+        failed = binding.save(self.root, dict(gitlab_token='bad'))
+        self.assertFalse(failed['ready'])
+        self.assertFalse(binding.ready(self.root))
+        self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+        self.assertEqual((self.root / '.company' / 'workspace-owner.json').read_text(encoding='utf-8'),
+                         before_owner)
+        site.config['members'] = []
+        binding.verify(self.root)
+        self.assertFalse(binding.ready(self.root))
+        self.assertTrue((self.root / '.company' / 'binding-repair.json').exists())
+        unmatched = binding.public_status(self.root)
+        self.assertFalse(unmatched['ready'])
+        self.assertNotEqual(unmatched['status'], 'verified')
+        site.config['members'] = [dict(gitlab_id=11, gitlab_account='alice', zentao_account='alice-zt',
+                                       role='dev', admin=True)]
+        binding.verify(self.root)
+        self.assertTrue(binding.ready(self.root))
+        self.assertEqual(binding.public_status(self.root)['status'], 'verified')
+        self.assertFalse((self.root / '.company' / 'binding-repair.json').exists())
+        self.assertEqual(zentao.account, 'alice-zt')
 
 
 if __name__ == '__main__':
