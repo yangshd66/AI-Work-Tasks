@@ -16,14 +16,21 @@ from ai_work_tasks.runtime import now
 from ai_work_tasks.project_settings import read_workspace
 
 
+# Set only by the runtime hook that desktop/build.py --trial embeds; never written elsewhere.
+TRIAL = bool(getattr(sys, '_ai_work_trial', False))
+PRODUCT = 'AI Work 2.0 Trial' if TRIAL else 'AI Work Tasks'
+
+
 def data_dir():
     if os.environ.get('AI_WORK_TASKS_DATA_DIR'):
         return Path(os.environ['AI_WORK_TASKS_DATA_DIR']).expanduser().resolve()
     if sys.platform == 'darwin':
         base = Path.home() / 'Library/Application Support'
     else:
-        base = Path(os.environ['LOCALAPPDATA'])
-    return (base / 'AI Work Tasks').resolve()
+        base = Path(os.environ['LOCALAPPDATA']
+                    if sys.platform == 'win32' or os.name == 'nt' else os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+    # Trial builds use their own folder and never read or touch the normal data directory.
+    return (base / ('AI Work 2.0 Trial' if TRIAL else 'AI Work Tasks')).resolve()
 
 
 @contextmanager
@@ -99,7 +106,7 @@ def run(root, test=False, daily=False):
         if not first:
             if daily:
                 return 0
-            webview.create_window('AI Work Tasks', html='<p>工作台已在运行，请切换到已有窗口。</p>', width=430, height=170)
+            webview.create_window(PRODUCT, html='<p>工作台已在运行，请切换到已有窗口。</p>', width=430, height=170)
             webview.start()
             return 0
         with TaskServer(0, root) as server:
@@ -109,9 +116,10 @@ def run(root, test=False, daily=False):
             webview.settings['ALLOW_DOWNLOADS'] = True
             route = '/workspace'
             from ai_work_tasks import binding
-            if daily and (test or (binding.ready(root) and read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa'))):
+            # The daily page is a work-hour form. Without a live dual binding only the binding page may open.
+            if daily and binding.ready(root) and read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa'):
                 route = '/daily/tasks?from=workspace&generate=1'
-            window = webview.create_window('AI Work · 工时填报' if daily else 'AI Work Tasks', server.address + route,
+            window = webview.create_window(PRODUCT + (' · 工时填报' if daily else ''), server.address + route,
                                            width=1320, height=860, min_size=(980, 670),
                                            background_color='#F8F9F7', text_select=True)
             picker = threading.Lock()
@@ -143,16 +151,13 @@ def run(root, test=False, daily=False):
                 marker = os.environ.pop('AI_WORK_DAILY_READY', '')
                 if not marker or not daily:
                     return
-                # The daily page removes generate only after loading the selected workday.
-                if wait_until("!!document.querySelector('[data-role], .nav') && !new URL(location.href).searchParams.has('generate')"):
+                # Unbound first launch shows the binding form. Bound hours pages drop generate after the workday loads.
+                if wait_until("!!document.querySelector('#binding-form') || (!!document.querySelector('[data-role], .nav') && !new URL(location.href).searchParams.has('generate'))"):
                     Path(marker).touch(exist_ok=False)
 
             def smoke():
                 try:
-                    if daily:
-                        if wait_until("document.querySelector('#draft-feedback')?.innerText.includes('本周还没有任务')"):
-                            passed.set()
-                        return
+                    # Unbound self-test: the binding page must show instead of the workbench or work-hour form.
                     if wait_until("!!document.querySelector('#binding-form') && !document.querySelector('[data-role]')"):
                         passed.set()
                 finally:
