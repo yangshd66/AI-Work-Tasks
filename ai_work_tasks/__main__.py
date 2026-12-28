@@ -8,18 +8,33 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from .runtime import configuration, default_data_dir
+from .runtime import app_name, configuration, default_data_dir
 from .work_task_materials import MAX_UPLOAD
 from . import work_tasks, workspace
 from .workspace_ai import Runs
 from .zentao_tasks import ZenTaoError
 
 
+def reset_role(root):
+    """The only way to change a chosen role: an explicit command-line reset.
+
+    A wrong role on an existing directory would mix two roles' tasks, so this refuses when the
+    directory already holds tasks or profiles. Use a new data directory in that case.
+    """
+    local = workspace.read_workspace(root)
+    if local.get('tasks') or local.get('profiles'):
+        raise SystemExit('该数据目录已有任务或项目，不能重置角色。请换一个新的数据目录。')
+    local.pop('role', None)
+    # Readers index ``local['role']`` directly, so keep the key with its "not chosen" value.
+    local['role'] = ''
+    workspace.atomic(root / 'workspace.json', workspace.json_text(local))
+
+
 class TaskServer(ThreadingHTTPServer):
     def __init__(self, port, root):
         self.root = root
         self.token = secrets.token_urlsafe(32)
-        self.workspace = workspace.Workspace(root, Runs())
+        self.workspace = workspace.Workspace(root, Runs(), app=app_name())
         super().__init__(('127.0.0.1', port), Handler)
 
     def server_close(self):
@@ -89,6 +104,16 @@ class Handler(BaseHTTPRequestHandler):
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path = self.server.workspace.attachment(query.get('key', ''), query.get('id', ''))
                 return self.send_attachment(path)
+            if (url.path.startswith('/daily/') or url.path.startswith('/api/work-tasks')) \
+                    and not self.server.workspace.setup()['ready']:
+                # The daily hours page reads ZenTao and Git; keep it behind the first-run setup too.
+                if url.path.startswith('/api/'):
+                    return self.send(409, {'error': '请先完成首次配置：选择角色，并保存禅道与 GitLab 连接。'})
+                self.send_response(302)
+                self.send_header('Location', '/workspace')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
             if work_tasks.handle_get(self, url, self.server.root, self.server.token, parse_qs(url.query)):
                 return
         except ZenTaoError as error:
@@ -121,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             if url.path.startswith('/api/workspace/'):
                 result = self.server.workspace.action(url.path.split('/')[-1], body)
                 return self.send(200, result)
+            if url.path.startswith('/api/work-tasks') and not self.server.workspace.setup()['ready']:
+                return self.send(409, {'error': '请先完成首次配置：选择角色，并保存禅道与 GitLab 连接。'})
             if work_tasks.handle_post(self, url.path, body, self.server.root):
                 return
         except ZenTaoError as error:
@@ -134,15 +161,27 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data-dir', type=Path, default=default_data_dir())
+    parser.add_argument('--data-dir', type=Path, default=None)
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--open', action='store_true')
+    parser.add_argument('--app', choices=('tasks', 'manage'), default=None,
+                        help='启动哪个产品：tasks（员工工作台，默认）或 manage（管理员）')
+    parser.add_argument('--reset-role', action='store_true',
+                        help='清除已选择的角色，下次启动重新选择（仅限还没有任务或项目的数据目录）')
     start = parser.add_mutually_exclusive_group()
     start.add_argument('--workspace', action='store_true', help='打开角色工作台（默认）')
     start.add_argument('--daily', action='store_true', help='直接打开每日任务')
     args = parser.parse_args()
-    root = args.data_dir.expanduser().resolve()
+    if args.app:
+        import os
+        os.environ['AI_WORK_APP'] = args.app
+    if args.reset_role and args.app is None and app_name() != 'tasks':
+        parser.error('--reset-role 需要与 --app 一起指定，以免改错数据目录。')
+    root = (args.data_dir or default_data_dir()).expanduser().resolve()
     configuration(root)
+    if args.reset_role:
+        reset_role(root)
+        print('已清除角色，下次启动时会重新选择。', flush=True)
     with TaskServer(args.port, root) as server:
         url = server.address + ('/daily/tasks' if args.daily else '/workspace')
         print(url, flush=True)

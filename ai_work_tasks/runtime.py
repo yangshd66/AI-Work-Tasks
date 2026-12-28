@@ -1,6 +1,7 @@
 """Shared local configuration, clock, and atomic record storage."""
 import json
 import os
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -14,8 +15,30 @@ def now():
     return datetime.now(TZ)
 
 
-def default_data_dir():
-    return Path(os.environ.get('AI_WORK_TASKS_DATA_DIR') or Path(__file__).resolve().parents[1] / '.local').expanduser().resolve()
+# Two products share this code base: ``tasks`` (AI Work Tasks, the personal workbench) and
+# ``manage`` (AI Work Manage, the admin console). Each has its own data directory so the admin
+# app never reads an employee's local tasks and vice versa.
+APPS = {'tasks': 'AI Work Tasks', 'manage': 'AI Work Manage'}
+APP_ENV = {'tasks': 'AI_WORK_TASKS_DATA_DIR', 'manage': 'AI_WORK_MANAGE_DATA_DIR'}
+# The admin console only has the admin role; the workbench only has the execution roles.
+APP_ROLES = {'tasks': ('product', 'ui', 'dev', 'qa'), 'manage': ('admin',)}
+
+
+def app_name():
+    """Which product this process serves. Fixed by the launcher, never by a request."""
+    return os.environ.get('AI_WORK_APP') or 'tasks'
+
+
+def default_data_dir(app=None):
+    app = app or app_name()
+    override = os.environ.get(APP_ENV.get(app, ''))
+    if override:
+        return Path(override).expanduser().resolve()
+    if app == 'tasks':
+        # Source runs keep the repository-local folder; the desktop build sets the env var.
+        return Path(__file__).resolve().parents[1] / '.local'
+    # The admin console never shares a directory with the personal workbench.
+    return (Path(__file__).resolve().parents[1] / '.local-manage').resolve()
 
 
 def configuration(root=None):

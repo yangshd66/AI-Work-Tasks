@@ -11,19 +11,31 @@ import time
 
 import webview
 
-from ai_work_tasks.__main__ import TaskServer
-from ai_work_tasks.runtime import now
+from ai_work_tasks.__main__ import TaskServer, reset_role
+from ai_work_tasks.runtime import APPS, APP_ENV, app_name, now
 from ai_work_tasks.project_settings import read_workspace
 
+# A frozen bundle is one product: the build wrote it into app.env next to the bundled script.
+# It wins over anything in the environment, so launching AI Work Manage never comes up as Tasks.
+# Source runs pass --app explicitly instead.
+if getattr(sys, 'frozen', False):
+    pinned = Path(getattr(sys, '_MEIPASS', '')) / 'app.env'
+    if pinned.exists():
+        for line in pinned.read_text(encoding='utf-8').splitlines():
+            if '=' in line:
+                key, value = line.split('=', 1)
+                os.environ[key.strip()] = value.strip()
 
-def data_dir():
-    if os.environ.get('AI_WORK_TASKS_DATA_DIR'):
-        return Path(os.environ['AI_WORK_TASKS_DATA_DIR']).expanduser().resolve()
+
+def data_dir(app=None):
+    app = app or app_name()
+    if os.environ.get(APP_ENV.get(app, '')):
+        return Path(os.environ[APP_ENV[app]]).expanduser().resolve()
     if sys.platform == 'darwin':
         base = Path.home() / 'Library/Application Support'
     else:
-        base = Path(os.environ['LOCALAPPDATA'])
-    return (base / 'AI Work Tasks').resolve()
+        base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
+    return (base / APPS[app]).resolve()
 
 
 @contextmanager
@@ -72,8 +84,8 @@ end try
     # Keep a separate daily window so the reminder cannot replace an open editor.
     with tempfile.TemporaryDirectory(prefix='ai-work-daily-') as folder:
         ready = Path(folder) / 'ready'
-        child = subprocess.Popen([*command, '--daily', '--data-dir', str(root)],
-                                 env=dict(os.environ, AI_WORK_DAILY_READY=str(ready),
+        child = subprocess.Popen([*command, '--daily', '--app', 'tasks', '--data-dir', str(root)],
+                                 env=dict(os.environ, AI_WORK_APP='tasks', AI_WORK_DAILY_READY=str(ready),
                                           PYINSTALLER_RESET_ENVIRONMENT='1'),
                                  start_new_session=True, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -92,6 +104,8 @@ end try
 
 def run(root, test=False, daily=False):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    app = app_name()
+    title = 'AI Work Manage' if app == 'manage' else 'AI Work Tasks'
     if sys.platform == 'darwin':
         os.environ['PATH'] = os.environ.get('PATH', '') + ':/usr/local/bin:/opt/homebrew/bin:' + str(Path.home() / '.local/bin')
     lock_name = 'hours-' + now().date().isoformat() if daily else 'desktop'
@@ -99,7 +113,7 @@ def run(root, test=False, daily=False):
         if not first:
             if daily:
                 return 0
-            webview.create_window('AI Work Tasks', html='<p>工作台已在运行，请切换到已有窗口。</p>', width=430, height=170)
+            webview.create_window(title, html='<p>工作台已在运行，请切换到已有窗口。</p>', width=430, height=170)
             webview.start()
             return 0
         with TaskServer(0, root) as server:
@@ -108,9 +122,9 @@ def run(root, test=False, daily=False):
             webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
             webview.settings['ALLOW_DOWNLOADS'] = True
             route = '/workspace'
-            if daily and (test or read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa')):
+            if daily and app == 'tasks' and (test or read_workspace(root).get('role') in ('product', 'ui', 'dev', 'qa')):
                 route = '/daily/tasks?from=workspace&generate=1'
-            window = webview.create_window('AI Work · 工时填报' if daily else 'AI Work Tasks', server.address + route,
+            window = webview.create_window('AI Work · 工时填报' if daily else title, server.address + route,
                                            width=1320, height=860, min_size=(980, 670),
                                            background_color='#F8F9F7', text_select=True)
             picker = threading.Lock()
@@ -147,36 +161,62 @@ def run(root, test=False, daily=False):
                     Path(marker).touch(exist_ok=False)
 
             def smoke():
+                # Each step says what it waited for, so a failed self-test leaves a line in the
+                # terminal instead of a silent exit code. ``destroy`` runs no matter where it stops.
+                failed = []
                 try:
                     if daily:
                         if wait_until("document.querySelector('#draft-feedback')?.innerText.includes('本周还没有任务')"):
                             passed.set()
+                        else:
+                            failed.append('工时页没有出现空周提示')
                         return
-                    if not wait_until("document.querySelectorAll('[data-role]').length >= 4"):
+                    # 1. The role picker offers exactly this product's roles.
+                    if not wait_until("document.querySelectorAll('[data-role]').length >= 1"):
+                        failed.append('角色选择页没有出现')
                         return
-                    window.run_js("document.querySelector('[data-role=dev]').click()")
+                    wanted = 4 if app == 'tasks' else 1
+                    if window.run_js(f"document.querySelectorAll('[data-role]').length") != wanted:
+                        failed.append(f'角色数量应为 {wanted}')
+                        return
+                    # 2. Choosing the role opens the first-run setup page (ZenTao + GitLab cards).
+                    window.run_js("document.querySelector('[data-role]').click()")
                     window.run_js("document.querySelector('[data-action=choose-role]').click()")
-                    if not wait_until("!!document.querySelector('[data-action=nav][data-id=tasks]')"):
+                    if not wait_until("!!document.querySelector('#setup-form [name=zentao_url]') && !!document.querySelector('#setup-form [name=gitlab_url]')"):
+                        failed.append('选角后没有进入禅道 / GitLab 配置页')
                         return
-                    window.run_js("document.querySelector('[data-action=nav][data-id=tasks]').click()")
-                    if not wait_until("!!document.querySelector('[data-action=new]')"):
+                    # 3. Other pages stay locked while the setup is incomplete.
+                    if window.run_js("!!document.querySelector('[data-action=nav][data-id=tasks]')"):
+                        failed.append('首次配置未完成时不应出现任务导航')
                         return
-                    window.run_js("document.querySelector('[data-action=new]').click()")
-                    if not wait_until("!!document.querySelector('[name=name]')"):
+                    # 4. A wrong GitLab address marks only that field; the ZenTao input keeps its value.
+                    window.run_js("""document.querySelector('#setup-form [name=zentao_url]').value = 'http://zentao.example.test';
+                                    document.querySelector('#setup-form [name=zentao_account]').value = 'tester';
+                                    document.querySelector('#setup-form [name=gitlab_url]').value = 'not-a-url';
+                                    document.querySelector('#setup-form [data-action=setup-save]').click()""")
+                    if not wait_until("document.querySelector('#setup-form [name=gitlab_url]')?.classList.contains('invalid')"):
+                        failed.append('错误的 GitLab 地址没有被标红')
                         return
-                    window.run_js("""document.querySelector('[name=name]').value = '工作台自测';
-                                    document.querySelector('[data-action=save]').click()""")
-                    if not wait_until("document.querySelector('.row.selected')?.innerText.includes('工作台自测')"):
+                    if window.run_js("document.querySelector('#setup-form [name=zentao_url]').value") != 'http://zentao.example.test':
+                        failed.append('报错后禅道地址被重置了')
                         return
-                    window.run_js("document.querySelector('a.nav[href*=daily]').click()")
-                    if wait_until("!!document.querySelector('#generate-draft')"):
-                        passed.set()
+                    passed.set()
                 finally:
+                    for line in failed:
+                        print('自测失败：' + line, flush=True)
                     window.destroy()
 
+            # A self-test must always terminate: if the window loop does not come back after
+            # ``destroy`` (seen on some macOS builds), the watchdog ends the process with the result.
+            watchdog = threading.Timer(90, lambda: os._exit(int(test and not passed.is_set()))) if test else None
+            if watchdog:
+                watchdog.daemon = True
+                watchdog.start()
             try:
                 webview.start(smoke if test else report_ready, private_mode=True)
             finally:
+                if watchdog:
+                    watchdog.cancel()
                 server.shutdown()
                 thread.join(timeout=2)
             return int(test and not passed.is_set())
@@ -186,14 +226,28 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--app', choices=('tasks', 'manage'), default=None,
+                        help='启动哪个产品：tasks（员工工作台）或 manage（管理员）。不填则按包内 app.env')
+    parser.add_argument('--reset-role', action='store_true',
+                        help='清除已选择的角色，下次启动重新选择（仅限还没有任务或项目的数据目录）')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--daily', action='store_true', help='打开工时填报并请求生成今日草稿')
     mode.add_argument('--confirm-daily', action='store_true', help='macOS 确认后进入工时填报')
     args, _ = parser.parse_known_args()
+    # Only an explicit --app overrides the product the bundle was built as (app.env, read above).
+    if args.app:
+        os.environ['AI_WORK_APP'] = args.app
     if args.self_test:
         with tempfile.TemporaryDirectory(prefix='ai-work-test-') as tmp:
-            sys.exit(run(Path(tmp).resolve(), test=True, daily=args.daily))
+            code = run(Path(tmp).resolve(), test=True, daily=args.daily)
+        print('自测通过。' if code == 0 else '自测未通过。', flush=True)
+        # Skip interpreter shutdown: the GUI toolkit's helper threads need not be joined for a test.
+        os._exit(code)
     root = args.data_dir.expanduser().resolve() if args.data_dir else data_dir()
+    if args.reset_role:
+        reset_role(root)
+        print('已清除角色，下次启动时会重新选择。')
+        sys.exit(0)
     if args.confirm_daily:
         sys.exit(confirm_daily(root))
     sys.exit(run(root, daily=args.daily))
