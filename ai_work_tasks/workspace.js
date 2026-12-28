@@ -35,7 +35,8 @@ function knownPaths() {
   const roots = state.connections?.git_roots || (state.connections?.git_root ? [state.connections.git_root] : []);
   return roots;
 }
-const pages = {home:'工作台', tasks:'本周任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'项目总览', company:'公司设置', score:'能力评分', competence:'能力视图'};
+/* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
 const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
@@ -83,7 +84,10 @@ function icon(name) {
   return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>`;
 }
 const art = name => name === 'admin' ? adminArt : `<svg class="art" aria-hidden="true"><use href="#${name}"/></svg>`;
-const brand = `<div class="brand">${art('mark')}AI Work</div>`;
+/* One code base, two products: the brand line says which one this is, so the admin console never
+   reads like the personal workbench (and vice versa). A function because ``state`` loads later. */
+const PRODUCT_NAME = {tasks: 'AI Work Tasks', manage: 'AI Work Manage'};
+const brand = () => `<div class="brand">${art('mark')}<span>${PRODUCT_NAME[state?.app] || 'AI Work'}<small>${state?.app === 'manage' ? '管理端' : '工作台'}</small></span></div>`;
 function button(action, text, symbol='', style='', attrs='') {
   return `<button type="button" class="${style}" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ''}${h(text)}</button>`;
 }
@@ -244,22 +248,17 @@ const workURL = '/api/workspace/';
 const themeNow = () => themes.some(([id]) => id === document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'mint';
 const themePicker = () => `<div class="theme-picker" role="group" aria-label="主题">${themes.map(([id, name]) =>
   `<button type="button" class="theme-dot ${id}" data-action="theme" ${data(id)} title="${name}主题" aria-label="${name}主题" aria-pressed="${themeNow() === id}"><i></i></button>`).join('')}</div>`;
-/* 核心配置是否齐全：决定侧栏「连接设置」是否显示红点 */
+/* 核心配置是否齐全：决定侧栏「连接设置」是否显示红点。 只有禅道和 GitLab 是核心。 */
 function missingCore() {
-  const c = state?.connections || {}, d = state?.defaults || {};
+  const s = state?.setup || {};
   const missing = [];
-  if (!c.zentao_ready) missing.push('禅道连接');
-  if (!c.git_root) missing.push('Git 代码目录');
-  if (!d.tool || d.tool === 'copy') missing.push('AI 工具与模型');
+  if (!s.zentao) missing.push('禅道连接');
+  if (!s.gitlab) missing.push('GitLab 连接');
   return missing;
 }
 async function loadBoard() {
   board = await post('pipeline-state');
   return board;
-}
-async function loadOverview() {
-  overview = await post('admin-overview');
-  return overview;
 }
 async function loadScores(period = scorePeriod, account = scoreAccount, range = scoreRange) {
   if (!state.connections.zentao_ready) return null;
@@ -490,32 +489,22 @@ function leave() {
   return !dirty || confirm('有未保存的修改，确认放弃并离开？');
 }
 function rolePicker() {
-  selectedRole = currentRole();
-  const switching = !!currentRole();
+  // The role is chosen once per data directory and then locked. Each product offers only its own
+  // roles: the workbench (product / UI / dev / QA) or the admin console (admin).
+  const offered = state.setup?.roles || Object.keys(roles).filter(id => id !== 'admin');
+  selectedRole = offered.includes(selectedRole) ? selectedRole : (currentRole() || offered[0] || '');
   app.innerHTML = `<div class="onboarding">
-    <header>${brand}<span class="local">${icon('laptop')}本地工作区</span></header>
+    <header>${brand()}<span class="local">${icon('laptop')}本地工作区</span></header>
     <main>
-      <h1>${switching ? '切换工作角色' : '选择你的工作角色'}</h1>
-      <p>${switching ? '角色决定工作台展示的内容。切换后任务与配置按角色分开保存，一般不建议频繁切换。' : '首次进入需要选择角色。之后可在「连接设置 → 高级设置」中更改，一般不需要切换。'}</p>
-      <div class="choices">${Object.entries(roles).filter(([id]) => id !== 'admin').map(([id, [name, sub]]) =>
-        `<button type="button" data-role="${id}" class="choice ${id}" aria-pressed="${id === selectedRole}">
+      <h1>选择你的工作角色</h1>
+      <p>角色决定这个工作台展示的内容。选好后会锁定在本机，之后不能再改；请先选角色，再配置禅道和 GitLab。</p>
+      <div class="choices ${offered.length === 1 ? 'single' : ''}">${offered.map(id => {
+        const [name, sub] = roles[id];
+        return `<button type="button" data-role="${id}" class="choice ${id}" aria-pressed="${id === selectedRole}">
           <i>${icon('check')}</i>${art(id)}<strong>${name}</strong><span>${sub}</span>
-        </button>`).join('')}</div>
-      <div class="admin-zone ${selectedRole === 'admin' ? 'picked' : ''}">
-        <button type="button" data-role="admin" class="choice admin" aria-pressed="${selectedRole === 'admin'}">
-          <i>${icon('check')}</i>${art('admin')}<strong>管理员</strong>
-          <span>${roles.admin[1]}</span>
-        </button>
-        <div class="admin-note">
-          <h3>管理视角包含</h3>
-          <ul><li>项目总览：周期、进度、逾期与工时预算</li>
-          <li>流转泳道：每个项目的任务卡在哪个阶段、卡在哪</li>
-          <li>公司设置：禅道 / GitLab 地址与凭据</li></ul>
-          <small>不包含：个人任务、每日工时、开发配置</small>
-        </div>
-      </div>
-      <div class="actions">${currentRole() ? button('cancel-role','取消','','quiet') : ''}
-        <button type="button" class="primary enter" data-action="choose-role" ${selectedRole ? '' : 'disabled'}>进入工作台 ${icon('arrow')}</button>
+        </button>`;}).join('')}</div>
+      <div class="actions">
+        <button type="button" class="primary enter" data-action="choose-role" ${selectedRole ? '' : 'disabled'}>下一步：配置连接 ${icon('arrow')}</button>
       </div>
     </main>
   </div>`;
@@ -621,9 +610,104 @@ const taskScope = t => TaskScope.scopeOf(t);
 const inWeekView = (t, week) => TaskScope.inWeekView(t, week);
 const openTaskCount = week => TaskScope.openCount(state.tasks, week || state.week);
 const taskWeekOf = t => TaskScope.weekOf(t, state.week);
+/* ---- 首次配置：禅道 + GitLab 两张卡片 ----
+   角色选定后进入这里。两项都通过之前，工作台的其余功能不可用。保存出错时只标红出错的那一项，
+   其他输入保持原样，不会因为一个错误把整页重置。 */
+const SERVICE_META = {
+  zentao: {title: '禅道', url: 'zentao_url', urlLabel: '站点地址', account: 'zentao_account',
+           secret: 'zentao_password', secretLabel: '登录密码', urlHint: 'https://…',
+           accountHint: '填写账号', secretHint: '登录密码', ready: 'zentao', clear: 'clear_zentao',
+           stored: 'zentao_stored', note: '可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。'},
+  gitlab: {title: 'GitLab', url: 'gitlab_url', urlLabel: '站点根地址（可带端口）', account: 'gitlab_account',
+           secret: 'gitlab_token', secretLabel: '只读 API Token', urlHint: 'https://… 或 http://主机:端口',
+           accountHint: '填写账号', secretHint: '只读 Token', ready: 'gitlab', clear: 'clear_gitlab',
+           stored: 'gitlab_stored', note: '用于读取仓库列表和核对合并请求，只需要只读权限。'},
+};
+function serviceCard(key, c, s) {
+  const m = SERVICE_META[key];
+  const ok = s?.[m.ready];
+  return `<section class="setup-card${ok ? ' ok' : ''}" data-service="${key}">
+    <div class="between"><h2>${m.title}${ok ? `<b class="ok-mark" title="已配置">${icon('check')}</b>` : '<b class="dot" title="尚未配置"></b>'}</h2>
+      ${button('test', '测试已保存的连接', 'link', '', data(key))}</div>
+    <div class="grid">
+      <label>${m.urlLabel}<input name="${m.url}" value="${h(c[m.url] || '')}" placeholder="${m.urlHint}" autocomplete="off" spellcheck="false"></label>
+      <label>登录账号<input name="${m.account}" value="${h(c[m.account] || '')}" placeholder="${m.accountHint}" autocomplete="off"></label>
+    </div>
+    ${key === 'zentao' ? `<p class="hint">${m.note}</p>` : ''}
+    <label><span class="label-line">${m.secretLabel}<span class="req">完成配置必填</span></span><input name="${m.secret}" type="password" placeholder="${c[m.stored] ? '已配置，留空保留凭据' : m.secretHint}" autocomplete="new-password"></label>
+    ${c[m.stored] ? `<label class="tick"><input name="${m.clear}" type="checkbox">移除已保存的系统凭据</label>` : ''}
+    <p class="card-error" role="alert" hidden></p>
+  </section>`;
+}
+function setupPage() {
+  const c = state.connections, s = state.setup;
+  const role = roles[currentRole()]?.[0] || '';
+  app.innerHTML = `<div class="onboarding setup">
+    <header>${brand()}<span class="local">${icon('laptop')}本地工作区 · ${h(role)}</span></header>
+    <main class="setup-main">
+      <h1>配置禅道与 GitLab</h1>
+      <p>这两项是工作台的数据来源，配置完成前其他功能暂不可用。项目、仓库、分支等信息以后都从这两个系统读取，不需要在别处重复填写。</p>
+      <form id="setup-form" class="setup-form" novalidate>
+        ${serviceCard('zentao', c, s)}
+        ${serviceCard('gitlab', c, s)}
+        <div class="between setup-foot"><small>密码和 Token 保存在本机系统凭据库。</small>
+          <button type="submit" class="primary" data-action="setup-save">保存并完成配置 ${icon('check')}</button></div>
+      </form>
+    </main>
+  </div>`;
+}
+function markFieldError(form, name, message) {
+  // Only the offending field is marked; every other input keeps whatever the user typed.
+  const el = form.elements[name];
+  if (!el) return false;
+  const card = el.closest('.setup-card');
+  card?.classList.add('invalid');
+  el.classList.add('invalid');
+  el.focus();
+  const line = $('.card-error', card || form);
+  if (line) { line.textContent = message; line.hidden = false; }
+  return true;
+}
+function clearSetupErrors(form) {
+  form.querySelectorAll('.invalid').forEach(el => el.classList.remove('invalid'));
+  form.querySelectorAll('.card-error').forEach(el => { el.hidden = true; el.textContent = ''; });
+}
+async function saveSetup(b) {
+  const form = $('#setup-form');
+  clearSetupErrors(form);
+  const body = formData(form);
+  for (const key of ['clear_zentao', 'clear_gitlab']) body[key] = !!body[key];
+  b.disabled = true;
+  try {
+    const result = await post('connections-save', body);
+    state.connections = result.settings;
+    state.setup = (await post('setup-state')).setup;
+    if (state.setup.ready) {
+      notice('配置完成，正在进入工作台。');
+      await navigate('home');
+    } else {
+      // Saved, but a credential is still missing. That is progress, not an error: say what is
+      // left in the words the cards use, so the user knows which box to fill next.
+      const left = [];
+      if (!state.setup.zentao) left.push('禅道登录密码');
+      if (!state.setup.gitlab) left.push('GitLab 只读 Token');
+      notice(left.length ? `地址和账号已保存。再填写${left.join('、')}即可完成配置。` : result.message);
+    }
+  } catch (error) {
+    // Map the server's message onto the field it is about, so only that field is flagged.
+    const text = error.message || '';
+    const target = /禅道/.test(text) ? 'zentao' : /GitLab|令牌|Token/i.test(text) ? 'gitlab' : '';
+    const field = target && (/地址|站点/.test(text) ? SERVICE_META[target].url
+      : /账号|用户/.test(text) ? SERVICE_META[target].account : SERVICE_META[target].secret);
+    if (!(field && markFieldError(form, field, text))) notice(text, true);
+  } finally {
+    b.disabled = false;
+  }
+}
 function shell() {
   const role = currentRole();
   if (!role || page === 'roles') return rolePicker();
+  if (!state.setup?.ready) return setupPage();
   const active = openTaskCount(state.week);
   const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
     class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
@@ -631,10 +715,10 @@ function shell() {
   const missing = missingCore();
   const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
   const headerActions = {
-    home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入本周任务','tasks','primary',data('tasks')),
-    tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('new','新建任务','plus','primary'),
-    archive:button('nav','本周任务','back','',data('tasks')),
-    profiles:button('profile','新建项目','plus','primary'),
+    home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
+    tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
+    archive:button('nav','我的任务','back','',data('tasks')),
+    profiles:button('profile',isAdmin()?'绑定产品':'新建产品','plus','primary'),
     defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
     settings:button('connections-save','保存设置','check','primary'),
@@ -642,7 +726,7 @@ function shell() {
     competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
     company:button('connections-save','保存公司设置','check','primary'),
   };
-  app.innerHTML = `<div class="shell"><aside>${brand}
+  app.innerHTML = `<div class="shell"><aside>${brand()}
     ${isAdmin() ? `<nav>
       <small>管理视角</small>
       ${nav('overview','tasks')}
@@ -656,15 +740,14 @@ function shell() {
       ${nav('home','home')}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('profiles','folder')}
-      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}工时明细</a>
       ${nav('archive','archive')}
       <small>工作空间</small>
       ${nav('defaults','code') + nav('skills','books')}
     </nav>`}
     <div class="bottom">${nav('settings','settings',settingsDot)}
       ${themePicker()}
-      <button type="button" class="who ${role}" data-action="nav" ${data('roles')} title="当前角色：${roles[role][0]}">
-        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已设定'}</small></span>${icon('switch')}
+      <button type="button" class="who ${role}" title="当前角色：${roles[role][0]}（已在本机锁定）">
+        <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已锁定'}</small></span>
       </button>
     </div>
   </aside>
@@ -688,7 +771,8 @@ async function navigate(next, key='', creating=false) {
   // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
   discardTaskDrawer();
   shell();
-  if (!currentRole() || page === 'roles') return;
+  // Before the first-run setup is complete there is nothing to navigate to.
+  if (!currentRole() || page === 'roles' || !state.setup?.ready) return;
   if (creating) return;
   if (isList()) return showList(key);
   if (page === 'home' || page === 'overview') {
@@ -755,51 +839,67 @@ function dateLabel(day) {
   const d = new Date(day + 'T00:00:00');
   return `${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
 }
+/* ---- 管理端 · 产品 → 节点 → 任务流转 ------------------------------------------------
+   Data comes from ZenTao itself (admin-overview), not from local profiles: the admin sees every
+   product, every execution under it, and each execution's tasks laid out on the same six stages
+   the task page uses. ``adminProduct`` remembers which product is open. */
+let adminProduct = '';
+function loadOverview(product = adminProduct) {
+  return post('admin-overview', {product}).then(data => { overview = data; return data; });
+}
 function showOverview() {
   const today = overview?.today || state.today;
-  const projects = overview?.projects || [], tasks = overview?.tasks || [], flow = overview?.flow || [];
+  const products = overview?.products || [], flow = overview?.flow || [], selected = overview?.product;
   const stageOrder = Object.keys(stages);
-  const flowDots = counts => stageOrder.map(stage =>
-    `<span class="ov-dot ${stage}" title="${stages[stage]} ${counts[stage] || 0}">${counts[stage] || 0}</span>`).join('');
-  const swimlane = row => `<div class="swim-row">
-      <div class="swim-head"><strong>${h(row.name)}</strong>
-        <small>${row.overdue ? '<b class="ov-flag">已逾期</b>' : row.end ? '至 ' + h(row.end) : '周期未定'}</small>
-        ${row.stuck ? `<span class="stuck-tag" title="卡点：${h(row.stuck.name)}（${stages[row.stuck.stage] || row.stuck.stage}${row.stuck.age !== null && row.stuck.age !== undefined ? ' · ' + row.stuck.age + ' 天未动' : ''}${row.stuck.deadline ? ' · 截止 ' + h(row.stuck.deadline) : ''}）">卡点 ${h(row.stuck.name)}</span>` : ''}
-      </div>
+  const open = selected ? products.findIndex(p => p.id === selected.id) : -1;
+  const stuckTotal = flow.filter(f => f.stuck).length;
+  const productRow = (p, i) => `<button type="button" class="product-row${selected?.id === p.id ? ' active' : ''}" data-action="admin-product" ${data(p.id)}
+      title="${h(p.name)}${p.overdue ? ' · ' + p.overdue + ' 个节点逾期' : ''}${p.error ? ' · ' + h(p.error) : ''}">
+    <span class="product-dot ${h(p.raw_status)}"></span>
+    <span class="product-body"><strong>${h(p.name)}</strong><small>${p.error ? h(p.error) : `${p.executions?.length ?? 0} 个节点${p.open ? ' · ' + p.open + ' 个进行中' : ''}${p.bound_profile ? ' · 已绑定' : ''}`}</small></span>
+    ${p.overdue ? '<b class="ov-flag" title="有节点逾期">' + p.overdue + '</b>' : ''}
+    ${i === open ? icon('chevron') : ''}
+  </button>`;
+  const executionHead = f => `<div class="swim-head"><strong>${h(f.name)}</strong>
+      <small>${f.status === 'closed' || f.status === 'done' ? '已结束' : f.begin || f.end ? h(f.begin || '?') + ' → ' + h(f.end || '?') : '周期未定'} · ${f.done}/${f.total} 完成 · ${f.hours}h</small>
+      ${f.stuck ? `<span class="stuck-tag" title="卡点：${h(f.stuck.name)}（${stages[f.stuck.stage] || f.stuck.stage}${f.stuck.deadline && !f.stuck.deadline.startsWith('0000') ? ' · 截止 ' + f.stuck.deadline : ''}${f.stuck.owner ? ' · ' + f.stuck.owner : ''}）">卡点 ${h(f.stuck.name)}</span>` : ''}
+      ${f.bound ? `<span class="tag dev" title="本工作台已绑定该节点">已绑定</span>` : ''}
+      <a class="text" href="${h(f.url)}" target="_blank" rel="noopener">${icon('external')}禅道</a></div>`;
+  const swimlane = f => `<div class="swim-row">
+      ${executionHead(f)}
       <div class="swim-lanes">${stageOrder.map(stage => `
         <div class="swim-cell" data-stage="${stage}">
-          ${(row.lanes[stage] || []).map(card => `
-            <button type="button" class="lane-card ${stage} ${row.stuck && row.stuck.key === card.key ? 'stuck' : ''}" data-action="flow-open" ${data(card.key)}
-              title="${h(card.name)} · ${stages[stage]}${card.deadline && !card.deadline.startsWith('0000') ? ' · 截止 ' + card.deadline : ''}">
+          ${(f.lanes[stage] || []).slice(0, 12).map(card => `
+            <button type="button" class="lane-card ${stage} ${f.stuck && f.stuck.id === card.id ? 'stuck' : ''}" data-action="flow-task" ${data(card.id)}
+              title="${h(card.name)} · ${stages[stage]}${card.assignee ? ' · ' + h(card.assignee) : ''}${card.deadline && !card.deadline.startsWith('0000') ? ' · 截止 ' + card.deadline : ''}">
               <span class="lane-name">${h(card.name)}</span>
-              <small>${card.deadline && !card.deadline.startsWith('0000') && card.deadline < today ? '<b class="late">已过期</b>' : card.deadline && !card.deadline.startsWith('0000') ? '截 ' + h(card.deadline.slice(5)) : card.age !== null && card.age !== undefined ? card.age + ' 天未动' : ''}</small>
+              <small>${card.assignee ? h(card.assignee) : ''}${card.deadline && !card.deadline.startsWith('0000') && card.deadline < today ? ' · <b class="late">已过期</b>' : card.deadline && !card.deadline.startsWith('0000') ? ' · 截 ' + h(card.deadline.slice(5)) : ''}</small>
             </button>`).join('') || '<span class="lane-empty">·</span>'}
+          ${(f.lanes[stage] || []).length > 12 ? `<small class="lane-more">还有 ${f.lanes[stage].length - 12} 项</small>` : ''}
         </div>`).join('')}</div>
     </div>`;
-  $('#content').innerHTML = `<div class="page project-page">
+  const stageTotals = stageOrder.map(stage => flow.reduce((n, f) => n + (f.lanes[stage]?.length || 0), 0));
+  $('#content').innerHTML = `<div class="page project-page admin-flow">
     ${!overview ? `<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>` : `
-    <section class="settings stack small-gap"><div class="between"><h2>项目周期总览</h2>
-      <small>${h(today)} · ${projects.length} 个项目</small></div>
-      ${projects.length ? `<div class="ov-table" role="table">${projects.map(p => `
-        <div class="ov-row ${p.overdue ? 'overdue' : ''}" role="row">
-          <div class="ov-name"><strong class="${p.parent_id ? 'sub' : ''}">${p.parent_id ? '<span class="tree">└</span>' : ''}${h(p.name)}</strong><small>${h(p.release || '未设版本')}${p.zentao_id ? ` · 禅道 #${h(p.zentao_id)}` : ''}</small></div>
-          <div class="ov-period"><small>${h(p.start || '未定')} → ${h(p.end || '未定')}</small>
-            ${p.overdue ? '<span class="tag qa">已逾期</span>' : p.end ? `<small>${p.deadline !== null && p.deadline !== undefined ? '剩 ' + p.deadline + ' 天' : ''}</small>` : ''}
-          </div>
-          <div class="ov-progress"><div class="stage-track"><i style="width:${p.progress}%;background:var(--accent)"></i></div>
-            <small>${p.progress}%</small></div>
-          <div class="ov-stages">${flowDots(p.stages)}</div>
-          <div class="ov-meta"><small>${p.done}/${p.tasks} 完成 · 累计 ${p.hours}h${p.budget ? `<br>${Math.round(p.hours / p.budget * 100)}% 预算（${p.budget}h）` : ''}</small></div>
-        </div>`).join('')}</div>`
-      : '<p class="empty-line">还没有项目。可在「项目」页建立，或在禅道导入。</p>'}</section>
-    ${flow.length ? `<section class="settings stack small-gap"><div class="between"><h2>流转泳道 · 谁卡住了</h2>
-      <small>任务 3 天未动或截止日已过即标记卡点</small></div>
-      <div class="swim-heads">${stageOrder.map(stage => `<span class="swim-col-name" data-stage="${stage}">${stages[stage]}</span>`).join('')}</div>
-      ${flow.map(swimlane).join('')}</section>` : ''}
-    <section class="settings stack small-gap"><div class="between"><h2>任务流转 · 近期更新</h2><small>${tasks.length} 项</small></div>
-      ${tasks.length ? tasks.slice(0, 24).map(t => `<div class="between project-line">
-        <div><strong>${h(t.name)}</strong><small>${h(t.project || '未关联项目')} · ${h(t.updated?.slice(0,10) || '')}</small></div>
-        ${stageTag(t.stage)}</div>`).join('') : '<p>暂无任务。</p>'}</section>`}
+    <div class="admin-layout">
+      <aside class="product-tree"><div class="between"><h2>产品</h2><small>${today} · ${products.length} 个</small></div>
+        <p class="hint">从禅道实时读取。点击产品查看其下节点的任务流转。</p>
+        ${products.length ? `<div class="product-list">${products.map(productRow).join('')}</div>`
+          : '<p class="empty-line">禅道里还没有产品。</p>'}
+      </aside>
+      <div class="admin-main">
+        ${!selected ? `<section class="settings stack"><h2>选择一个产品</h2><p>左侧是禅道的全部产品。选中后这里会按节点列出任务流转，并标出卡点（截止日已过或 3 天未动）。</p></section>` : `
+        <section class="settings stack small-gap"><div class="between"><div>
+            <h2>${h(selected.name)} <a class="text" href="${h(selected.url)}" target="_blank" rel="noopener">${icon('external')}在禅道打开</a></h2>
+            <small>${selected.executions?.length ?? 0} 个节点 · ${selected.open} 个进行中${selected.overdue ? ` · <b class="ov-flag">${selected.overdue} 个逾期</b>` : ''}${stuckTotal ? ` · <span class="stuck-tag">${stuckTotal} 个卡点</span>` : ''}</small></div>
+          ${selected.bound_profile ? `<button type="button" class="quiet" data-action="project-open" ${data(selected.bound_profile)}>${icon('folder')}本机产品配置</button>` : '<small class="hint">尚未在本工作台绑定</small>'}
+        </div>
+        <div class="stage-summary">${stageOrder.map((stage, i) => `<span class="stage-pill ${stage}"><i>${stageTotals[i]}</i>${stages[stage]}</span>`).join('')}</div></section>
+        ${flow.length ? `<div class="swim-heads">${stageOrder.map(stage => `<span class="swim-col-name" data-stage="${stage}">${stages[stage]}</span>`).join('')}</div>
+          ${flow.map(swimlane).join('')}`
+          : '<section class="settings stack"><p class="empty-line">该产品下还没有节点。</p></section>'}`}
+      </div>
+    </div>`}
   </div>`;
 }
 function showCompany() {
@@ -1261,7 +1361,7 @@ function refreshList() {
   node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}${t.missing?.length ? ' incomplete' : ''}" type="button" data-action="detail" ${data(t.key)}${t.missing?.length ? ` data-tip="${h('待完善：' + t.missing.join('、'))}"` : ''}>
     <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}${t.missing?.length ? '<i class="dot" aria-label="有必填项未填写"></i>' : ''}</div>
     <strong>${h(t.name)}</strong>
-    ${hoursCell(t)}
+    ${hoursCell(t)}${t.week ? todayBadge(t) : ''}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
     </button>`).join('') || `<div class="nothing">${h(listEmptyText())}</div>`;
   if (rows.length > shown.length) node.insertAdjacentHTML('beforeend',button('more',`继续加载（剩余 ${rows.length-shown.length} 项）`,'','text'));
@@ -1303,6 +1403,10 @@ async function showList(key) {
   }
   $('#content').innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
   refreshList();
+  // Today's hours badge on each row: loaded after the list is painted so a slow read never blocks it.
+  if (page === 'tasks' && state.connections.zentao_ready) {
+    request('/api/work-tasks').then(d => { dayState = d; if (page === 'tasks') refreshList(); }).catch(() => {});
+  }
   const first = filtered().find(t => t.key === key) || filtered()[0];
   if (first) await openTask(first.key);
   else $('#detail').innerHTML = blank('没有匹配的任务', h(listEmptyText()), button('reset','清空筛选'));
@@ -1704,7 +1808,7 @@ function renderTaskWeek() {
     return `<div class="week-day-block${isToday ? ' today' : ''}" data-day="${day}">${header}${writtenRows}${draftRows}
       ${addable ? `<button type="button" class="text week-add-day" data-action="week-add" ${data(day)}>＋ 记一笔</button>` : ''}
       ${writtenLater && !locked ? '<p class="hint">更晚的日期已写入工时，这一天不能再补录。</p>' : ''}
-      ${pending ? '<p class="warning">有待核对的写入结果，请到「工时明细」核对。</p>' : ''}
+      ${pending ? '<p class="warning">有待核对的写入结果，请在「今日工时」中核对。</p>' : ''}
     </div>`;
   };
   // Current week: today first so the common case needs no scrolling. Other weeks: natural order.
@@ -1772,6 +1876,134 @@ async function weekSubmit() {
   refreshList();
   const warning = (result.warnings || []).join('\n');
   weekFeedback(warning || '已写入禅道。', !!warning);
+}
+/* ---- 今日工时 · 合并自工时页 ----------------------------------------------------------
+   One dialog does what the standalone 工时明细 page did for a single day: generate a draft from
+   Git activity, edit / add rows, top the day up to 8h, save, and write to ZenTao. It talks to
+   the same /api/work-tasks endpoints, so every rule (locked days, daily ceiling, version check)
+   stays in one place on the server. */
+let dayState = null, dayTab = 'draft';
+function dayRowsOf(taskId) {
+  return (dayState?.draft?.rows || []).filter(r => r.task_id === taskId);
+}
+function dayHoursOf(taskId) {
+  const rows = dayRowsOf(taskId), logs = (dayState?.logs || []).filter(l => l.task_id === taskId);
+  const draft = rows.filter(r => r.status === 'draft').reduce((s, r) => s + Number(r.hours || 0), 0);
+  const written = rows.filter(r => r.status === 'written').reduce((s, r) => s + Number(r.hours || 0), 0)
+    + logs.reduce((s, l) => s + Number(l.hours || 0), 0);
+  return {draft, written};
+}
+function todayBadge(t) {
+  if (!dayState || dayState.date !== state.today) return '';
+  const {draft, written} = dayHoursOf(t.id);
+  if (!draft && !written) return '';
+  return `<span class="day-hours${draft ? ' has-draft' : ''}" title="今天：已写入 ${hourText(written)}h${draft ? ` · 草稿 ${hourText(draft)}h` : ''}">${written ? hourText(written) + 'h' : ''}${draft ? `<b>+${hourText(draft)}h</b>` : ''}</span>`;
+}
+async function loadDay(date = state.today) {
+  // GET with ?date=; the server answers with that day's draft, logs and week stats.
+  dayState = await request('/api/work-tasks' + (date && date !== state.today ? '?date=' + date : ''));
+  return dayState;
+}
+async function openDay(date = state.today) {
+  dayTab = 'draft';
+  pop('今日工时', '<div id="day-body"><div class="blank small">正在读取工时…</div></div>',
+    button('day-generate', '按 Git 记录生成草稿', 'sync') + button('day-save', '保存草稿', 'check') +
+    button('day-submit', '确认写入禅道', 'arrow-up', 'primary'), 'day', true);
+  try { await loadDay(date); } catch (error) { $('#day-body').innerHTML = `<p class="warning">${h(error.message)}</p>`; return; }
+  renderDay();
+}
+function renderDay() {
+  const host = $('#day-body');
+  if (!host || !dayState) return;
+  const s = dayState, today = state.today;
+  const draftRows = s.draft.rows.filter(r => r.status === 'draft');
+  const pending = s.draft.rows.filter(r => r.status === 'sending');
+  const written = s.draft.rows.filter(r => r.status === 'written');
+  const sum = rows => hourText(rows.reduce((t, r) => t + Number(r.hours || 0), 0));
+  const logSum = hourText(s.logs.reduce((t, l) => t + Number(l.hours || 0), 0));
+  const total = Number(sum(written)) + Number(logSum) + Number(sum(draftRows));
+  const tasks = new Map(s.tasks.filter(t => t.active).map(t => [t.id, t]));
+  const locked = new Set(s.locked_tasks || []);
+  const blockers = s.generation_blockers || [];
+  const rowHTML = r => {
+    const task = tasks.get(r.task_id), done = r.status !== 'draft';
+    const name = task?.name || (state.tasks.find(t => t.id === r.task_id)?.name) || '';
+    return `<div class="day-row ${h(r.status)}" data-row-id="${h(r.id || '')}" data-task="${h(r.task_id)}">
+      <span class="day-task">#${h(r.task_id)} <span class="clip">${h(name)}</span></span>
+      ${done ? `<span class="hours-num">${hourText(r.hours)}h</span><span class="clip">${h(r.work)}</span><span class="week-state">${weekStatusText[r.status] || r.status}</span>`
+        : `<input type="number" name="hours" min="1" max="24" step="1" value="${hourText(r.hours)}" aria-label="小时" required>
+           <input type="text" name="work" maxlength="600" value="${h(r.work)}" aria-label="工作内容" placeholder="做了什么" required>
+           ${mini('day-remove', '移除', 'trash', data(r.id))}`}
+    </div>`;
+  };
+  const addRow = `<div class="day-row add"><select name="task_id" aria-label="任务"><option value="">选择任务…</option>
+      ${s.tasks.filter(t => t.active).map(t => `<option value="${h(t.id)}" ${locked.has(t.id) ? 'disabled' : ''}>#${h(t.id)} ${h(t.name)}${locked.has(t.id) ? '（更晚日期已写入，不能补录）' : ''}</option>`).join('')}</select>
+      <input type="number" name="hours" min="1" max="24" step="1" placeholder="小时" aria-label="小时">
+      <input type="text" name="work" maxlength="600" placeholder="做了什么" aria-label="工作内容">
+      ${mini('day-add', '添加', 'plus')}</div>`;
+  const stats = s.weeks.map(w => `<tr class="${w.start === s.start ? 'current' : ''}"><td>${h(w.label || w.start)}</td>
+      <td class="numeric">${hourText(w.total)}</td><td class="numeric">${hourText(w.written)}</td><td class="numeric">${hourText(w.draft)}</td></tr>`).join('');
+  host.innerHTML = `<div class="day-head"><label class="date-control">工作日期 <input type="date" id="day-date" value="${h(s.date)}" max="${h(today)}"></label>
+      <div class="day-metrics"><span>已写入 <strong>${logSum}</strong>h</span><span>草稿 <strong>${sum(draftRows)}</strong>h</span><span>合计 <strong>${hourText(total)}</strong>h</span>
+        ${s.supplement ? `<span class="hint">还可补充到 ${s.supplement.ceiling}h</span>` : ''}</div></div>
+    ${blockers.length ? `<p class="message warning">${blockers.map(h).join('；')}</p>` : ''}
+    <div class="day-tabs"><button type="button" class="${dayTab === 'draft' ? 'current' : ''}" data-action="day-tab" data-id="draft">工时草稿</button>
+      <button type="button" class="${dayTab === 'stats' ? 'current' : ''}" data-action="day-tab" data-id="stats">每周统计</button></div>
+    <div ${dayTab === 'draft' ? '' : 'hidden'} id="day-draft-panel">
+      ${s.logs.length ? `<details class="day-logged"><summary>禅道已记录 ${s.logs.length} 条 · ${logSum}h</summary>
+        ${s.logs.map(l => `<div class="day-row written"><span class="hours-num">${hourText(l.hours)}h</span><span class="clip">${h(l.work)}</span></div>`).join('')}</details>` : ''}
+      ${written.map(rowHTML).join('')}${pending.map(rowHTML).join('')}${draftRows.map(rowHTML).join('')}
+      ${addRow}
+      ${!s.tasks.some(t => t.active) ? '<p class="empty-line">本周还没有可记工时的任务。请在「我的任务」里同步禅道任务（只有绑定了禅道的任务才能记录工时）。</p>' : ''}
+    </div>
+    <div ${dayTab === 'stats' ? '' : 'hidden'} id="day-stats-panel">
+      <table class="day-stats"><thead><tr><th>周</th><th class="numeric">合计</th><th class="numeric">已写入</th><th class="numeric">草稿</th></tr></thead><tbody>${stats}</tbody></table>
+    </div>`;
+  $('#day-submit') && ($('#day-submit').disabled = !draftRows.length || pending.length > 0);
+  $('#day-save') && ($('#day-save').disabled = !draftRows.length && !$('[name=task_id]', host)?.value);
+  $('#day-date')?.addEventListener('change', e => { if (e.target.value) openDay(e.target.value); });
+}
+function collectDayRows() {
+  const host = $('#day-body');
+  if (!host || !dayState) return null;
+  const rows = $$('.day-row', host).map(row => {
+    const id = row.dataset.rowId || undefined;
+    const task_id = row.dataset.task || $('[name=task_id]', row)?.value;
+    const hours = $('[name=hours]', row)?.value, work = $('[name=work]', row)?.value;
+    return {id, task_id, hours, work};
+  }).filter(r => r.task_id && (r.hours || r.work));
+  for (const r of rows) {
+    if (!r.work?.trim()) throw new Error('请填写每条工时的工作内容。');
+    if (!(Number(r.hours) >= 1)) throw new Error('工时需为 1–24 的整数小时。');
+  }
+  return rows;
+}
+async function daySave() {
+  const rows = collectDayRows();
+  if (!rows) return;
+  dayState = await request('/api/work-tasks/save', {date: dayState.date, version: dayState.draft.version, rows});
+  renderDay();
+  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  notice('草稿已保存。核对后可写入禅道。');
+}
+async function daySubmit() {
+  if (!confirm(`确认把 ${dayState.date} 的草稿写入禅道？写入后不可修改。`)) return;
+  dayState = await request('/api/work-tasks/submit', {date: dayState.date, version: dayState.draft.version, confirmed: true});
+  renderDay();
+  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  const warning = (dayState.warnings || []).join('\n');
+  notice(warning || '已写入禅道。', !!warning);
+}
+async function dayGenerate() {
+  const b = $('#day-generate');
+  b.disabled = true; b.textContent = '正在读取 Git 记录…';
+  try {
+    dayState = await request('/api/work-tasks/generate', {date: dayState.date, version: dayState.draft.version});
+    renderDay();
+    const warning = (dayState.warnings || []).join('\n');
+    notice(warning || `已生成 ${dayState.generated ?? 0} 条草稿，请核对。`, !!warning && !dayState.generated);
+  } catch (error) { notice(error.message, true); }
+  finally { if ($('#day-generate')) { b.disabled = false; b.innerHTML = icon('sync') + '按 Git 记录生成草稿'; } }
 }
 function switchTab(id) {
   tab = id;
@@ -1894,8 +2126,7 @@ function showSettings() {
       ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
       <p class="hint">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
     <details class="settings stack advanced"><summary>高级设置</summary>
-      <div class="between"><div><strong>工作角色</strong><p>当前：${roles[currentRole()][0]}。角色决定工作台展示的内容，一般不需要切换。</p></div>
-        ${button('nav','切换角色','switch','',data('roles'))}</div>
+      <div class="between"><div><strong>工作角色</strong><p>当前：${roles[currentRole()][0]}。角色在本机已锁定，不能在这里更改。</p></div></div>
     </details>
     <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
 }
@@ -1921,7 +2152,7 @@ async function changeSkill(action,id) {
 async function branches(form) {
   const base=inherited(form.elements.profile_id && projectById(form.elements.profile_id.value));
   const repo=form.elements.repo?.value || '';
-  const params=new URLSearchParams({repo,local_path:form.elements.local_path.value || (repo?'':base.local_path || '')});
+  const params=new URLSearchParams({repo,local_path:form.elements.local_path?.value || (repo?'':base.local_path || '')});
   if (!params.get('repo') && !params.get('local_path')) throw new Error('请先选择本地代码目录或工时关联仓库。');
   const result = await request('/api/work-tasks/repos?' + params);
   $('#branches',form).innerHTML = result.versions.map(v=>`<option value="${h(v)}"></option>`).join('');
@@ -2117,13 +2348,15 @@ function useResult() {
 }
 
 async function chooseRole(role) {
-  if (currentRole() && role !== currentRole() && !confirm(`切换为「${roles[role][0]}」？任务与配置按角色分开保存，切换后看到的内容会变化。`)) return;
+  // Chosen once per data directory; the server refuses a later change, so no "switch" prompt here.
   await post('role',{role});
   library = null;
   board = overview = null;
   state = await load();
   if (state.runs.length) await updateRuns();
-  await navigate('home');
+  // Next step is always the ZenTao + GitLab setup (or straight in when they are already configured).
+  page = '';
+  await navigate(state.setup?.ready ? 'home' : 'settings');
 }
 async function taskAction(action,id,b) {
   switch (action) {
@@ -2177,6 +2410,15 @@ async function taskAction(action,id,b) {
       $('#checks').innerHTML=skillChecks({skills:state.defaults.skills || {}});
       markDirty();
       break;
+    case 'accept-project':
+    case 'keep-project': {
+      // Resolve one 「项目值 → 任务值」 row. Save pending edits first so the choice applies to the
+      // same content the user is looking at; the server returns the task with the row resolved.
+      await saveIfNeeded();
+      const result = await mutate('accept-project', {field: id, choice: b.dataset.choice});
+      notice(b.dataset.choice === 'accept' ? '已接受项目配置。' : '已保留任务自己的设置。');
+      break;
+    }
     case 'save': await saveIfNeeded(true); break;
     case 'preview-only': closeModal(true); await showPreview(true); break;
     case 'complete-context': {
@@ -2350,7 +2592,7 @@ async function dispatch(b) {
   }
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
-    case 'cancel-role': await navigate('home'); break;
+    case 'setup-save': await saveSetup(b); break;
     case 'nav': if (leave()) await navigate(id); break;
     case 'theme': {
       try { localStorage.setItem('aiwork.theme', id); } catch (error) { /* ignore */ }
@@ -2363,6 +2605,58 @@ async function dispatch(b) {
       board = overview = null;
       await navigate(isAdmin() ? 'overview' : 'home');
       break;
+    case 'day-open': await openDay(id || state.today); break;
+    case 'day-tab': dayTab = id; renderDay(); break;
+    case 'day-generate': await dayGenerate(); break;
+    case 'day-save': try { await daySave(); } catch (error) { notice(error.message, true); } break;
+    case 'day-submit': try { await daySubmit(); } catch (error) { notice(error.message, true); } break;
+    case 'day-remove': {
+      // A saved row is removed by sending the remaining rows back; an unsaved one just vanishes.
+      const row = b.closest('.day-row');
+      const saved = !!row?.dataset.rowId;
+      row?.remove();
+      if (saved) { try { await daySave(); } catch (error) { notice(error.message, true); } }
+      break;
+    }
+    case 'day-add': {
+      const row = b.closest('.day-row');
+      const task_id = $('[name=task_id]', row)?.value;
+      if (!task_id) throw new Error('请选择任务。');
+      const copy = `<div class="day-row draft" data-task="${h(task_id)}">
+        <span class="day-task">#${h(task_id)} <span class="clip">${h(dayState.tasks.find(t => t.id === task_id)?.name || '')}</span></span>
+        <input type="number" name="hours" min="1" max="24" step="1" value="${h($('[name=hours]', row)?.value || '')}" aria-label="小时" required>
+        <input type="text" name="work" maxlength="600" value="${h($('[name=work]', row)?.value || '')}" aria-label="工作内容" placeholder="做了什么" required>
+        ${mini('day-remove', '移除', 'trash')}</div>`;
+      row.insertAdjacentHTML('beforebegin', copy);
+      $('[name=task_id]', row).value = ''; $('[name=hours]', row).value = ''; $('[name=work]', row).value = '';
+      // No full re-render here: that would drop the row just inserted before it is saved.
+      $('#day-save').disabled = false;
+      break;
+    }
+    case 'admin-product': {
+      // Switching product keeps the page; only the right-hand flow reloads.
+      adminProduct = id;
+      overview = {...overview, product: null, flow: []};
+      showOverview();
+      try { await loadOverview(id); } catch (error) { notice(error.message, true); }
+      if (page === 'overview') showOverview();
+      break;
+    }
+    case 'flow-task': {
+      // Read-only task card from the flow lanes: what the admin needs to judge a stuck point.
+      const found = (overview?.flow || []).flatMap(f => Object.entries(f.lanes)
+        .flatMap(([stage, cards]) => cards.map(card => ({card, stage}))));
+      const hit = found.find(entry => entry.card.id === id);
+      if (!hit) break;
+      const card = hit.card;
+      pop(`任务 #${card.id}`, `<div class="stack small-gap"><strong>${h(card.name)}</strong>
+        <p>${h([stages[hit.stage] || '', card.assignee, card.project].filter(Boolean).join(' · '))}</p>
+        <p>${h(card.description || '暂无描述')}</p>
+        <p class="hint">预计 ${h(String(card.estimate))}h · 已消耗 ${h(String(card.consumed))}h · 剩余 ${h(String(card.remaining))}h${card.deadline && !card.deadline.startsWith('0000') ? ' · 截止 ' + h(card.deadline) : ''}</p>
+        <p><a href="${h(card.url)}" target="_blank" rel="noopener">${icon('external')}在禅道打开</a></p></div>`,
+        button('close', '关闭', '', 'quiet'));
+      break;
+    }
     case 'competence-period':
       // Period type only edits the filter; the user presses 查询 to apply it (same as the score page).
       if (!id || id === competencePeriod || competenceLoading) break;
@@ -2501,7 +2795,7 @@ async function dispatch(b) {
     case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
-    case 'backend-repo-add': case 'backend-repo-remove': case 'default-repo-add': case 'default-repo-remove': case 'sub-branches':
+    case 'backend-repo-add': case 'backend-repo-remove': case 'sub-branches':
     case 'sub-repo-add': case 'sub-repo-remove':
     case 'side-edit': case 'side-done':
     case 'task-create': case 'zentao-create':
@@ -2523,15 +2817,29 @@ async function dispatch(b) {
     case 'skill-delete':
     case 'skill-restore':
     case 'skills-directory': await changeSkill(action,id); break;
-    case 'test':
-      if (dirty) throw new Error('连接信息已修改，请先保存设置。');
-      notice((await post('connections-test',{service:id})).message);
+    case 'test': {
+      // On the first-run page the inputs may be unsaved; test what is saved, not what is typed.
+      if (dirty && !$('#setup-form')) throw new Error('连接信息已修改，请先保存设置。');
+      const service = id;
+      b.disabled = true;
+      try {
+        const message = (await post('connections-test',{service})).message;
+        $('#setup-form')?.querySelector(`.setup-card[data-service="${service}"]`)?.classList.add('ok');
+        notice(message);
+      } catch (error) {
+        if ($('#setup-form')) markFieldError($('#setup-form'), SERVICE_META[service].secret, error.message);
+        else throw error;
+      } finally {
+        b.disabled = false;
+      }
       break;
+    }
     case 'connections-save': {
       const body = formData($('#settings'));
       for (const key of ['clear_zentao','clear_gitlab']) body[key]=!!body[key];
       const result = await post('connections-save',body);
       state.connections=result.settings;
+      state.setup=(await post('setup-state')).setup;
       markDirty(false);
       showSettings();
       notice(result.message);
@@ -2605,6 +2913,12 @@ document.addEventListener('click',event=>{
 });
 document.addEventListener('submit',e=>{
   e.preventDefault();
+  // Enter inside the first-run form behaves like pressing 保存并完成配置.
+  if (e.target.id === 'setup-form') {
+    const b = $('[data-action=setup-save]', e.target);
+    if (b && !busy) guarded(()=>dispatch(b), b);
+    return;
+  }
   // Enter inside the score filter form behaves like pressing 查询.
   if (e.target.matches && e.target.matches('form[data-form="score-query"]')) dispatch({action:'score-query', id:''});
 });
@@ -2642,6 +2956,14 @@ document.addEventListener('input',event=>{
   if (el.classList.contains('ss-input')) return;
   if (el.closest('#dialog-body')) modalDirty=true;
   if (el.closest('#task-form, #settings, #defaults')) markDirty();
+  // Typing on the first-run page clears that field's error; nothing else is touched.
+  if (el.closest('#setup-form')) {
+    el.classList.remove('invalid');
+    const card = el.closest('.setup-card');
+    card?.classList.remove('invalid');
+    const line = $('.card-error', card);
+    if (line) { line.hidden = true; line.textContent = ''; }
+  }
   if (el.closest('#checks')) $('#checks').dataset.changed='1';
   if (el.closest('#task-form') && ['tool','profile_id','story_id','stack','local_path','model','repo','side','repo_index'].includes(el.name)) {
     // Switching the side re-renders the backend repository list for that side.
@@ -2724,6 +3046,7 @@ window.addEventListener('beforeunload',e=>{
 async function initialize() {
   try {
     state=await load();
+    document.title = PRODUCT_NAME[state.app] || 'AI Work';
     // ?week=YYYY-MM-DD (any day of the wanted week) opens the tasks page on that week.
     const wanted = new URLSearchParams(location.search).get('week');
     if (wanted && /^\d{4}-\d{2}-\d{2}$/.test(wanted)) viewWeek = mondayOf(wanted);
@@ -2733,7 +3056,7 @@ async function initialize() {
     const [destination, ...rest] = location.hash.slice(1).split('/');
     const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' && destination !== 'competence' || isAdmin());
     const linked = rest[0] && rest[0] !== 'new' ? rest[0] : '';
-    await navigate(allowed || destination==='roles' ? destination : 'home', destination === 'profiles' ? linked : (!isAdmin() ? linked : ''));
+    await navigate(allowed ? destination : 'home', destination === 'profiles' ? linked : (!isAdmin() ? linked : ''));
     // Deep-linked scope is applied after navigate(), which would otherwise reset it to 进行中.
     const wantedScope = new URLSearchParams(location.search).get('scope');
     if (page === 'tasks' && wantedScope !== null && ['open','done','removed',''].includes(wantedScope) && wantedScope !== scope) {

@@ -1,12 +1,17 @@
 """Resolve personal, project and task settings without copying defaults to weekly records.
 
-A project may touch several *sides* (前端 / 后端). The frontend side keeps the original flat
-fields so existing data needs no migration; the backend side is a list of repositories because
-ACX-style projects ship several micro-services. ``resolve`` flattens the side the task asked for
-back into the same keys every consumer (AI prompt, hour attribution, Git inspection) already reads.
+The hierarchy mirrors ZenTao: a *product* (a main project, bound to a ZenTao product) owns
+*executions* (sub projects, each bound to a ZenTao execution / iteration); tasks belong to an
+execution and may be bound to a story. A developer binds the product once; the configuration
+(repositories, stack, conventions, model …) lives on the product and every execution and task
+below it inherits it. A product may touch several *sides* (前端 / 后端). The frontend side keeps
+the original flat fields so existing data needs no migration; the backend side is a list of
+repositories because ACX-style projects ship several micro-services. ``resolve`` flattens the
+side the task asked for back into the same keys every consumer (AI prompt, hour attribution, Git
+inspection) already reads.
 
-Branches belong to sub projects and tasks, never to a main project: a project registers *which*
-repositories exist (技术栈 / 本地目录 / GitLab), sub projects and tasks pick the branch to work on.
+Branches belong to executions and tasks, never to a product: a product registers *which*
+repositories exist (技术栈 / 本地目录 / GitLab), executions and tasks pick the branch to work on.
 """
 import json
 import re
@@ -30,6 +35,10 @@ BACKEND = {'stack': 200, 'rules': 6000}
 REPOSITORY = {'id': 64, 'side': 20, 'name': 100, 'path': 400, 'url': 1500, 'local_path': 2000,
               'branch': 180, 'note': 6000}
 MAX_REPOSITORIES = 12
+# Fields whose project value a task may override and that are worth comparing when the project changes.
+DRIFT_FIELDS = (('branch', '分支'), ('stack', '技术栈'), ('tool', 'AI 工具'), ('model', '模型'),
+                ('ide', '开发软件'), ('rules', '开发约定'), ('gitlab', 'GitLab 仓库'),
+                ('local_path', '本地目录'))
 
 
 def normalize_repositories(raw, side_filter=None, resolve_folder=None):
@@ -88,7 +97,22 @@ def read_workspace(root):
     for project in local.get('profiles', {}).values():
         if isinstance(project, dict):
             migrate_repositories(project)
+            migrate_hierarchy(project)
     return local
+
+
+def migrate_hierarchy(project):
+    """Give a profile its ZenTao meaning in the product → execution → task hierarchy.
+
+    A main project (no ``parent_id``) *is* a ZenTao product; a sub project *is* one of its
+    executions (iterations). Older files only knew "main / sub project", so the product binding
+    (``product_id``) starts empty and is filled on the product card. Idempotent.
+    """
+    if 'product_id' not in project:
+        project['product_id'] = ''
+    if project.get('parent_id'):
+        project.setdefault('execution_id', project.get('zentao_id', ''))
+    return project
 
 
 def migrate_repositories(project):
@@ -129,11 +153,12 @@ def side_repositories(project, side):
 
 
 def profile_missing(project, local=None):
-    """Required fields of a project that are still empty, as short labels.
+    """Required fields of a profile that are still empty, as short labels.
 
     Mirrors what ``profile-save`` refuses: a name, a side, and at least one repository per side.
-    Sub projects additionally need the ZenTao binding and a parent. Archived projects are complete
-    by definition. The UI shows a red dot wherever this list is not empty.
+    A product (main project) should be bound to a ZenTao product; an execution (sub project) needs
+    the ZenTao execution binding and a parent. Archived profiles are complete by definition. The UI
+    shows a red dot wherever this list is not empty.
     """
     if project.get('status') in ('archived', 'done'):
         return []
@@ -142,12 +167,12 @@ def profile_missing(project, local=None):
         missing.append('项目名称')
     if project.get('parent_id'):
         if not str(project.get('zentao_id') or '').strip():
-            missing.append('禅道项目')
+            missing.append('禅道节点')
     sides = sides_of(project, local)
     if not sides:
         missing.append('涉及端')
-    # Repositories are the main project's job: a sub project inherits them and only picks branches,
-    # so a gap there is reported on the main project, not repeated on every sub project.
+    # Repositories are the product's job: an execution inherits them and only picks branches,
+    # so a gap there is reported on the product, not repeated on every execution.
     if not project.get('parent_id'):
         for side in sides:
             if not side_repositories(project, side):
@@ -244,7 +269,6 @@ def resolve(local, task):
     values['tool'] = values['tool'] or 'codex'
     values.update({k: story.get(k, '') for k in STORY})
     overrides = {k: work[k] for k in values if work.get(k)}
-
     sides = sides_of(project, local)
     side = work.get('side') if work.get('side') in sides else (sides[0] if sides else 'frontend')
     repo_index = work.get('repo_index', 0)
@@ -286,6 +310,8 @@ def resolve(local, task):
     # Company-wide stacks: when nothing was configured anywhere, state the standard one instead of
     # leaving the AI prompt without a stack.
     values['stack'] = values['stack'] or DEFAULT_STACKS[side]
+    # The project's own view, before the task's overrides are applied: what ``drift`` compares against.
+    project_values = {k: values.get(k, '') for k, _ in DRIFT_FIELDS}
     if task.get('local_path'):
         overrides['local_path'] = task['local_path']
     # A repository selected through daily hours already supplies its own checkout.
@@ -297,10 +323,49 @@ def resolve(local, task):
                   story=story.get('title') or task.get('story', ''), overrides=overrides,
                   side=side, sides=sides, repo_index=repo_index,
                   repos=repos if side == 'backend' else side_repos(project, side),
-                  repositories=repositories_of(project))
+                  repositories=repositories_of(project), project_values=project_values)
     if project and str(task['id']).startswith('local-'):
         values['project'] = project['project']
+    # Which fields the project (or sub project) changed since the task last looked. Two cases:
+    # the task carries its own value that now differs from the project's (the user must decide), or
+    # the task has no value of its own and silently followed the project (worth a one-line notice).
+    values['drift'] = drift(values, work, task)
     return values
+
+
+def drift(values, work, task=None):
+    """Differences between a task and the project it belongs to.
+
+    ``values`` is the fully resolved configuration; ``work`` is the task's stored ``workspace``.
+    Each entry is ``{field, name, own, project, followed}``: ``own`` is the value the task
+    carries itself (empty when it only inherits), ``project`` is what the project says now.
+    ``followed`` marks a task without a value of its own whose inherited value changed since the
+    last time the task was saved (the snapshot in ``work['inherited']``).
+    """
+    task = task or {}
+    inherited = work.get('inherited') or {}
+    kept = work.get('kept') or {}
+    result = []
+    for key, name in DRIFT_FIELDS:
+        # The checkout is stored on the task itself, not in ``workspace``; every other field is in ``work``.
+        own = ((task.get('local_path') if key == 'local_path' else work.get(key)) or '').strip()
+        project = (values.get('project_values') or {}).get(key, '')
+        project = (project or '').strip()
+        if own:
+            # 保留 is remembered per project value: the row stays hidden until the project moves again.
+            if project and own != project and kept.get(key) != project:
+                result.append(dict(field=key, name=name, own=own, project=project, followed=False))
+        elif key in inherited and inherited[key] and values.get(key) and inherited[key] != values.get(key):
+            # ``own`` is the value the task used to inherit, so the row reads 旧值 → 新值.
+            result.append(dict(field=key, name=name, own=inherited[key], project=values.get(key), followed=True))
+    return result
+
+
+def inherited_snapshot(values, work, task=None):
+    """The inherited values a task relies on right now, to compare against after the project changes."""
+    task = task or {}
+    return {key: values.get(key, '') for key, _ in DRIFT_FIELDS
+            if not ((task.get('local_path') if key == 'local_path' else work.get(key)) or '').strip()}
 
 
 def code_task(local, task):

@@ -5,17 +5,23 @@ import shutil
 from urllib.parse import urlsplit
 
 from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
-from .runtime import atomic, json_text, now
+from .runtime import atomic, configuration, json_text, now
 from pathlib import Path
 from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from .work_task_evidence import local_project
 from .work_task_plan import repo_catalog
-from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, read_workspace, resolve, code_task,
-                               sides_of, side_repos, normalize_repositories, profile_missing)
+from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, DRIFT_FIELDS, read_workspace, resolve,
+                               code_task, sides_of, side_repos, normalize_repositories, profile_missing,
+                               inherited_snapshot)
 from .workspace_labels import LABEL_NAMES, LABEL_RULES
 from .zentao_tasks import bug_id, Rejected as BugRejected
 
 ROLES = tuple(ai.INSTRUCTIONS)
+# Which roles a product offers. ``tasks`` is the personal workbench; ``manage`` is the admin console.
+# The role is chosen once per data directory and then locked (see ``role_locked``).
+APP_ROLES = {'tasks': ('product', 'ui', 'dev', 'qa'), 'manage': ('admin',)}
+# Actions allowed before the first-run setup (role → ZenTao + GitLab) is complete.
+SETUP_ACTIONS = frozenset(('role', 'connections-save', 'connections-test', 'setup-state', 'zentao-form'))
 STAGES = ('product', 'ui', 'dev', 'qa', 'release', 'done')
 LABELS = dict(zip(STAGES, ('需求', '设计', '研发', '测试', '待发布', '已发布')))
 FIELDS = {**PROFILE, **STORY,
@@ -91,15 +97,6 @@ def backend_profile(body):
             seen.add(repo['local_path'])
         repos.append(repo)
     values['repos'] = repos
-    return values
-
-
-def defaults_backend(body):
-    """Personal backend defaults: an optional branch (the fallback for every backend task) plus repositories."""
-    values = backend_profile(body)
-    values['branch'] = field(body, 'branch', 180)
-    if values['branch'] and not re.fullmatch(r'[\w./-]+', values['branch']):
-        raise ValueError('请检查分支名称。')
     return values
 
 
@@ -206,14 +203,38 @@ def requirements_ready(item):
 
 
 class Workspace:
-    def __init__(self, root, runs):
+    def __init__(self, root, runs, app='tasks'):
         self.root = root
         self.path = root / 'workspace.json'
         self.store = TaskStore(root)
         self.runs = runs
+        self.app = app if app in APP_ROLES else 'tasks'
+        self.roles = tuple(r for r in ROLES if r in APP_ROLES[self.app])
 
     def read(self):
         return read_workspace(self.root)
+
+    def role_locked(self, local=None):
+        """True once a role has been chosen for this directory. The UI offers no switch afterwards."""
+        local = local if local is not None else self.read()
+        return bool(local.get('role'))
+
+    def setup(self, local=None):
+        """First-run progress: role first, then ZenTao and GitLab. Everything else stays locked.
+
+        Reads the configuration file directly (no vault access, no network), so the gate can be
+        evaluated on every request cheaply and even while a credential is being replaced.
+        """
+        local = local if local is not None else self.read()
+        cfg = configuration(self.root)
+        role = local.get('role') or ''
+        ready = {}
+        for service in ('zentao', 'gitlab'):
+            known = bool(cfg.get(service + '_keyring')) or connections.external(cfg, service)
+            ready[service] = bool(known and cfg.get(service + '_url') and cfg.get(service + '_account'))
+        return dict(role=role, role_locked=bool(role), roles=list(self.roles),
+                    zentao=ready['zentao'], gitlab=ready['gitlab'],
+                    ready=bool(role and ready['zentao'] and ready['gitlab']))
 
     def records(self, local, data):
         records = {key: ('', task) for key, task in local['tasks'].items()}
@@ -305,7 +326,7 @@ class Workspace:
                     tasks=tasks, role=role, defaults=local.get('defaults', {}),
                     profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
                     library=library, connections=connections.settings(self.root), directory=str(self.root),
-                    runs=self.runs.state(summary))
+                    runs=self.runs.state(summary), setup=self.setup(local), app=self.app)
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
@@ -352,72 +373,61 @@ class Workspace:
                     hours[day] = round(hours.get(day, 0) + pending, 2)
         return {'rows': rows[:200], 'hours': hours}
 
-    def admin_overview(self):
-        """Company-wide view: project periods, task flow lanes and stuck points.
+    def admin_overview(self, product=None):
+        """Company-wide workflow, following ZenTao's own hierarchy: product -> execution -> tasks.
 
-        Only the admin role calls this. Execution roles never see other people's
-        flow details, matching the single-user focus of this workbench.
+        Without ``product`` this lists every ZenTao product with the executions under it and
+        which of them this workbench has bound locally. With ``product`` it also reads every
+        execution's tasks and lays them out as flow lanes (the six stages the task page uses),
+        so the admin sees at a glance where each execution is stuck. Only the admin role calls
+        this. Execution roles never see other people's flow details.
         """
+        from .zentao_tasks import ZenTao, ZenTaoError
         local = self.read()
-        data = self.store.read()
         today = now().date().isoformat()
         today_date = date.fromisoformat(today)
-        all_rows = [dict(self.summary(local, key, week, task),
-                         **{'week': week})
-                    for key, (week, task) in self.records(local, data).items()
-                    if not task.get('workspace', {}).get('archived')]
-        # Per-task hours: worklogs reference zentao ids; local tasks use their key.
-        spent = {}
-        for bucket in data.values():
-            if not isinstance(bucket, dict):
-                continue
-            for log in bucket.get('logs', {}).values():
-                spent[str(log.get('task_id', ''))] = round(spent.get(str(log.get('task_id', '')), 0) + log.get('hours', 0), 1)
-        projects = []
+        api = ZenTao(self.root)
+        bound = {}
         for ident, profile in local['profiles'].items():
-            rows = [r for r in all_rows if r['profile_id'] == ident]
-            stages = {stage: 0 for stage in STAGES}
-            for row in rows:
-                stages[row['stage']] = stages.get(row['stage'], 0) + 1
-            done = stages['done']
-            start, end = profile.get('start', ''), profile.get('end', '')
-            overdue = bool(end and end < today)
-            invested = round(sum(spent.get(r['id'], 0) for r in rows), 1)
-            budget = profile.get('budget')
-            projects.append({'id': ident, 'name': profile.get('project', ''), 'release': profile.get('release', ''),
-                             'revision': profile.get('revision', ''), 'budget': budget,
-                             'zentao_id': profile.get('zentao_id', ''), 'parent_id': profile.get('parent_id', ''),
-                             'start': start, 'end': end, 'overdue': overdue,
-                             'tasks': len(rows), 'done': done,
-                             'progress': round(done / len(rows) * 100) if rows else 0,
-                             'stages': stages, 'hours': invested,
-                             'deadline': (date.fromisoformat(end) - today_date).days
-                                         if end and end >= today else None})
-        projects.sort(key=lambda item: (not item['overdue'], item['end'] or '9999'))
+            if profile.get('parent_id') and profile.get('zentao_id'):
+                bound[str(profile['zentao_id'])] = ident
+        products = []
+        for row in api.products():
+            ident = row['id']
+            # One product whose browse page is unavailable (permissions, odd build) must not
+            # take the whole tree down: show it with an empty execution list and the reason.
+            try:
+                executions = api.executions(ident)
+                error = ''
+            except ZenTaoError as failure:
+                executions, error = [], str(failure)
+            for execution in executions:
+                execution['bound'] = bound.get(execution['id'], '')
+            bound_here = [p for p in local['profiles'].values() if str(p.get('product_id', '')) == ident]
+            products.append(dict(row, executions=executions, error=error,
+                                 bound_profile=bound_here[0]['id'] if bound_here else '',
+                                 open=sum(1 for e in executions if e['status'] not in ('closed', 'done', 'suspended')),
+                                 overdue=sum(1 for e in executions if e['end'] and e['end'] < today
+                                             and e['status'] not in ('closed', 'done'))))
+        products.sort(key=lambda p: (-p['overdue'], -p['open'], p['name']))
+        selected = next((p for p in products if p['id'] == str(product or '')), None)
         flow = []
-        for project in projects:
-            rows = [t for t in all_rows if t['profile_id'] == project['id']]
-            ages = []
-            for t in rows:
-                updated = t.get('updated', '')[:10]
-                ages.append((today_date - date.fromisoformat(updated)).days if updated else None)
-            stuck = next((t for t, age in zip(rows, ages)
-                          if (age is not None and age >= 3) or (t.get('deadline') and t['deadline'][:10] < today and not t['deadline'].startswith('0000'))),
-                         None)
-            flow.append({'id': project['id'], 'name': project['name'], 'end': project['end'],
-                         'overdue': project['overdue'], 'progress': project['progress'],
-                         'lanes': {stage: [dict(key=t['key'], name=t['name'], stage=t['stage'],
-                                                deadline=t.get('deadline', ''), age=age,
-                                                owner=t.get('owner', ''), updated=t.get('updated', '')[:10])
-                                           for t, age in zip(rows, ages) if t['stage'] == stage]
-                                   for stage in STAGES},
-                         'stuck': dict(key=stuck['key'], name=stuck['name'], stage=stuck['stage'],
-                                       deadline=stuck.get('deadline', ''),
-                                       age=ages[rows.index(stuck)]) if stuck else None})
-        return {'projects': projects, 'today': today, 'flow': flow,
-                'tasks': sorted(all_rows, key=lambda t: (t['stage'] != 'release', t.get('updated', '')),
-                                reverse=True)[:60],
-                'connections': connections.settings(self.root)}
+        if selected:
+            for execution in selected['executions']:
+                rows = api.execution_tasks(execution['id'], project_style=execution.get('project_style'))
+                lanes = {stage: [] for stage in STAGES}
+                for row in rows:
+                    lanes[admin_stage(row)].append(row)
+                stuck = next((t for t in rows if admin_stuck(t, today, today_date)), None)
+                flow.append(dict(execution, lanes=lanes, total=len(rows),
+                                 done=len(lanes['done']),
+                                 progress=round(len(lanes['done']) / len(rows) * 100) if rows else 0,
+                                 hours=round(sum(float(t.get('consumed') or 0) for t in rows), 1),
+                                 stuck=dict(name=stuck['name'], id=stuck['id'], stage=admin_stage(stuck),
+                                            deadline=stuck.get('deadline', ''), owner=stuck.get('assignee', ''))
+                                 if stuck else None))
+        return {'products': products, 'today': today, 'product': selected,
+                'flow': flow, 'connections': connections.settings(self.root)}
 
     def upload(self, body, stream, length, filename):
         with self.store.materials.stage(stream, length, filename) as staged:
@@ -494,6 +504,48 @@ class Workspace:
                 self.store.check_finish_source(week, task['id'])
             work.pop('baseline', None)
             work.pop('inspection', None)
+        # Remember what the task inherited, so a later change on the project can be reported as
+        # 「旧值 → 新值」 instead of silently moving the task onto the new value. A field the user
+        # emptied on the form goes back to inheriting, so its 保留 mark is no longer meaningful.
+        for key in list((work.get('kept') or {})):
+            if not (work.get(key) or '').strip():
+                work['kept'].pop(key, None)
+        work['inherited'] = inherited_snapshot(current, work, task)
+
+    def accept_project(self, local, task, item, body):
+        """Resolve one「项目值 → 任务值」difference the way the user chose.
+
+        ``accept`` drops the task's own value so it follows the project from now on; ``keep`` leaves
+        the value and only marks the difference as seen. Either way the snapshot is refreshed.
+        """
+        field_name = field(body, 'field', 32)
+        if field_name not in {k for k, _ in DRIFT_FIELDS}:
+            raise ValueError('请选择要处理的配置项。')
+        work = task.setdefault('workspace', {})
+        row = next((d for d in item.get('drift', []) if d['field'] == field_name), None)
+        if not row or row['followed']:
+            raise ValueError('该项与项目配置已一致，无需处理。')
+        if body.get('choice') == 'accept':
+            # The checkout lives on the task itself; every other field is in ``workspace``.
+            if field_name == 'local_path':
+                task['local_path'] = ''
+            else:
+                work.pop(field_name, None)
+            work.setdefault('kept', {}).pop(field_name, None)
+        elif body.get('choice') == 'keep':
+            # Remember which project value was declined; the row returns when the project moves again.
+            work.setdefault('kept', {})[field_name] = row['project']
+        else:
+            raise ValueError('请选择接受项目配置或保留任务配置。')
+        current = resolve(local, task)
+        current['mapping'] = task.get('mapping')
+        # Accepting a different checkout or branch invalidates the Git baseline, exactly like a save.
+        if self.git_source(current) != self.git_source(item):
+            if item['week']:
+                self.store.check_finish_source(item['week'], task['id'])
+            work.pop('baseline', None)
+            work.pop('inspection', None)
+        work['inherited'] = inherited_snapshot(current, work, task)
 
     def transition(self, work, item, role, body):
         note = field(body, 'note', 1500)
@@ -749,11 +801,9 @@ class Workspace:
                 values['skills'][role] = [s['id'] for s in skills.selected_skills(self.root, role, body['selected'])]
             if values['local_path']:
                 values['local_path'] = str(local_project(values['local_path'])[0])
-            # The backend side of the personal defaults (stack / rules / repositories / fallback branch).
-            if 'backend' in body:
-                values['backend'] = defaults_backend(body['backend'])
-            elif previous.get('backend'):
-                values['backend'] = previous['backend']
+            # Stacks, branches, repositories and conventions belong to projects (and through them to
+            # ZenTao / GitLab), not to the person: the personal page no longer asks for them, so an
+            # older backend block is dropped here instead of silently overriding every project.
             local['defaults'] = dict(values, revision=serial())
             return {}
         if ident and (not old or old['revision'] != body.get('revision')):
@@ -764,29 +814,41 @@ class Workspace:
             if not project:
                 raise ValueError('请填写项目名称。')
             zt = field(body, 'zentao_id', 200)
-            # Accept pasted ZenTao links such as .../project-task-831-unclosed.html.
-            link = re.search(r'project(?:-task)?-(\d+)', zt)
+            # Accept pasted ZenTao links such as .../project-task-831-unclosed.html or .../execution-task-831.html.
+            link = re.search(r'(?:project|execution)(?:-task)?-(\d+)', zt)
             if link:
                 zt = link.group(1)
             if zt and not zt.isdigit():
-                raise ValueError('请填写禅道项目编号，或直接粘贴禅道项目链接。')
-            # Two-level structure: a main project (e.g. Gridview / SACP / Fabricview)
-            # owns sub projects (e.g. "SACP 智算一体化 2.3"). Sub projects carry the
-            # zentao binding; main projects are local-only containers.
+                raise ValueError('请填写禅道节点编号，或直接粘贴禅道项目链接。')
+            # Hierarchy mirrors ZenTao: a product (main project, e.g. Gridview / SACP / Fabricview) owns
+            # executions (sub projects, e.g. "SACP 智算一体化 2.3"). Executions carry the ZenTao binding;
+            # the product carries the ZenTao product binding and the shared configuration.
+            product_id = field(body, 'product_id', 200)
+            product_link = re.search(r'product-(?:browse|view)-(\d+)', product_id)
+            if product_link:
+                product_id = product_link.group(1)
+            if product_id and not product_id.isdigit():
+                raise ValueError('请填写禅道产品编号，或直接粘贴禅道产品链接。')
             parent = field(body, 'parent_id', 64)
             if parent:
                 parent_profile = profiles.get(parent)
                 if not parent_profile:
-                    raise ValueError('所属主项目不存在。')
+                    raise ValueError('所属产品不存在。')
                 if parent_profile.get('parent_id'):
-                    raise ValueError('子项目下不能再建子项目，请选择主项目。')
+                    raise ValueError('节点下不能再建节点，请选择产品。')
                 if parent == ident:
-                    raise ValueError('项目不能作为自己的主项目。')
+                    raise ValueError('产品不能作为自己的节点。')
+                # An execution is never bound to a product itself; it inherits the product's binding.
+                product_id = ''
+            elif 'product_id' not in body:
+                product_id = old.get('product_id', '')
             for key, p in profiles.items():
                 if key == ident:
                     continue
                 if zt and p.get('zentao_id') == zt:
-                    raise ValueError('该禅道项目已绑定其他项目。')
+                    raise ValueError('该禅道节点已绑定其他项目。')
+                if product_id and not parent and p.get('product_id') == product_id and not p.get('parent_id'):
+                    raise ValueError('该禅道产品已绑定其他产品。')
                 if (p['project'] == project and p['release'] == values['release']
                         and p.get('zentao_id', '') == zt and p.get('parent_id', '') == parent):
                     raise ValueError('已有同名同版本的项目。')
@@ -860,6 +922,7 @@ class Workspace:
                                  note=values['rules'] if values['rules'] else front.get('note', ''))
             ident = ident or serial()
             profiles[ident] = dict(values, id=ident, project=project, zentao_id=zt, parent_id=parent,
+                                   product_id=product_id, execution_id=zt if parent else '',
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
                                    status=old.get('status', ''), sides=chosen, backend=backend,
                                    repositories=repositories)
@@ -919,7 +982,13 @@ class Workspace:
         return {'id': ident}
 
     def action(self, name, body, *, staged=None):
-        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores'):
+        setup = self.setup()
+        if not setup['ready'] and name not in SETUP_ACTIONS:
+            # Nothing else works until the role is chosen and both ZenTao and GitLab are configured.
+            raise FileExistsError('请先完成首次配置：选择角色，并保存禅道与 GitLab 连接。')
+        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores', 'setup-state'):
+            if name == 'setup-state':
+                return {'setup': setup}
             return connections.action(self.root, name, body)
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
@@ -947,7 +1016,9 @@ class Workspace:
             local = self.read()
             if local['role'] != 'admin' or body.get('role') != 'admin':
                 raise FileExistsError('仅管理员可查看全局数据。')
-            return self.admin_overview()
+            if not connections.settings(self.root).get('zentao_ready'):
+                raise ValueError('尚未连接禅道，请先在「公司设置」保存禅道连接。')
+            return self.admin_overview(body.get('product') or None)
         if name == 'detail':
             local, data = self.read(), self.store.read()
             key = field(body, 'key', 60)
@@ -966,12 +1037,19 @@ class Workspace:
             return skills.action(self.root, name, body)
         with self.store.lock():
             local = self.read()
-            if name == 'role' and body.get('role') in ROLES:
-                local['role'] = body['role']
+            if name == 'role':
+                wanted = body.get('role')
+                # The role is picked once per data directory. It belongs to this product's role set
+                # and cannot be changed here afterwards; ``--reset-role`` is the only way back.
+                if wanted not in self.roles:
+                    raise ValueError('该角色不属于当前产品。' if wanted in ROLES else '请选择有效的角色。')
+                if local['role'] and local['role'] != wanted:
+                    raise FileExistsError('角色已设定，不能随意更改。如需更改，请使用新的数据目录。')
+                local['role'] = wanted
                 atomic(self.path, json_text(local))
                 return {}
             role = local['role']
-            if role not in ROLES or body.get('role') != role:
+            if role not in self.roles or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             if name in ('defaults-save', 'profile-save', 'profile-delete', 'story-save', 'story-delete',
                         'profile-finish', 'profile-archive', 'profile-reopen'):
@@ -1023,6 +1101,8 @@ class Workspace:
                 raise ValueError('请先恢复已归档的任务。')
             elif name == 'save':
                 self.save_task(local, data, task, item, body, role)
+            elif name == 'accept-project':
+                self.accept_project(local, task, item, body)
             elif name == 'transition':
                 self.transition(work, item, role, body)
             elif name == 'inspect':
@@ -1070,3 +1150,35 @@ class Workspace:
                 result['warning'] = self.store.update_reference(data, task)
             result['task'] = self.view(local, data, key, week, task)
             return result
+
+def admin_stage(task):
+    """Map a ZenTao task onto the six-stage flow by its type and status.
+
+    ZenTao knows task types (devel / test / design / study ...) and a status (wait / doing /
+    done / closed / cancel / pause). The admin flow collapses both into the stages the
+    workbench already paints; anything unfinished that is neither a design nor a test task
+    counts as development.
+    """
+    status = str(task.get('status') or '')
+    if status in ('done', 'closed', 'cancel'):
+        return 'done'
+    kind = str(task.get('type') or task.get('raw_type') or '')
+    if kind in ('design', 'ui'):
+        return 'ui'
+    if kind in ('test', 'qa'):
+        return 'qa'
+    return 'dev'
+
+
+def admin_stuck(task, today, today_date):
+    """A task is a stuck point when its deadline passed or it has not moved for three days."""
+    if task.get('status') in ('done', 'closed', 'cancel'):
+        return False
+    deadline = str(task.get('deadline') or '')[:10]
+    if deadline and not deadline.startswith('0000') and deadline < today:
+        return True
+    updated = str(task.get('lastEditedDate') or task.get('assignedDate') or task.get('finished_at') or '')[:10]
+    try:
+        return bool(updated) and (today_date - date.fromisoformat(updated)).days >= 3
+    except ValueError:
+        return False
