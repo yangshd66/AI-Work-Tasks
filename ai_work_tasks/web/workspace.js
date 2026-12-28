@@ -36,7 +36,7 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
 /* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
@@ -239,7 +239,7 @@ function external(url, label) {
 }
 const search = placeholder => `<label class="search">${icon('search')}<input type="search" id="search" value="${h(query)}" aria-label="${placeholder}" placeholder="${placeholder}"></label>`;
 
-let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open';
+let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open', skillScope='';
 /* 设置中心当前子页与外部智能体探测结果（进入「外部智能体」时按需读取）。 */
 let settingsSection = 'appearance', agentsState = null, accountsState = null;
 let expandedAgents = new Set();
@@ -247,8 +247,8 @@ let expandedAgents = new Set();
 let chatState = null, chatSession = null, chatTimer = 0, chatPollSid = '';
 /* chatNew：正在准备一条新会话（还没有 session，但已经可以输入首条消息）。 */
 let chatNew = false;
-let chatSearchOpen = false, chatSearch = '', chatFilter = 'all';
-const CHAT_FILTER_LABEL = {all:'全部', running:'执行中', idle:'空闲'};
+/* 会话侧栏：本地项目目录树的折叠状态（按路径记在内存里，未记录时按子节点数量默认展开）。 */
+const chatTreeState = new Map();
 let chatDraft = {text:'', images:[], agent:'', model:'', account:'', cwd:'', mode:'agent', task_key:'', task_name:''};
 let chatPop = '', chatPopTab = '', chatPopQuery = '', chatFiles = null;
 let chatSuggest = {kind:'', items:[], list:[], index:0, start:0, query:''};
@@ -838,10 +838,8 @@ function shell() {
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
     archive:button('nav','我的任务','back','',data('tasks')),
     bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
-    sessions:button('chat-new','新建会话','plus','primary'),
+    sessions:'',
     profiles:button('profile',isAdmin()?'绑定产品':'新建产品','plus','primary'),
-    defaults:button('defaults-save','保存个人配置','check','primary'),
-    skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
     settings:'',
     overview:button('admin-refresh','刷新总览','sync','quiet'),
     competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
@@ -854,18 +852,15 @@ function shell() {
       ${nav('competence','chart')}
       ${nav('profiles','folder')}
       ${nav('company','link')}
-      <small>个人</small>
-      ${nav('skills','books')}
     </nav>` : `<nav>
       <small>工作台</small>
       ${nav('home','home')}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
-      ${chatsNav()}
       ${nav('bugs','bug')}
       ${nav('profiles','folder')}
       ${nav('archive','archive')}
       <small>工作空间</small>
-      ${nav('defaults','code') + nav('skills','books')}
+      ${chatsNav()}
     </nav>`}
     <div class="bottom">${nav('settings','settings',settingsDot)}
       <button type="button" class="who ${role}" title="当前角色：${roles[role][0]}（已在本机锁定）">
@@ -951,13 +946,13 @@ async function navigate(next, key='', creating=false) {
   }
   if (page === 'bugs') return showBugs();
   if (page === 'sessions') return showSessions(key);
-  if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return key && projectById(key) ? showProject(key) : showProfiles();
-  if (page === 'settings') return showSettings();
-  if (page === 'skills') {
-    $('#content').innerHTML = loading('正在读取规范…');
-    await readLibrary();
-    if (page === 'skills') showSkills();
+  if (page === 'settings') {
+    if (settingsSection === 'skills' && !library) {
+      $('#content').innerHTML = loading('正在读取规范…');
+      await readLibrary();
+    }
+    if (page === 'settings') return showSettings();
   }
 }
 function stageTag(stage) {
@@ -1664,7 +1659,7 @@ function bugfixPanel(t) {
     ${current ? `<p class="hint bug-step-hint">${h(current.hint)}</p>` : '<p class="hint">这个 Bug 的修复步骤已全部完成。</p>'}</section>
     ${current ? currentStepCard(t, current, run) : ''}
     <section class="stack small-gap"><h3>处理记录</h3>
-      ${fx.records.length ? fx.records.map(recordCard).join('') : '<p class="hint">每个步骤完成后，记录会保留在这里，并随「回写禅道」一起写进 Bug 备注。</p>'}</section>`;
+      ${fx.records.length ? fx.records.map(recordCard).join('') : '<p class="hint">每个步骤完成后，记录会保留在这里，并随「回写禅道」一起写进 Bug 备注；勾选记录日志时也会写入禅道任务备注。</p>'}</section>`;
 }
 function bugCard(fx, bug) {
   if (!fx.bug) return `<section class="stack small-gap"><h3>禅道 Bug</h3>
@@ -1709,15 +1704,12 @@ function commitHint(t) {
 }
 function resolveForm(t) {
   const commits = (t.bugfix?.records || []).filter(r => r.commit).map(r => r.commit);
+  const taskId = t.week ? t.id : '';
   return `<div class="stack small-gap">${area('bug_comment','处理记录（写入禅道备注）','',
       '根因、改动文件、验证步骤。留空则只写提交记录。', 5, 6000)}
     <div class="grid">${input('bug_build','解决版本','trunk','如 trunk / 2.3.1','maxlength="100"')}
       ${select('bug_resolution','解决方案',{fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'},'fixed')}</div>
-    <fieldset class="fieldset plain"><legend>同时记工时（可留空，只回写不记工时）</legend>
-      <div class="grid">${input('bug_hours','工时（小时）','','留空不记工时，1–24','type="number" min="1" max="24" step="1"')}
-        ${input('bug_date','工作日期',state.today,'',`type="date" max="${h(state.today)}"`)}</div>
-      ${input('bug_work','工作内容（写入禅道工时）','','默认使用处理记录第一行','maxlength="600"')}
-    </fieldset>
+    <label class="tick"><input type="checkbox" name="bug_log_task" value="1" checked> 是否记录日志到任务中${taskId ? `（写入禅道任务 #${h(taskId)} 备注）` : '（禅道任务绑定后生效）'}</label>
     ${commits.length ? `<p class="hint">将附带提交记录：${commits.map(h).join('、')}</p>` : ''}</div>`;
 }
 function recordCard(r) {
@@ -2218,7 +2210,7 @@ function transition(back) {
     button('close','取消')+button('transition',back?'确认退回':'确认通过','check','primary',data(back?'':target)),'transition');
 }
 
-/* ---- Bug 二级页面：读取禅道「指派给我」的 Bug → 绑定任务 → 解决并记工时，一条路完成。 ---- */
+/* ---- Bug 二级页面：读取禅道指派给我的 Bug → 绑定任务 → 解决并回写，一条路完成。 ---- */
 function bugLabel(row) {
   const st = row.raw_status || '';
   if (st === 'closed') return ['已关闭', 'closed'];
@@ -2263,7 +2255,7 @@ function bugRowHTML(b) {
       ${bound.key
         ? button('bug-open-task', '打开任务', 'arrow', 'quiet', `data-key="${h(bound.key)}"`)
         : button('bug-bind-open', '绑定到任务', 'link', 'quiet', data(b.id))}
-      ${['closed'].includes(b.raw_status || '') ? '' : button('bug-resolve-open', '解决并记工时', 'check', 'primary', data(b.id))}
+      ${['closed'].includes(b.raw_status || '') ? '' : button('bug-resolve-open', '解决 Bug', 'check', 'primary', data(b.id))}
       ${b.url ? `<a class="button text" href="${h(b.url)}" target="_blank" rel="noopener">${icon('external')}禅道</a>` : ''}
     </div>
   </article>`;
@@ -2276,7 +2268,7 @@ function refreshBugRows() {
 }
 function showBugs() {
   if (!state.connections.zentao_ready) {
-    $('#content').innerHTML = blank('先把禅道连接配置好', 'Bug 页面会读取指派给你的禅道 Bug，并支持绑定任务、解决和记工时。',
+    $('#content').innerHTML = blank('先把禅道连接配置好', 'Bug 页面会读取指派给你的禅道 Bug，并支持绑定任务、解决并回写。',
       button('nav', '去配置连接', 'link', 'primary', data('settings') + ' data-section="connections"'));
     return;
   }
@@ -2286,10 +2278,10 @@ function showBugs() {
   loadBugs();
 }
 function bugSubtitleHTML() {
-  if (!bugsState) return '读取禅道里指派给你的 Bug，可绑定到任务，或直接解决并记录工时。';
+  if (!bugsState) return '读取禅道里指派给你的 Bug，可绑定到任务，或直接解决并回写禅道。';
   if (bugsError) return '读取失败，可稍后点右上角「刷新 Bug」重试。';
   const total = (bugsState.bugs || []).length;
-  return `${bugsState.account ? `禅道账号 ${h(bugsState.account)} · ` : ''}共 ${total} 个。读取 Bug 后可绑定到任务，或直接解决并记录工时。`;
+  return `${bugsState.account ? `禅道账号 ${h(bugsState.account)} · ` : ''}共 ${total} 个。读取 Bug 后可绑定到任务，或直接解决并回写禅道。`;
 }
 async function loadBugs(force = true) {
   if (bugsLoading) return;
@@ -2317,7 +2309,7 @@ async function loadBugs(force = true) {
 async function openBugDetail(id) {
   const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {};
   pop(`Bug #${id} 详情`, `<div class="bug-detail"><div class="score-loading"><span class="spinner"></span><span>正在读取禅道 Bug 详情…</span></div></div>`,
-    button('close', '关闭', '', 'quiet') + (row.url ? `<a class="button" href="${h(row.url)}" target="_blank" rel="noopener">${icon('external')}在禅道打开</a>` : '') + button('bug-resolve-open', '解决并记工时', 'check', 'primary', data(id)), 'bug-detail', true);
+    button('close', '关闭', '', 'quiet') + (row.url ? `<a class="button" href="${h(row.url)}" target="_blank" rel="noopener">${icon('external')}在禅道打开</a>` : '') + button('bug-resolve-open', '解决 Bug', 'check', 'primary', data(id)), 'bug-detail', true);
   try {
     const detail = (await post('bug-open', {id})).bug;
     const facts = [['严重程度', detail.severity], ['优先级', detail.pri], ['状态', detail.status], ['产品', detail.product],
@@ -2337,12 +2329,24 @@ async function openBugDetail(id) {
 }
 function bugBindDialog(id) {
   const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {id};
-  const tasks = (state.tasks || []).filter(t => !t.archived && (t.labels || []).includes('bug'));
   const bound = row.bound?.key;
+  const candidates = bugsState?.tasks || [];
+  const local = candidates.filter(t => t.source !== 'zentao');
+  const remote = candidates.filter(t => t.source === 'zentao' && t.key !== bound);
+  const label = t => {
+    const st = t.status ? `（${statusNames[t.status] || t.status}）` : '';
+    const dead = t.deadline && !t.deadline.startsWith('0000') ? ` · 截止 ${t.deadline.slice(5)}` : '';
+    return `${t.source === 'zentao' ? '#' + t.key.slice(3) + ' ' : '本地 · '}${t.name}${st}${dead}`;
+  };
+  const items = candidates.map(t => [t.key, label(t)]);
+  const hint = candidates.length
+    ? `共 ${candidates.length} 个可选任务：本地修 Bug 任务 ${local.length} 个，远端未完成任务 ${remote.length} 个。`
+    : '还没有可选任务，可以直接新建一个「修 Bug」任务。';
   pop(`绑定 Bug #${h(id)} 到任务`, `<div class="stack small-gap">
-      <p>将 Bug <strong>#${h(id)}</strong> ${h(row.title || '')} 绑定到「修 Bug」任务；绑定后可在任务页按步骤修复并回写禅道。</p>
-      ${tasks.length ? select('key', '选择已有任务（修 Bug 标签）', Object.fromEntries(tasks.map(t => [t.key, `${t.name}${t.id ? ' · #' + t.id : ''}`])), bound || '') : '<p class="hint">还没有「修 Bug」任务，可以直接新建一个。</p>'}
-      <label class="tick"><input type="checkbox" name="create_new" value="1" ${tasks.length ? '' : 'checked'}> 新建「修 Bug」任务并绑定</label>
+      <p>将 Bug <strong>#${h(id)}</strong> ${h(row.title || '')} 绑定到任务；绑定后可在任务页按步骤修复并回写禅道。</p>
+      <p class="hint" style="margin-top:0">${hint}</p>
+      ${candidates.length ? select('key', '选择任务（本地修 Bug 任务 / 远端未完成任务）', Object.fromEntries(items), bound || '') : ''}
+      <label class="tick"><input type="checkbox" name="create_new" value="1" ${candidates.length ? '' : 'checked'}> 新建「修 Bug」任务并绑定</label>
     </div>`,
     button('close', '取消', '', 'quiet') + button('bug-bind-submit', '绑定并打开任务', 'check', 'primary', data(id)), 'bug-bind');
 }
@@ -2360,34 +2364,26 @@ async function bugBindSubmit(id) {
 }
 function bugResolveDialog(id) {
   const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {id};
-  const today = state.today;
-  pop(`解决 Bug #${h(id)} 并记工时`, `<div class="stack small-gap">
+  const boundName = row.bound?.name || '';
+  pop(`解决 Bug #${h(id)}`, `<div class="stack small-gap">
       <p><strong>#${h(id)}</strong> ${h(row.title || '')}</p>
       ${area('comment', '处理记录（写入禅道备注）', '', '根因、改动文件、验证步骤', 4, 6000)}
       <div class="grid">${input('resolvedBuild', '解决版本', 'trunk', '如 trunk / 2.3.1', 'maxlength="100"')}
         ${select('resolution', '解决方案', {fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'}, 'fixed')}</div>
-      <fieldset class="fieldset plain"><legend>同步记工时（可留空，只解决不记工时）</legend>
-        <div class="grid">${input('hours', '工时（小时）', '', '留空不记工时，1–24', 'type="number" min="1" max="24" step="1"')}
-          ${input('date', '工作日期', today, '', `type="date" max="${h(today)}"`)}</div>
-        ${input('work', '工作内容（写入禅道工时）', '', '如：修复 Bug #' + h(id) + '，完成验证', 'maxlength="600"')}
-      </fieldset>
-      <p class="hint">解决会直接回写禅道；填写工时则同时写入 Bug 的工时并在本周工时里显示。</p>
+      <label class="tick"><input type="checkbox" name="log_task" value="1" checked> 是否记录日志到任务中${boundName ? `（写入禅道任务「${h(boundName)}」备注）` : '（Bug 绑定禅道任务后生效）'}</label>
+      <p class="hint">解决会直接回写禅道；勾选后会同时把处理记录作为备注写入所绑定的禅道任务。</p>
     </div>`,
     button('close', '取消', '', 'quiet') + button('bug-resolve-submit', '回写禅道', 'external', 'primary', data(id)), 'bug-resolve');
 }
 async function bugResolveSubmit(id) {
   const values = formData($('#dialog-body'));
-  const hours = String(values.hours || '').trim();
   if (!String(values.comment || '').trim()) throw new Error('请填写处理记录（根因、改动文件或验证步骤）后再回写禅道。');
-  if (hours && (!/^\d+$/.test(hours) || Number(hours) < 1 || Number(hours) > 24)) throw new Error('工时需为 1–24 的整数小时。');
-  const result = await post('bug-resolve-hours', {
+  const result = await post('bug-resolve-quick', {
     id,
     comment: values.comment,
     resolvedBuild: values.resolvedBuild,
     resolution: values.resolution,
-    hours: hours || '',
-    date: values.date || state.today,
-    work: values.work || '',
+    log_task: values.log_task ? '1' : '0',
   });
   closeModal(true);
   notice(result.message || `已回写禅道 Bug #${id}。`);
@@ -2398,35 +2394,41 @@ function bugOpenTask(key) {
   if (!leave()) return;
   navigate('tasks', key);
 }
-function showSkills() {
+/* Skills 仓库放在设置中心里：按当前角色维护规范，支持切换共享 / 个人目录。 */
+function skillsSection() {
   const role = currentRole();
-  $('#content').innerHTML = `<div class="page">
-    <div class="between"><div><h2>${roles[role][0]}规范</h2>
-    <p class="${library.error?'warning':''}">${h(library.error || (library.shared?'共享目录':'个人目录') + ' · ' + library.directory)}</p></div>
-    ${button('refresh-skills','刷新','sync','quiet')}</div>
-    <div class="between">${search('搜索名称、用途或正文')}
-      <div class="scopes">${button('skill-scope','使用中','',scope?'':'current')+button('skill-scope',`已移除 ${library.deleted.length}`,'',scope?'current':'',data('removed'))}</div></div>
-    <div id="cards" class="cards"></div></div>`;
-  cards();
+  if (!library) return `${settingsHeader('Skills 仓库', '管理当前角色的 Skills 规范。')}
+    <div class="settings-card pad"><div class="agent-loading"><span class="spinner"></span><span>正在读取规范…</span></div></div>`;
+  return `${settingsHeader('Skills 仓库', `当前角色「${roles[role][0]}」的开发规范。可添加团队共享的 Skill，也可切换仓库目录。`)}
+    <section class="settings-subsection">
+      <div class="between"><div><h3 class="settings-subsection-title">${roles[role][0]}规范</h3>
+        <p class="${library.error?'warning':'settings-row-description'}">${h(library.error || (library.shared?'共享目录':'个人目录') + ' · ' + library.directory)}</p></div>
+        <span class="actions">${button('directory','仓库目录','folder','quiet')}${button('refresh-skills','刷新','sync','quiet')}${button('skill','新建 Skill','plus','primary')}</span></div>
+      <div class="between settings-skills-bar">${search('搜索名称、用途或正文')}
+        <div class="scopes">${button('skill-scope','使用中','',skillScope?'':'current')+button('skill-scope',`已移除 ${library.deleted.length}`,'',skillScope?'current':'',data('removed'))}</div></div>
+      <div id="cards" class="cards settings-cards"></div>
+    </section>`;
 }
 function cards() {
-  const items = scope ? library.deleted : library.skills;
+  const box = $('#cards');
+  if (!box || !library) return;
+  const items = skillScope ? library.deleted : library.skills;
   const rows = items.filter(item=>[item.name,item.description,item.content].join(' ').toLowerCase().includes(query.trim().toLowerCase()));
-  $('#cards').innerHTML = rows.map(item => {
-    const actions = scope ? button('skill-restore','恢复','back','',data(item.id)) :
+  box.innerHTML = rows.map(item => {
+    const actions = skillScope ? button('skill-restore','恢复','back','',data(item.id)) :
       button('skill','编辑','pen','',data(item.id))+mini('skill-delete','移除','trash',data(item.id));
     return `<article class="tile ${currentRole()}"><div class="between"><i>${icon('notes')}</i>
       <small>${item.builtin?'内置模板':'团队规范'}</small></div>
       <h3>${h(item.name)}</h3><p>${h(item.description)}</p><pre>${h(item.content.slice(0,220))}</pre>
       <div class="actions">${actions}</div></article>`;
-  }).join('') || (query || scope ? '<p>没有匹配的记录。</p>' :
+  }).join('') || (query || skillScope ? '<p>没有匹配的记录。</p>' :
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
 /* ========== 设置中心：左侧分组导航 + 右侧分段内容（结构取自 Antumi） ========== */
-const settingsTitle = {appearance:'外观', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
+const settingsTitle = {appearance:'外观', workspace:'本机工作区', skills:'Skills 仓库', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
 const settingsGroups = [
-  ['个性化', [['appearance', '外观', 'pen']]],
-  ['扩展', [['agents', '外部智能体', 'ai'], ['accounts', '账号', 'account']]],
+  ['个性化', [['appearance', '外观', 'pen'], ['workspace', '本机工作区', 'code']]],
+  ['扩展', [['skills', 'Skills 仓库', 'books'], ['agents', '外部智能体', 'ai'], ['accounts', '账号', 'account']]],
   ['连接与设备', [['connections', '连接配置', 'link']]],
   ['其他', [['about', '关于', 'notes']]],
 ];
@@ -2578,7 +2580,7 @@ function agentsSection() {
           </div>
           ${open ? agentPanel(row) : ''}
         </div>`; }).join('')}</div></div>
-      <p class="settings-note">默认停用是为了避免未经确认就调用本机工具：未安装、未登录或未启用的工具，任务启动时都会被拦截。启用状态只影响任务里的 AI 工具选择；工具优先级仍在「个人配置」中调整。</p></section>`;
+      <p class="settings-note">默认停用是为了避免未经确认就调用本机工具：未安装、未登录或未启用的工具，任务启动时都会被拦截。启用状态只影响任务里的 AI 工具选择；工具优先级在「设置 → 本机工作区」中调整。</p></section>`;
 }
 
 /* ---- 会话（仿 Antumi）：侧栏会话列表 + 对话页 + 智能体输入框 + 模型弹层 + 登录控制台。 ----
@@ -2592,59 +2594,107 @@ function chatsNav() {
   const count = brief.running ? `<b class="chip-run" title="${brief.running} 个会话执行中">${brief.count || ''}</b>` : `<b id="chat-count">${brief.count || ''}</b>`;
   return `<button type="button" data-action="nav" ${data('sessions')} class="nav ${page === 'sessions' ? 'active' : ''}">${icon('terminal')}会话${count}</button>`;
 }
-function chatVisibleSessions() {
-  const words = chatSearch.toLowerCase().trim().split(/\s+/).filter(Boolean);
-  return chatSessions().filter(s => {
-    if (chatFilter === 'running' && s.status !== 'running') return false;
-    if (chatFilter === 'idle' && s.status === 'running') return false;
-    if (!words.length) return true;
-    const text = [s.title, s.agent, s.agent_name, s.model, s.workspace, s.task_name, s.cwd].join(' ').toLowerCase();
-    return words.every(w => text.includes(w));
+/* 会话侧栏（仿 Codex）：本地项目目录树 — 项目 / 子项目（子模块）/ 任务 / 会话。
+   项目由后端扫描本机代码目录得到（chatState.projects），会话与任务按工作目录挂到对应项目下；
+   点项目右侧的 + 在对应目录新建会话，点任务打开已有会话或按任务生成一条。 */
+const chatProjects = () => (chatState?.projects || []).slice();
+function chatProjectTree() {
+  const nodes = new Map();
+  for (const p of chatProjects()) nodes.set(p.path, {...p, children: [], tasks: [], sessions: []});
+  const roots = [];
+  for (const node of nodes.values()) {
+    const parent = node.parent ? nodes.get(node.parent) : null;
+    if (parent && parent !== node) parent.children.push(node); else roots.push(node);
+  }
+  const byDepth = [...nodes.values()].sort((a, b) => b.path.length - a.path.length);
+  const owner = path => path ? (byDepth.find(p => path === p.path || path.startsWith(p.path + '/')) || null) : null;
+  const other = [];
+  for (const s of chatSessions()) {
+    const node = owner(s.cwd || '');
+    if (node) node.sessions.push(s); else other.push(s);
+  }
+  const boundKeys = new Set(chatSessions().map(s => s.task_key).filter(Boolean));
+  for (const task of (state?.tasks || [])) {
+    if (task.archived) continue;
+    const node = owner(task.local_path || '');
+    if (!node) continue;
+    const openTask = !['done', 'closed', 'cancel'].includes(task.status || '') || boundKeys.has(task.key);
+    if (openTask) node.tasks.push(task);
+  }
+  return {roots, other};
+}
+function chatLeafHTML(s) {
+  const active = chatSession?.id === s.id;
+  const running = s.status === 'running';
+  const tip = [s.agent_name || s.agent, s.task_name ? '任务：' + s.task_name : '', s.updated ? relativeTime(s.updated) : ''].filter(Boolean).join(' · ');
+  return `<button type="button" class="chat-item chat-leaf${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)} data-tip="${h(tip)}">
+    <span class="chat-item-main"><span class="chat-item-title clip">${h(s.title || '新会话')}</span></span>
+    ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
+  </button>`;
+}
+function chatNodeHTML(node) {
+  const children = [...node.children].sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+  const sorted = node.sessions.slice().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  const taken = new Set();
+  const tasks = node.tasks.map(task => {
+    const bound = sorted.filter(s => s.task_key === task.key);
+    bound.forEach(s => taken.add(s.id));
+    return {task, bound};
   });
+  const loose = sorted.filter(s => !taken.has(s.id));
+  // 任务（及其绑定的会话）和普通会话排在子模块前面，常用内容不会被长长的子模块列表压到下面。
+  const content = `${tasks.map(({task, bound}) => `<div class="chat-task-group">
+      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h([task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · '))}">
+        ${icon('tasks')}<span class="clip">${h(task.name || task.key)}</span>
+      </button>
+      ${bound.map(chatLeafHTML).join('')}</div>`).join('')}${loose.map(chatLeafHTML).join('')}`;
+  const inner = `${content}${children.map(chatNodeHTML).join('')}`;
+  const folder = `${icon('folder')}
+        <span class="chat-proj-name clip">${h(node.name)}</span>
+        ${node.branch ? `<small class="chat-proj-branch clip" data-tip="${h('分支：' + node.branch)}">${h(node.branch)}</small>` : ''}`;
+  const add = `<button type="button" class="mini chat-proj-add" data-action="chat-new-in" data-path="${h(node.path)}" aria-label="在 ${h(node.name)} 新建会话" data-tip="在 ${h(node.name)} 新建会话">${icon('plus')}</button>`;
+  // 叶子项目（没有子项目、任务和会话）整行就是「在它目录里新建会话」，和右侧 + 一样。
+  if (!inner) {
+    return `<div class="chat-tree-node leaf" data-path="${h(node.path)}">
+      <div class="chat-proj-row">
+        <button type="button" class="chat-proj-toggle" data-action="chat-new-in" data-path="${h(node.path)}" data-tip="在 ${h(node.name)} 新建会话">
+          <span class="chat-proj-caret"></span>${folder}
+        </button>${add}
+      </div>
+    </div>`;
+  }
+  // 顶层目录始终展开；子项目默认只在有任务或会话时展开，其余保持折叠，点击即可展开。
+  const open = chatTreeState.has(node.path) ? chatTreeState.get(node.path)
+    : (!node.parent || tasks.length > 0 || loose.length > 0);
+  return `<div class="chat-tree-node" data-path="${h(node.path)}">
+    <div class="chat-proj-row">
+      <button type="button" class="chat-proj-toggle" data-action="chat-folder" data-path="${h(node.path)}" aria-expanded="${open}" data-tip="${h([node.name, node.branch ? '分支：' + node.branch : '', node.path].filter(Boolean).join(' · '))}">
+        <span class="chat-proj-caret">${icon('chevron')}</span>${folder}
+      </button>${add}
+    </div>
+    <div class="chat-tree-children"${open ? '' : ' hidden'}>${inner}</div>
+  </div>`;
 }
 function chatListBodyHTML() {
-  const rows = chatVisibleSessions();
-  const groups = [];
-  for (const s of rows) {
-    const key = s.workspace || '未指定工作区';
-    let bucket = groups.find(([name]) => name === key);
-    if (!bucket) groups.push(bucket = [key, []]);
-    bucket[1].push(s);
+  if (!chatState) return '';
+  const {roots, other} = chatProjectTree();
+  const projectHTML = roots.sort((a, b) => a.name.localeCompare(b.name, 'zh')).map(chatNodeHTML).join('');
+  const otherHTML = other.length
+    ? `<div class="chat-group"><div class="chat-group-title"><span>其他会话</span><b>${other.length}</b></div>
+        ${other.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || ''))).map(chatLeafHTML).join('')}</div>` : '';
+  if (!projectHTML && !otherHTML) {
+    return `<div class="chat-tree-empty"><p>还没有本地项目。</p>
+      <p class="hint">在「设置 → 本机工作区」登记代码目录后，这里会列出本机的项目与子项目。</p>
+      ${button('nav','打开本机工作区','code','quiet',data('settings') + ' data-section="workspace"')}</div>`;
   }
-  return groups.length ? groups.map(([name, items]) => `<div class="chat-group">
-      <div class="chat-group-title"><span class="clip">${h(name)}</span><b>${items.length}</b></div>
-      ${items.map(s => {
-        const active = chatSession?.id === s.id;
-        const running = s.status === 'running';
-        const model = s.model || (s.agent === 'custom' ? '' : 'Auto');
-        return `<button type="button" class="chat-item${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)}>
-          <span class="chat-item-icon">${icon(CHAT_AGENT_ICON(s.agent))}</span>
-          <span class="chat-item-main">
-            <span class="chat-item-title clip">${h(s.title || '新会话')}</span>
-            <span class="chat-item-meta"><span class="chat-item-agent">${h(s.agent_name || s.agent)}</span>${model ? ` · ${h(model)}` : ''}${s.task_name ? ' · 任务' : ''}</span>
-          </span>
-          <span class="chat-item-side"><small>${h(relativeTime(s.updated))}</small>
-            <span class="chat-item-state ${running ? 'running' : 'idle'}"><i></i>${running ? '执行中' : '空闲'}</span></span>
-        </button>`;
-      }).join('')}
-    </div>`).join('')
-    : blank(chatSearch || chatFilter !== 'all' ? '没有匹配的会话' : '还没有会话',
-        chatSearch || chatFilter !== 'all' ? '换个关键词，或把筛选切回全部。' : '新建会话后，可以直接在本机已启用的智能体里对话。',
-        chatSearch || chatFilter !== 'all' ? button('chat-filter-reset', '清空筛选', '', 'quiet') : button('chat-new', '新建会话', 'plus', 'primary'));
+  return `<div class="chat-tree">${projectHTML}</div>${otherHTML}`;
 }
 function chatListHTML() {
-  const tools = `<span class="chat-list-tools">
-      <button type="button" class="mini${chatSearchOpen ? ' active' : ''}" data-action="chat-search-toggle" aria-label="搜索会话" aria-pressed="${chatSearchOpen}" data-tip="搜索会话">${icon('search')}</button>
-      <button type="button" class="mini${chatSearchOpen ? ' active' : ''}" data-action="chat-filter-toggle" aria-label="筛选会话" data-tip="筛选：${CHAT_FILTER_LABEL[chatFilter] || '全部'}">${icon('filter')}</button>
-      <button type="button" class="mini" data-action="chat-new" aria-label="新建会话" data-tip="新建会话">${icon('plus')}</button>
-    </span>`;
-  const searchRow = chatSearchOpen ? `<div class="chat-search-row"><label class="search">${icon('search')}<input type="search" id="chat-search" value="${h(chatSearch)}" placeholder="搜索标题、工具或工作区" aria-label="搜索会话"></label></div>` : '';
-  const filterRow = chatSearchOpen ? `<div class="chat-filter-row">${Object.entries(CHAT_FILTER_LABEL).map(([id, text]) =>
-    `<button type="button" class="chip ${chatFilter === id ? ' current' : ''}" data-action="chat-filter" data-id="${id}">${text}</button>`).join('')}</div>` : '';
   return `<aside class="chat-side">
-    <header class="chat-side-head"><h2>会话 <span class="chat-count">${chatSessions().length}</span></h2>${tools}</header>
-    ${searchRow}${filterRow}
-    <div class="chat-side-list">${chatListBodyHTML()}</div>
+    <header class="chat-side-head">
+      <button type="button" class="chat-new-btn" data-action="chat-new">${icon('plus')}<span>新会话</span></button>
+    </header>
+    <div class="chat-side-list" id="chat-tree">${chatListBodyHTML()}</div>
   </aside>`;
 }
 function chatDisplayAgent() {
@@ -2724,39 +2774,20 @@ function chatMessagesHTML() {
 function chatEmptyThreadHTML() {
   const target = chatDisplayAgent();
   const provider = chatProvider(target.agent);
-  const related = chatDraft.task_name ? `<p class="chat-guide-task">${icon('tasks')}关联任务：${h(chatDraft.task_name)}</p>` : '';
-  return `<div class="chat-guide">
-    <span class="chat-guide-icon">${icon('terminal')}</span>
-    <h3>开始一段新会话</h3>
-    <p>直接在本机已启用并登录的智能体里对话；模型可从已绑定的智能体与自定义模型里切换。</p>
-    <div class="chat-guide-chips">
-      ${(chatState?.providers || []).filter(p => p.usable).map(p => `<button type="button" class="chip${p.id === target.agent ? ' current' : ''}" data-action="chat-provider" data-id="${h(p.id)}">${icon(CHAT_AGENT_ICON(p.id))}${h(p.name)}</button>`).join('')
-        || '<span class="hint">还没有可用智能体，请先到「设置 → 外部智能体」启用并登录。</span>'}
-    </div>
-    <p class="chat-guide-hint">${provider?.usable ? `已选择 ${h(provider.name)}${target.model ? ' · ' + h(chatModelLabel(target.agent, target.model)) : ''}。在下方输入消息，Enter 发送。` : '选一个可用的智能体开始。'}</p>
-    ${related}
+  const where = chatDraft.task_name
+    ? `<p class="chat-guide-task">${icon('tasks')}${h(chatDraft.task_name)}</p>`
+    : (target.cwd ? `<p class="chat-guide-task">${icon('folder')}${h(target.cwd.split('/').filter(Boolean).pop() || target.cwd)}</p>` : '');
+  const hint = !target.agent || provider?.usable ? '' : '<p class="chat-guide-hint">还没有可用的智能体：先到「设置 → 外部智能体」启用并登录。</p>';
+  return `<div class="chat-guide compact">
+    <h3>有什么可以帮你的？</h3>
+    ${where}${hint}
   </div>`;
 }
 function chatWelcomeHTML() {
-  const providers = (chatState?.providers || []).filter(p => p.usable);
-  const recent = (chatState?.sessions || []).slice(0, 5);
-  return `<div class="chat-guide">
-    <span class="chat-guide-icon">${icon('terminal')}</span>
-    <h3>会话</h3>
-    <p>选择一个智能体开一段对话，或继续左侧的历史会话。会话保存在本机，换工作区后再回来也能接着聊。</p>
-    <div class="chat-guide-chips">
-      ${providers.length ? providers.map(p => `<button type="button" class="chip" data-action="chat-provider-new" data-id="${h(p.id)}">${icon(CHAT_AGENT_ICON(p.id))}${h(p.name)}</button>`).join('')
-        : '<span class="hint">还没有可用智能体：先到「设置 → 外部智能体」确认已安装、已登录并启用。</span>'}
-    </div>
-    <div class="chat-guide-actions">${button('chat-new', '新建会话', 'plus', 'primary')}</div>
-    ${recent.length ? `<div class="chat-guide-recent"><small>最近的会话</small>${recent.map(s => `<button type="button" class="chat-guide-recent-row" data-action="chat-open" ${data(s.id)}>${icon(CHAT_AGENT_ICON(s.agent))}<span class="clip">${h(s.title || '新会话')}</span><small>${h(relativeTime(s.updated))}</small></button>`).join('')}</div>` : ''}
-    ${collectedProvidersNote()}
+  return `<div class="chat-guide compact">
+    <h3>开始聊天</h3>
+    <p class="chat-guide-hint">从左侧选一个项目或任务开始，或点「新会话」。</p>
   </div>`;
-}
-function collectedProvidersNote() {
-  const all = chatState?.providers || [];
-  const blocked = all.filter(p => !p.usable);
-  return blocked.length ? `<p class="chat-guide-hint">暂不可用：${blocked.map(p => `${h(p.name)}（${h(p.reason || '未就绪')}）`).join('；')}</p>` : '';
 }
 function chatSendButtonsHTML(running, disabled, provider) {
   return running
@@ -2815,6 +2846,15 @@ function showSessions(key = '') {
     <section class="chat-main" id="chat-main">${chatState ? chatMainHTML() : ''}</section>
   </div>`;
   if (!chatState) { loadChatState(key); return; }
+  // 首次进入或在本机工作区改了代码目录后，补扫一次本地项目树。
+  if (!(chatState.projects || []).length) {
+    post('chat-projects', {refresh: true}).then(result => {
+      if (page !== 'sessions' || !chatState) return;
+      chatState = {...chatState, projects: result.projects || []};
+      const side = $('#chat-side');
+      if (side) side.innerHTML = chatListHTML();
+    }).catch(() => {});
+  }
   if (key === 'new') {
     if (chatSession) chatSession = null;
     applyChatDefaults();
@@ -2827,7 +2867,7 @@ function showSessions(key = '') {
   }
   if (key && chatSession?.id !== key) { openChat(key); return; }
   if (!key && !chatSession && !chatNew) {
-    const first = chatVisibleSessions()[0];
+    const first = chatSessions().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
     if (first) { openChat(first.id); return; }
   }
   if (chatSession) scrollChat(true);
@@ -2841,13 +2881,14 @@ function chatMainHTML() {
 function chatHeaderHTML() {
   const session = chatSession;
   if (!session && !chatNew) {
-    return `<div class="chat-head-main"><h2>会话</h2><p>在本机智能体里直接对话</p></div>
-      <div class="chat-head-actions">${button('chat-new', '新建会话', 'plus', 'primary')}</div>`;
+    return `<div class="chat-head-main"><h2>会话</h2></div>
+      <div class="chat-head-actions">${button('chat-new', '新会话', 'plus', 'primary')}</div>`;
   }
   if (!session) {
     const target = chatDisplayAgent();
     const provider = chatProvider(target.agent);
-    const cwd = target.cwd ? `<span class="chat-meta-item clip" data-tip="${h(target.cwd)}">${icon('folder')}${h(chatDraft.task_name || target.cwd)}</span>` : '<span class="chat-meta-item">未指定工作区</span>';
+    const where = chatDraft.task_name || (target.cwd ? (target.cwd.split('/').filter(Boolean).pop() || target.cwd) : '');
+    const cwd = target.cwd ? `<span class="chat-meta-item clip" data-tip="${h(target.cwd)}">${icon('folder')}${h(where)}</span>` : '<span class="chat-meta-item">未指定工作区</span>';
     return `<div class="chat-head-main">
       <h2>新会话</h2>
       <p class="chat-meta">
@@ -2957,7 +2998,7 @@ function refreshChat(patch = {}) {
       if (suggest) renderChatSuggest();
     }
   }
-  if (!patch.side && !chatSearchOpen) {
+  if (!patch.side) {
     const side = $('#chat-side');
     if (side) side.innerHTML = chatListHTML();
   }
@@ -3145,35 +3186,42 @@ async function chatDeleteDialog(id) {
   if (page === 'sessions') showSessions();
   notice('会话已删除。');
 }
-/* 从任务进入会话：已有绑定该任务的会话就打开最新一条，否则预填工作区与任务新建会话。 */
+/* 从任务进入会话：已有绑定该任务的会话就打开最新一条，否则在任务的代码目录里按任务新建会话。 */
 async function openChatForTask(taskKey) {
   const found = (state.tasks || []).find(t => t.key === taskKey);
   if (!found) return;
   if (!chatState) {
     try { chatState = await post('chat-state'); } catch (error) { notice(error.message, true); return; }
   }
-  const existing = (chatState.sessions || []).find(s => s.task_key === taskKey);
+  const existing = (chatState.sessions || [])
+    .filter(s => s.task_key === taskKey)
+    .sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
   if (existing) {
     if (leave()) await navigate('sessions', existing.id);
     return;
   }
-  let detail = null;
-  try { detail = (await post('detail', {key: taskKey})).task; } catch (error) { detail = null; }
+  let cwd = found.local_path || '';
+  if (!cwd) {
+    try { const detail = (await post('detail', {key: taskKey})).task; cwd = detail?.local_path || detail?.profile_path || ''; } catch (error) { /* use default */ }
+  }
   if (!leave()) return;
   chatSession = null;
   chatNew = true;
   chatDraft = {text: '', images: [], agent: chatDraft.agent || '', model: chatDraft.model || '', account: chatDraft.account || '',
-    cwd: detail?.local_path || detail?.profile_path || chatDraft.cwd || knownPaths()[0] || '', mode: chatDraft.mode || 'agent',
-    task_key: taskKey, task_name: detail?.name || found.name || ''};
+    cwd: cwd || chatDraft.cwd || knownPaths()[0] || '', mode: chatDraft.mode || 'agent',
+    task_key: taskKey, task_name: found.name || taskKey};
   applyChatDefaults();
   chatPop = '';
+  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
   await navigate('sessions', 'new');
 }
-async function openChatForNew(key = '') {
+/* 新建会话：cwd 可选（从目录树的项目行或某个子项目进来），清空绑定的任务。 */
+async function openChatForNew(key = '', cwd = '') {
   if (!leave()) return;
   chatSession = null;
   chatNew = true;
   chatDraft = {...chatDraft, text: '', images: [], task_key: '', task_name: ''};
+  if (cwd) chatDraft.cwd = cwd;
   applyChatDefaults();
   chatPop = '';
   chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
@@ -3511,7 +3559,8 @@ async function finishLogin() {
 async function reloadChatProviders() {
   try {
     const fresh = await post('chat-state');
-    chatState = {...(chatState || {}), providers: fresh.providers, brief: fresh.brief, sessions: fresh.sessions};
+    chatState = {...(chatState || {}), providers: fresh.providers, brief: fresh.brief, sessions: fresh.sessions,
+      projects: (fresh.projects || []).length ? fresh.projects : (chatState?.projects || [])};
     applyChatDefaults(fresh.providers);
   } catch (error) { /* keep the previous list */ }
 }
@@ -3652,9 +3701,9 @@ function connectionsSection() {
       ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
       ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
       <section class="settings-card pad"><h2>本机 Git${mark(!c.git_root)}</h2>
-        <p class="settings-row-description">影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
+        <p class="settings-row-description">影响每日工时的 Git 提交归集。代码目录在「设置 → 本机工作区」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
         <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
-          ${button('nav','去登记目录','arrow','text',data('defaults'))}</div>
+          ${button('nav','去登记目录','arrow','text',data('settings')+' data-section="workspace"')}</div>
         <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
       <section class="settings-card pad"><h2>飞书发布</h2>
         ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
@@ -3680,6 +3729,8 @@ function aboutSection() {
     </div></section>`;
 }
 function settingsBody() {
+  if (settingsSection === 'workspace') return workspaceSection();
+  if (settingsSection === 'skills') return skillsSection();
   if (settingsSection === 'agents') return agentsSection();
   if (settingsSection === 'accounts') return accountsSection();
   if (settingsSection === 'connections') return connectionsSection();
@@ -3692,6 +3743,7 @@ function renderSettingsBody() {
   body.innerHTML = settingsBody();
   const nav = $('.settings-nav');
   if (nav) nav.outerHTML = settingsNav();
+  if (page === 'settings' && settingsSection === 'skills') cards();
 }
 async function loadAgents() {
   try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
@@ -3719,10 +3771,20 @@ async function checkAgentUpdates(b) {
 }
 function showSettings() {
   if (!settingsTitle[settingsSection]) settingsSection = 'appearance';
+  if (settingsSection === 'workspace') pending = {};
   $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
     <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
   if (settingsSection === 'agents' && !agentsState) loadAgents();
   if (settingsSection === 'accounts' && !accountsState) loadAccounts();
+  if (settingsSection === 'skills' || settingsSection === 'workspace') {
+    if (!library) {
+      readLibrary().then(() => {
+        if (page === 'settings' && (settingsSection === 'skills' || settingsSection === 'workspace')) renderSettingsBody();
+      });
+    } else if (settingsSection === 'skills') {
+      cards();
+    }
+  }
 }
 function editSkill(id) {
   const s = library.skills.find(s=>s.id===id) || {};
@@ -3739,8 +3801,9 @@ async function changeSkill(action,id) {
   const body = modal.open ? formData($('#dialog-body')) : {};
   library = await post(action,{id, version:item?.version, ...body});
   if (modal.open) closeModal(true);
-  scope = query = '';
-  showSkills();
+  skillScope = query = '';
+  renderSettingsBody();
+  cards();
   notice(action==='skills-directory'?'已切换目录，原有文件保持不变。':'Skills 仓库已更新。');
 }
 async function branches(form) {
@@ -4101,15 +4164,11 @@ async function taskAction(action,id,b) {
     }
     case 'bug-resolve': {
       const panel = $('[data-panel=bugfix]');
-      const hours = String($('[name=bug_hours]', panel)?.value || '').trim();
-      if (hours && (!/^\d+$/.test(hours) || Number(hours) < 1 || Number(hours) > 24)) throw new Error('工时需为 1–24 的整数小时。');
       await mutate('bug-resolve', {
         comment: $('[name=bug_comment]', panel)?.value || '',
         resolvedBuild: $('[name=bug_build]', panel)?.value || '',
         resolution: $('[name=bug_resolution]', panel)?.value || 'fixed',
-        hours: hours,
-        date: $('[name=bug_date]', panel)?.value || state.today,
-        work: $('[name=bug_work]', panel)?.value || '',
+        log_task: $('[name=bug_log_task]', panel)?.checked ? '1' : '0',
       });
       tab = 'bugfix';
       renderTask(true);
@@ -4249,21 +4308,16 @@ async function dispatch(b) {
     case 'chat-mode': setChatMode((chatDisplayAgent().mode || 'agent') === 'plan' ? 'agent' : 'plan'); break;
     case 'chat-context': chatContextDialog(); break;
     case 'chat-context-save': await chatContextSave(); break;
-    case 'chat-search-toggle': {
-      chatSearchOpen = !chatSearchOpen;
-      if (!chatSearchOpen) { chatSearch = ''; chatFilter = 'all'; }
+    case 'chat-folder': {
+      const path = b.dataset.path || '';
+      if (!path) break;
+      chatTreeState.set(path, b.getAttribute('aria-expanded') !== 'true');
       const side = $('#chat-side');
-      if (side) { side.innerHTML = chatListHTML(); if (chatSearchOpen) $('#chat-search')?.focus(); }
+      if (side) side.innerHTML = chatListHTML();
       break;
     }
-    case 'chat-filter-toggle': {
-      chatSearchOpen = true;
-      const side = $('#chat-side');
-      if (side) { side.innerHTML = chatListHTML(); $('#chat-search')?.focus(); }
-      break;
-    }
-    case 'chat-filter': chatFilter = ['all', 'running', 'idle'].includes(id) ? id : 'all'; { const side = $('#chat-side'); if (side) side.innerHTML = chatListHTML(); } break;
-    case 'chat-filter-reset': chatSearch = ''; chatFilter = 'all'; { const side = $('#chat-side'); if (side) side.innerHTML = chatListHTML(); } break;
+    case 'chat-new-in': await openChatForNew('new', b.dataset.path || ''); break;
+    case 'chat-task-new': await openChatForTask(id || ''); break;
     case 'chat-pop': {
       chatPop = chatPop === id ? '' : id;
       chatPopQuery = '';
@@ -4472,9 +4526,10 @@ async function dispatch(b) {
     }
     case 'settings-section':
       if (!id || !settingsTitle[id] || id === settingsSection) break;
-      if (settingsSection === 'connections' && dirty && !confirm('连接配置有未保存的修改，确认放弃并切换？')) break;
+      if (dirty && !confirm('当前设置有未保存的修改，确认放弃并切换？')) break;
       settingsSection = id;
       markDirty(false);
+      if ((settingsSection === 'skills' || settingsSection === 'workspace') && !library) { $('#content').innerHTML = loading('正在读取规范…'); await readLibrary(); }
       showSettings();
       break;
     case 'agents-refresh':
@@ -4685,12 +4740,13 @@ async function dispatch(b) {
     case 'repo-block-add': case 'repo-block-edit': case 'repo-block-cancel': case 'repo-block-pick':
     case 'repo-block-save': case 'repo-block-remove': case 'gitlab-refresh':
       await projectAction(action,id,b); break;
-    case 'skill-scope': scope=id || ''; showSkills(); break;
+    case 'skill-scope': skillScope=id || ''; renderSettingsBody(); cards(); break;
     case 'skill': editSkill(id); break;
-    case 'refresh-skills': await readLibrary(); showSkills(); break;
+    case 'refresh-skills': await readLibrary(); renderSettingsBody(); cards(); notice('规范已刷新。'); break;
     case 'directory':
+      if (!library) { await readLibrary(); renderSettingsBody(); }
       pop('Skills 仓库目录',
-        folderField('directory','所有角色共用的根目录',library.shared?library.directory:'','留空使用个人目录') +
+        folderField('directory','所有角色共用的根目录',library?.shared?library.directory:'','留空使用个人目录') +
         '<p>选择已挂载的共享文件夹或本地仓库。按角色维护各自的 SKILL.md，切换目录不会搬移文档。共享目录里的编辑会直接影响使用者。</p>',
         button('close','取消')+button('skills-directory','保存目录','check','primary'),'directory');
       break;
@@ -4716,13 +4772,16 @@ async function dispatch(b) {
       break;
     }
     case 'connections-save': {
-      const body = formData($('#settings'));
+      const form = $('#settings');
+      const body = form ? formData(form) : {};
       for (const key of ['clear_zentao','clear_gitlab']) body[key]=!!body[key];
       const result = await post('connections-save',body);
       state.connections=result.settings;
       state.setup=(await post('setup-state')).setup;
       markDirty(false);
-      showSettings();
+      shell();
+      if (page === 'settings') showSettings();
+      else if (page === 'company') showCompany();
       notice(result.message);
       break;
     }
@@ -4745,11 +4804,11 @@ async function guarded(fn, b) {
   busy=true;
   const disabled=b?.disabled;
   if (b && !b.dataset.role) { b.disabled=true; b.classList.add('is-loading'); b.setAttribute('aria-busy','true'); }
-  const form = modal.open ? $('#dialog-body') : $('#task-form') || $('#settings') || $('#defaults');
+  const form = modal.open ? $('#dialog-body') : $('#task-form') || $('#settings') || $('#workspace-form');
   try {
     if (modal.open) $('.warning',modal).textContent='';
     const result=fn();
-    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove','bug-rebind'].includes(b?.dataset.action)) {
+    if (form && document.contains(form) && !['copy','launch','tab','edit-title','resource','case','from-acceptance','side-edit','side-done','backend-repo-add','backend-repo-remove','sub-repo-add','sub-repo-remove','bug-rebind','root-add','root-remove','tool-up','tool-down','skill-scope'].includes(b?.dataset.action)) {
       form.inert=true;
     }
     await result;
@@ -4808,13 +4867,6 @@ document.addEventListener('keydown',event=>{
       if (pick && !busy) guarded(() => dispatch(pick), pick);
       return;
     }
-    return;
-  }
-  if (el.id === 'chat-search' && event.key === 'Escape') {
-    event.preventDefault();
-    chatSearchOpen = false; chatSearch = ''; chatFilter = 'all';
-    const side = $('#chat-side');
-    if (side) side.innerHTML = chatListHTML();
     return;
   }
   if (event.key!=='Enter' && event.key!==' ') return;
@@ -4877,12 +4929,6 @@ document.addEventListener('input',event=>{
     detectChatSuggest(el);
     return;
   }
-  if (el.id==='chat-search') {
-    chatSearch = el.value;
-    const list = $('.chat-side-list');
-    if (list) list.innerHTML = chatListBodyHTML();
-    return;
-  }
   if (el.id==='chat-pop-query') {
     chatPopQuery = el.value;
     const list = $('#chat-pop-list');
@@ -4901,7 +4947,7 @@ document.addEventListener('input',event=>{
       const again = $('#search');
       if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
     }
-    else cards();
+    else if (page === 'settings' && settingsSection === 'skills') cards();
     return;
   }
   if (el.id==='bug-search') {
@@ -4925,7 +4971,7 @@ document.addEventListener('input',event=>{
   // Typing into a searchable select is only a search; the form is dirty once a value is chosen.
   if (el.classList.contains('ss-input')) return;
   if (el.closest('#dialog-body')) modalDirty=true;
-  if (el.closest('#task-form, #settings, #defaults')) markDirty();
+  if (el.closest('#task-form, #settings, #workspace-form')) markDirty();
   // Typing on the first-run page clears that field's error; nothing else is touched.
   if (el.closest('#setup-form')) {
     el.classList.remove('invalid');
@@ -5029,10 +5075,13 @@ async function initialize() {
 
     // #tasks/new opens a fresh local task directly (also handy as a bookmark).
     // #tasks/<key> and #profiles/<id> deep-link into a task / a sub project (also handy as bookmarks).
-    const [destination, ...rest] = location.hash.slice(1).split('/');
+    const [raw, ...rest] = location.hash.slice(1).split('/');
+    // 旧深链兼容：#defaults / #skills 已并入设置中心，跳到对应子页。
+    const legacy = {defaults:'workspace', skills:'skills'}[raw];
+    const destination = legacy ? 'settings' : raw;
     const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' && destination !== 'competence' || isAdmin());
     const linked = rest[0] && rest[0] !== 'new' ? rest[0] : '';
-    const key = destination === 'sessions' ? linked : destination === 'profiles' ? linked : (!isAdmin() ? linked : '');
+    const key = legacy || (destination === 'sessions' ? linked : destination === 'profiles' ? linked : (!isAdmin() ? linked : ''));
     await navigate(allowed ? destination : 'home', key);
     // Deep-linked scope is applied after navigate(), which would otherwise reset it to 进行中.
     const wantedScope = new URLSearchParams(location.search).get('scope');

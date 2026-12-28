@@ -1610,6 +1610,13 @@ details.stories[open] summary { margin-bottom:12px }
 .settings-row-control { flex-shrink:0; max-width:100% }
 .settings-note { margin:12px 4px 0; font-size:12px; color:var(--text-muted) }
 .settings-form { display:flex; flex-direction:column; gap:16px }
+.settings-skills-bar { margin:4px 0 14px; align-items:center; gap:12px; flex-wrap:wrap }
+.settings-skills-bar .search { flex:1; min-width:200px }
+.settings-cards { grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px }
+.settings-cards .tile { padding:16px 18px; gap:8px }
+.settings-card .checks { margin-top:0 }
+.settings-card .tool-order li { background:var(--surface) }
+#workspace-form .grid label { overflow-wrap:anywhere }
 
 /* 分段控件 */
 .segmented { display:inline-flex; gap:2px; padding:2px; border-radius:var(--r-md); background:var(--surface-muted) }
@@ -1814,23 +1821,53 @@ button.text.is-loading::after { width:11px; height:11px }
 
 /* ========== 会话（仿 Antumi）：左侧会话列表 + 对话页 + 智能体输入框 + 模型弹层 + 登录控制台 ========== */
 .chat-host { display:flex; min-height:0; min-width:0; overflow:hidden }
-.chat-layout { display:grid; grid-template-columns:282px minmax(0,1fr); width:100%; height:100%; min-height:0; min-width:0; overflow:hidden }
+.chat-layout { display:grid; grid-template-columns:296px minmax(0,1fr); width:100%; height:100%; min-height:0; min-width:0; overflow:hidden }
 #chat-side { display:flex; min-height:0; min-width:0; overflow:hidden }
 .chat-side { flex:1; display:flex; flex-direction:column; gap:8px; min-width:0; padding:12px 10px 10px; background:color-mix(in srgb, var(--bg) 78%, transparent); border-right:1px solid var(--border) }
-.chat-side-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 4px 0 6px }
-.chat-side-head h2 { margin:0; display:flex; align-items:center; gap:6px; font-size:13px; font-weight:600; color:var(--text); letter-spacing:.01em }
-.chat-count { padding:0 6px; border-radius:999px; background:var(--surface-muted); color:var(--text-muted); font-size:11px; font-weight:500; line-height:16px }
-.chat-list-tools { display:inline-flex; align-items:center; gap:1px; flex:none }
-.chat-list-tools .mini { width:26px; min-height:26px; padding:3px }
-.chat-list-tools .mini .icon { width:15px; height:15px }
-.chat-list-tools .mini.active { background:var(--accent-bg); color:var(--accent) }
-.chat-search-row .search { display:block }
-.chat-search-row .search input { height:32px; padding:5px 10px 5px 32px; font-size:12px; background:var(--surface) }
-.chat-search-row .search .icon { top:8px; left:10px; width:14px; height:14px }
-.chat-filter-row { display:flex; align-items:center; flex-wrap:wrap; gap:4px; padding:0 2px 2px }
-.chat-side-list { flex:1; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:2px 2px 8px }
+.chat-side-head { display:flex; align-items:center; gap:6px; padding:0 2px 2px }
+.chat-new-btn { display:flex; align-items:center; gap:7px; flex:1; min-height:34px; padding:0 10px; border:1px solid var(--border); border-radius:10px; background:var(--surface); color:var(--text); font-size:13px; font-weight:500; justify-content:flex-start; box-shadow:var(--shadow) }
+.chat-new-btn:hover { border-color:var(--border-2); color:var(--text); background:var(--surface) }
+.chat-new-btn .icon { width:15px; height:15px; color:var(--text-muted) }
+.chat-side-list { flex:1; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:10px; padding:2px 0 10px }
+/* 工作目录树：项目 → 子项目 / 子模块 → 任务 → 会话 */
+.chat-tree { display:flex; flex-direction:column; gap:1px }
+.chat-tree-node { display:flex; flex-direction:column }
+.chat-proj-row { display:flex; align-items:center; gap:2px; padding-right:2px; border-radius:9px }
+.chat-proj-row:hover { background:var(--surface-muted) }
+.chat-proj-toggle { display:flex; align-items:center; gap:6px; flex:1; min-width:0; min-height:32px; padding:2px 4px 2px 2px; border:0; border-radius:9px; background:transparent; color:var(--text); font-size:13px; font-weight:600; text-align:left; justify-content:flex-start; white-space:normal }
+.chat-proj-toggle:hover { background:transparent; color:var(--text); border-color:transparent }
+.chat-proj-caret { display:inline-flex; align-items:center; justify-content:center; flex:none; width:14px; height:14px; color:var(--text-3) }
+.chat-proj-caret .icon { width:12px; height:12px; transition:transform var(--t-fast) }
+.chat-proj-toggle[aria-expanded='true'] .chat-proj-caret .icon { transform:rotate(90deg) }
+.chat-proj-toggle > .icon { flex:none; width:15px; height:15px; color:var(--text-muted) }
+.chat-proj-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.chat-proj-branch { flex:0 1 auto; min-width:0; max-width:72px; margin-left:2px; font-size:11px; font-weight:500; color:var(--text-3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:ui-monospace,SFMono-Regular,Menlo,monospace }
+.chat-proj-add { flex:none; width:24px; min-height:24px; height:24px; padding:4px; opacity:0; border-radius:7px; transition:opacity var(--t-fast) }
+.chat-proj-row:hover .chat-proj-add, .chat-proj-add:focus-visible { opacity:1 }
+.chat-proj-add .icon { width:13px; height:13px }
+.chat-tree-children { display:flex; flex-direction:column; gap:1px; margin-left:10px; padding-left:7px; border-left:1px solid var(--border) }
+.chat-tree-children[hidden] { display:none }
+.chat-task-group { display:flex; flex-direction:column; gap:1px }
+.chat-task { display:flex; align-items:center; gap:6px; width:100%; min-height:28px; padding:3px 8px; border:0; border-radius:8px; background:transparent; color:var(--text); font-size:12.5px; font-weight:500; text-align:left; justify-content:flex-start; white-space:normal; flex:none }
+.chat-task:hover { background:var(--surface-muted); color:var(--text); border-color:transparent }
+.chat-task .icon { width:13px; height:13px; flex:none; color:var(--text-3) }
+.chat-task > span { flex:1; min-width:0 }
+.chat-task-group .chat-leaf { margin-left:14px }
+/* 叶子项目整行也是可点击的按钮（新建会话），鼠标悬停时与普通项目行一致。 */
+.chat-tree-node.leaf .chat-proj-toggle { font-weight:600 }
+.chat-tree-node.leaf .chat-proj-caret { visibility:hidden }
+/* .chat-item 的基础样式在后面声明，这里用更高的选择器优先级覆盖目录树里的会话行。 */
+.chat-item.chat-leaf { align-items:center; gap:6px; padding:5px 8px; border-radius:8px; border:1px solid transparent }
+.chat-item.chat-leaf .chat-item-main { gap:0 }
+.chat-item.chat-leaf .chat-item-title { font-size:12.5px; font-weight:400; line-height:1.45 }
+.chat-item.chat-leaf.selected .chat-item-title { font-weight:600 }
+.chat-item.chat-leaf .chat-item-state { flex:none; padding:0 }
+.chat-item.chat-leaf .chat-item-state i { width:6px; height:6px }
+.chat-tree-empty { display:flex; flex-direction:column; gap:6px; padding:12px 6px; font-size:12px; color:var(--text-muted) }
+.chat-tree-empty p { margin:0 }
+.chat-tree-empty button { align-self:flex-start }
 .chat-group { display:flex; flex-direction:column; gap:2px }
-.chat-group-title { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px 4px; color:var(--text-3); font-size:11px; font-weight:600; letter-spacing:.04em }
+.chat-group-title { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 8px 2px; color:var(--text-3); font-size:11px; font-weight:600; letter-spacing:.04em }
 .chat-group-title b { font-weight:500; font-size:11px; color:var(--text-3) }
 .chat-item { display:flex; align-items:flex-start; gap:9px; width:100%; min-height:0; padding:8px 9px; border:1px solid transparent; border-radius:10px; background:transparent; color:var(--text); text-align:left; white-space:normal; justify-content:flex-start; flex:none }
 .chat-item:hover { background:var(--surface-muted); border-color:transparent; color:var(--text) }
@@ -1900,6 +1937,10 @@ button.text.is-loading::after { width:11px; height:11px }
 @keyframes chat-blink { to { visibility:hidden } }
 .chat-msg.pending .chat-bubble.agent { color:var(--text) }
 .chat-guide { display:flex; flex-direction:column; align-items:center; gap:10px; max-width:560px; margin:clamp(18px, 6vh, 64px) auto 0; padding:0 8px; text-align:center }
+.chat-guide.compact { gap:8px; margin-top:clamp(28px, 16vh, 140px) }
+.chat-guide.compact h3 { margin:0; font-size:22px; font-weight:600; letter-spacing:-.3px; color:var(--text) }
+.chat-guide.compact .chat-guide-task { margin-top:2px }
+.chat-guide.compact .chat-guide-actions { margin-top:10px }
 .chat-guide-icon { display:grid; place-items:center; width:46px; height:46px; border-radius:14px; background:var(--surface); border:1px solid var(--border); color:var(--accent); box-shadow:var(--shadow) }
 .chat-guide-icon .icon { width:22px; height:22px }
 .chat-guide h3 { margin:2px 0 0; font-size:17px; font-weight:600; color:var(--text) }

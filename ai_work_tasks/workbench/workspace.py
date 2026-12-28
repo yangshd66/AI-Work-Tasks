@@ -15,7 +15,7 @@ from ai_work_tasks.core.project_settings import (PROFILE, STORY, REPO, BACKEND, 
                                code_task, sides_of, side_repos, normalize_repositories, profile_missing,
                                inherited_snapshot)
 from ai_work_tasks.core.workspace_labels import LABEL_NAMES, LABEL_RULES
-from ai_work_tasks.integrations.zentao_tasks import bug_id, work_hours_text, ZenTaoError, Rejected as BugRejected
+from ai_work_tasks.integrations.zentao_tasks import bug_id, ZenTaoError, Rejected as BugRejected
 
 ROLES = tuple(ai.INSTRUCTIONS)
 # Which roles a product offers. ``tasks`` is the personal workbench; ``manage`` is the admin console.
@@ -36,7 +36,7 @@ BUG_STEP_HINTS = {
     'triage': '阅读 Bug 复现步骤，定位相关代码并说明根因。只读分析，不改代码。',
     'fix': '按根因做最小修复，不顺手重构无关代码。运行本地检查并记录结果。',
     'commit': '把本步修复的改动提交到当前分支，提交信息带 Bug 编号。',
-    'resolve': '把根因、改动和验证步骤写回禅道 Bug 备注并标记为已解决。',
+    'resolve': '把根因、改动和验证步骤写回禅道 Bug 备注并标记为已解决；勾选记录日志时同时写入禅道任务备注。',
 }
 # Steps the local AI performs; the others are done by this program.
 BUG_AI_STEPS = ('triage', 'fix')
@@ -208,6 +208,28 @@ def history(work, role, text):
     del records[150:]
 
 
+def flag(value, default=True):
+    """Checkbox-style boolean: missing means the default, explicit falsy strings mean off."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ('', '0', 'false', 'off', 'no')
+
+
+BUG_RESOLUTION = {'fixed': '已解决', 'notrepro': '无法重现', 'duplicate': '重复 Bug', 'external': '外部原因'}
+
+
+def task_note(bug, text, resolution='fixed', build='trunk', commits=()):
+    """The record appended to the bound ZenTao task after a Bug is resolved (still active)."""
+    lines = [f'【Bug #{bug} 修复记录】{BUG_RESOLUTION.get(resolution, resolution)}', text.strip()]
+    if build and build != 'trunk':
+        lines.append('解决版本：' + build)
+    if commits:
+        lines.append('提交：' + '、'.join(commits))
+    return '\n'.join(line for line in lines if line)[:6000]
+
+
 def usage_summary(data, today):
     """Work-hour totals for the status bar: today / this week / this month (written + drafts)."""
     day = date.fromisoformat(today)
@@ -331,6 +353,7 @@ class Workspace:
         item = dict(key=key, id=task['id'], week=week, task_week=week or work.get('task_week', ''),
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
+                    local_path=config.get('local_path', ''), repo_name=config.get('repo_name', ''),
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
                     status=task.get('status', ''), stage=work.get('stage', 'dev'), labels=work.get('labels', []),
                     bug=(work.get('bugfix') or {}).get('bug', ''),
@@ -745,8 +768,9 @@ class Workspace:
         progress['step'] = 'resolve'
         return f'已提交改动 {message}，提交信息：fix(bug #{progress["bug"]}): {title}'
 
-    def bug_resolve(self, work, progress, body):
-        """Write the handling record back to the ZenTao Bug, mark it resolved, and optionally log hours."""
+    def bug_resolve(self, work, progress, body, task=None):
+        """Write the handling record back to the ZenTao Bug, mark it resolved, and optionally
+        append the same record as a note on the bound ZenTao task."""
         commits = [r['commit'] for r in progress['records'] if r.get('commit')]
         comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
         if not comment and not commits:
@@ -754,46 +778,39 @@ class Workspace:
         text = comment or '已修复并提交。'
         if commits:
             text += '\n\n提交：' + '、'.join(commits)
-        row = {'resolution': body.get('resolution') or 'fixed',
-               'resolvedBuild': clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk',
+        resolution = body.get('resolution') or 'fixed'
+        build = clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk'
+        row = {'resolution': resolution, 'resolvedBuild': build,
                'assignedTo': clean(body.get('assignedTo', ''), 64, '指派人过长。'),
                'comment': text}
-        hours = 0
-        raw = body.get('hours', '')
-        if str(raw).strip() != '' and raw not in (None, 0, '0'):
-            try:
-                hours = int(raw)
-            except (TypeError, ValueError) as error:
-                raise ValueError('请填写整数工时。') from error
-            if hours < 1 or hours > 24:
-                raise ValueError('Bug 工时需在 1–24 小时之间。')
-        day = str(body.get('date') or now().date().isoformat())[:10]
-        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
-            raise ValueError('请检查工作日期。')
-        if day > now().date().isoformat():
-            raise ValueError('工作日期不能晚于今天。')
+        log_task = flag(body.get('log_task'), True)
+        task_id = str((task or {}).get('id') or '')
+        warning = ''
         try:
             api = connections.ZenTao(self.root)
-            form = api.bug_worklog_form(progress['bug']) if hours else None
             api.bug_resolve(progress['bug'], row)
-            if hours:
-                api.bug_record(form, progress['bug'], day, hours,
-                               clean(body.get('work', ''), 600, '工作内容过长。')
-                               or f'修复 Bug #{progress["bug"]}：{text.splitlines()[0][:120]}')
-                self._queue_bug_hours(progress['bug'], day, hours)
+            if log_task:
+                if re.fullmatch(r'[1-9]\d{0,9}', task_id):
+                    try:
+                        api.task_comment(task_id, task_note(progress['bug'], comment or text,
+                                                            resolution, build, commits))
+                    except ZenTaoError as error:
+                        warning = f' Bug 已解决，但任务 #{task_id} 备注未写入：{error}'
+                else:
+                    warning = ' 当前任务不是禅道任务，未写入任务备注。'
         except BugRejected as error:
             raise ValueError(str(error)) from error
         except ZenTaoError as error:
             raise ValueError(str(error)) from error
         record = {'step': 'resolve', 'time': now().isoformat(timespec='seconds'), 'comment': text}
-        if hours:
-            record['hours'] = hours
-            record['date'] = day
         progress['records'].append(record)
         progress['step'] = 'done'
+        wrote = log_task and re.fullmatch(r'[1-9]\d{0,9}', task_id) and not warning
         history(work, 'dev', f'已回写禅道 Bug #{progress["bug"]} 并标记为已解决。'
-                + (f' 已记工时 {hours} 小时。' if hours else ''))
-        return f'已回写禅道 Bug #{progress["bug"]}。' + (f' 已记工时 {hours} 小时。' if hours else '')
+                + (f' 已把处理记录写入禅道任务 #{task_id} 备注。' if wrote else ''))
+        message = f'已回写禅道 Bug #{progress["bug"]}。' + (
+            f' 已把处理记录写入禅道任务 #{task_id} 备注。' if wrote else '')
+        return message + (warning if warning else '')
 
     def run(self, name, work, item, role, body):
         if role == 'dev':
@@ -1064,14 +1081,57 @@ class Workspace:
             profiles[ident] = dict(old, stories=stories, revision=serial())
         return {'id': ident}
 
+    def bug_bound(self, local, data):
+        """Which task each Bug is bound to: local tasks first, then this week's ZenTao tasks."""
+        bound = {}
+        for week, bucket in sorted(data.items()):
+            for key, task in bucket['tasks'].items():
+                bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
+                if bug and task.get('active', True):
+                    bound[bug] = {'key': 'zt-' + key, 'task_id': key, 'name': task.get('name', ''),
+                                  'week': week, 'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
+        for key, task in local['tasks'].items():
+            bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
+            if bug:
+                bound[bug] = {'key': key, 'task_id': '', 'name': task.get('name', ''), 'week': '',
+                              'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
+        return bound
+
+    def bug_candidates(self, local, data, api):
+        """Tasks a Bug can be bound to: local 修 Bug tasks plus unfinished tasks assigned in ZenTao."""
+        found, seen = [], set()
+        for ident, (week, task) in self.records(local, data).items():
+            work = task.get('workspace') or {}
+            if work.get('archived') or 'bug' not in (work.get('labels') or []):
+                continue
+            found.append({'key': ident, 'name': task.get('name', ''),
+                          'source': 'zentao' if ident.startswith('zt-') else 'local',
+                          'status': task.get('status', ''), 'project': task.get('project', ''),
+                          'deadline': task.get('deadline', ''),
+                          'bug': (work.get('bugfix') or {}).get('bug', '')})
+            seen.add(ident)
+        try:
+            remote = api.assigned()
+        except ZenTaoError:
+            remote = []
+        for row in remote:
+            ident = 'zt-' + row['id']
+            if ident in seen or row.get('status') in ('done', 'closed', 'cancel'):
+                continue
+            found.append({'key': ident, 'name': row.get('name', ''), 'source': 'zentao', 'remote': True,
+                          'status': row.get('status', ''), 'project': row.get('project', ''),
+                          'deadline': row.get('deadline', ''), 'bug': ''})
+        return found
+
     def bug_action(self, name, body):
-        """Bug page: read assigned Bugs and run「绑定任务 → 解决 → 记工时」without holding the store lock
+        """Bug page: read assigned Bugs and run「绑定任务 → 解决」without holding the store lock
         while talking to ZenTao.
 
-        ``bugs-state`` lists the Bugs assigned to the signed-in account. ``bug-bind-task`` creates a
-        修 Bug task (or reuses one already bound to that Bug) and reads the Bug into it. 
-        ``bug-resolve-hours`` marks the Bug resolved in ZenTao; when hours are given the same call
-        also writes the effort row (one path), then shows up in this week's work-hour draft.
+        ``bugs-state`` lists the Bugs assigned to the signed-in account and the tasks they can be
+        bound to (local 修 Bug tasks + unfinished ZenTao tasks). ``bug-bind-task`` creates a 修 Bug
+        task, imports a remote ZenTao task, or reuses a task already bound to that Bug.
+        ``bug-resolve-quick`` marks the Bug resolved in ZenTao; when「记录日志到任务」is ticked
+        (default) the handling record is also appended as a note on the bound ZenTao task.
         """
         local = self.read()
         role = local['role']
@@ -1085,22 +1145,12 @@ class Workspace:
                 rows = api.bugs()
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
-            bound = {}
             data = self.store.read()
-            for week, bucket in sorted(data.items()):
-                for key, task in bucket['tasks'].items():
-                    bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
-                    if bug and task.get('active', True):
-                        bound[bug] = {'key': 'zt-' + key, 'name': task.get('name', ''),
-                                      'week': week, 'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
-            for key, task in local['tasks'].items():
-                bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
-                if bug:
-                    bound[bug] = {'key': key, 'name': task.get('name', ''), 'week': '',
-                                  'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
+            bound = self.bug_bound(local, data)
             for row in rows:
                 row['bound'] = bound.get(row['id']) or {}
-            return {'bugs': rows, 'account': local.get('zentao_account') or connections.settings(self.root).get('zentao_account', ''),
+            return {'bugs': rows, 'tasks': self.bug_candidates(local, data, api),
+                    'account': local.get('zentao_account') or connections.settings(self.root).get('zentao_account', ''),
                     'base': connections.settings(self.root).get('zentao_url', '')}
         if name == 'bug-open':
             key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
@@ -1112,13 +1162,32 @@ class Workspace:
             key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
             task_key = str(body.get('key') or '').strip()
             if task_key:
+                # A remote ZenTao task that is not in this week's store yet is imported first.
+                if task_key not in self.records(local, self.store.read()):
+                    remote = task_key[3:] if task_key.startswith('zt-') else ''
+                    if not re.fullmatch(r'[1-9]\d{0,9}', remote):
+                        raise ValueError('任务已移出工作台，请刷新。')
+                    day = now().date()
+                    try:
+                        api = connections.ZenTao(self.root)
+                        with self.store.lock():
+                            data = self.store.read()
+                            week = self.store.week(data, day)
+                            self.store.sync(api, week, day, remote, data=data)
+                            week['tasks'][remote]['active'] = True
+                            self.store.write(data)
+                    except ZenTaoError as error:
+                        raise ValueError(str(error)) from error
                 with self.store.lock():
                     current = self.read()
                     data = self.store.read()
                     week, task = self.record(current, data, task_key)
                     work = task.setdefault('workspace', {})
                     if 'bug' not in (work.get('labels') or []):
-                        raise ValueError('只有「修 Bug」标签的任务才能关联禅道 Bug。')
+                        if not task_key.startswith('zt-'):
+                            raise ValueError('只有「修 Bug」标签的任务才能关联禅道 Bug。')
+                        # A ZenTao task bound from the Bug page becomes a 修 Bug task.
+                        work['labels'] = [x for x in (work.get('labels') or []) if x == 'optimize'] + ['bug']
                     progress = self.bugfix(work)
                     if progress.get('bug') and progress['bug'] != key:
                         raise ValueError(f'该任务已关联 Bug #{progress["bug"]}，请换一个任务或先更换 Bug。')
@@ -1148,63 +1217,40 @@ class Workspace:
                     item = self.view(current, data, task_key, week, task)
             return {'key': task_key, 'task': item, 'bug': detail,
                     'message': f'已绑定到任务「{item["name"]}」。'}
-        if name == 'bug-resolve-hours':
+        if name == 'bug-resolve-quick':
             key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
             comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
             if not comment.strip():
                 raise ValueError('请填写处理记录（根因、改动或验证）后再回写禅道。')
-            row = {'resolution': body.get('resolution') or 'fixed',
-                   'resolvedBuild': clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk',
+            resolution = body.get('resolution') or 'fixed'
+            build = clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk'
+            row = {'resolution': resolution, 'resolvedBuild': build,
                    'assignedTo': clean(body.get('assignedTo', ''), 64, '指派人过长。'),
                    'comment': comment}
-            hours_raw = body.get('hours', '')
-            hours = 0
-            if str(hours_raw).strip() != '' and hours_raw not in (None, 0, '0'):
-                try:
-                    hours = int(hours_raw)
-                except (TypeError, ValueError) as error:
-                    raise ValueError('请填写整数工时。') from error
-                if hours < 1 or hours > 24:
-                    raise ValueError('Bug 工时需在 1–24 小时之间。')
-            day = str(body.get('date') or now().date().isoformat())[:10]
-            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
-                raise ValueError('请检查工作日期。')
-            if day > now().date().isoformat():
-                raise ValueError('工作日期不能晚于今天。')
+            log_task = flag(body.get('log_task'), True)
+            bound = self.bug_bound(local, self.store.read()).get(key) or {}
+            task_id = str(bound.get('task_id') or '')
+            warning = ''
             try:
                 api = connections.ZenTao(self.root)
-                # Record the effort first: if the resolve itself is rejected the hour row is still a
-                # valid Bug effort, and when hours are omitted nothing is written before resolving.
-                form = None
-                if hours:
-                    form = api.bug_worklog_form(key)
                 api.bug_resolve(key, row)
                 message = f'已回写禅道 Bug #{key} 并标记为已解决。'
-                if hours:
-                    api.bug_record(form, key, day, hours, clean(body.get('work', ''), 600, '工作内容过长。')
-                                   or f'修复 Bug #{key}：{comment.splitlines()[0][:120]}')
-                    message += f' 已记工时 {hours} 小时。'
-                    self._queue_bug_hours(key, day, hours)
+                if log_task:
+                    if re.fullmatch(r'[1-9]\d{0,9}', task_id):
+                        try:
+                            api.task_comment(task_id, task_note(key, comment, resolution, build))
+                            message += f' 已把处理记录写入禅道任务 #{task_id} 备注。'
+                        except ZenTaoError as error:
+                            warning = f' Bug 已解决，但任务 #{task_id} 备注未写入：{error}'
+                    elif bound:
+                        warning = ' 当前 Bug 绑定的不是禅道任务，未写入任务备注。'
+                    else:
+                        warning = ' 当前 Bug 未绑定禅道任务，未写入任务备注。'
             except BugRejected as error:
                 raise ValueError(str(error)) from error
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
-            return {'message': message}
-
-    def _queue_bug_hours(self, key, day, hours):
-        """Record a Bug's written hours in this week's log so the today work-hour dialog shows them."""
-        monday_text = monday(date.fromisoformat(day)).isoformat()
-        with self.store.lock():
-            data = self.store.read()
-            week = data.get(monday_text) or {'tasks': {}, 'days': {}, 'logs': {}}
-            week.setdefault('logs', {})
-            ident = f'bug-{key}-{day}'
-            if ident in week['logs']:
-                return
-            week['logs'][ident] = {'id': ident, 'task_id': f'bug-{key}', 'date': day,
-                                   'hours': hours, 'remaining': 0, 'work': f'修复禅道 Bug #{key}'}
-            data[monday_text] = week
-            self.store.write(data)
+            return {'message': message + warning}
 
     def action(self, name, body, *, staged=None):
         setup = self.setup()
@@ -1267,7 +1313,7 @@ class Workspace:
             return accounts.action(self.root, name, body)
         if name.startswith('chat-') or name.startswith('agent-login-'):
             return chat.action(self.root, name, body)
-        if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-hours'):
+        if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-quick'):
             return self.bug_action(name, body)
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
@@ -1360,7 +1406,7 @@ class Workspace:
                     result['message'] = self.bug_accept(work, item, body)
                 else:
                     progress = self.bugfix(work)
-                    result['message'] = self.bug_resolve(work, progress, body)
+                    result['message'] = self.bug_resolve(work, progress, body, task)
             elif name == 'attachment-add' and staged:
                 file, pending = staged
                 with self.store.materials.install(task['id'], file, pending):

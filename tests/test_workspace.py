@@ -66,6 +66,11 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         if self.path.startswith('/effort-createForObject-bug-'):
             self.server.bug_efforts.append({k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()})
             return self.reply({'result': 'success'})
+        if self.path.startswith('/action-comment-task-'):
+            self.server.task_comments.append((self.path, {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}))
+            if getattr(self.server, 'comment_fail', False):
+                return self.reply({'result': 'fail', 'message': '没有权限操作该任务'})
+            return self.reply({'status': 'success', 'closeModal': True})
         self.reply({'result': 'fail'})
 
     def do_GET(self):
@@ -78,6 +83,8 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             return self.reply("<form id='dataform' method='post'>"
                               "<select name='module'><option value='0'>/</option><option value='4135'>/统一监控</option></select>"
                               "<input name='name'><select name='type'></select></form>")
+        if self.path.startswith('/action-comment-task-'):
+            return self.reply("<form method='post'><input name='uid' value='editor-uid'></form>")
         if self.path == '/bug-resolve-77.html?onlybody=yes':
             return self.reply("<form id='dataform' method='post'><select name='resolution'></select>"
                               "<textarea name='comment'></textarea></form>")
@@ -103,7 +110,8 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                         actions=[dict(actor='bob', action='opened', date='2026-12-20 10:00:00', comment='')])
         elif self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
-                               dict(task, id=20, deadline='2020-01-01')], pager={'pageTotal': 1})
+                               dict(task, id=20, deadline='2020-01-01'),
+                               dict(task, id=21, status='closed')], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
             data = dict(task=task, project=dict(id=1, name='项目'),
                         story=dict(title='需求标题', spec='<p>需求正文</p>', verify='<p>通过条件</p>'))
@@ -1522,13 +1530,15 @@ sys.exit(1)
             with self.assertRaisesRegex(ValueError, '登录流程未在运行'):
                 self.call('agent-login-input', id='codex', text='late')
 
-    def test_bug_page_reads_binds_and_resolves_with_hours(self):
-        """Bug page: list assigned Bugs, bind to a 修 Bug task, resolve and log hours in one path."""
+    def test_bug_page_candidates_bind_remote_and_note_task(self):
+        """Bug page: bind candidates (local 修 Bug + remote unfinished), resolve without hours,
+        and append the handling record as a note on the bound ZenTao task (opt-out by default on)."""
         from ai_work_tasks.runtime import atomic, json_text
         task = self.create(labels=['bug'], tool='cli')
         with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
              patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
-            fixture.posts, fixture.title, fixture.created, fixture.resolved, fixture.bug_efforts = [], '上游标题', [], [], []
+            fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '上游标题', [], []
+            fixture.bug_efforts, fixture.task_comments, fixture.comment_fail = [], [], False
             address = 'http://127.0.0.1:' + str(fixture.server_port)
             self.unconfigured()
             self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
@@ -1536,35 +1546,81 @@ sys.exit(1)
             listing = self.call('bugs-state')
             self.assertEqual([b['id'] for b in listing['bugs']], ['77'])
             self.assertEqual(listing['bugs'][0]['opened_by'], '鲍勃')
+            # Candidates: the local 修 Bug task + remote unfinished tasks assigned to alice (18, 20).
+            # 19 belongs to bob and 21 is closed, so both are left out.
+            options = {row['key']: row for row in listing['tasks']}
+            self.assertEqual(options[task['key']]['source'], 'local')
+            self.assertIn('zt-18', options)
+            self.assertTrue(options['zt-18']['remote'])
+            self.assertIn('zt-20', options)
+            self.assertNotIn('zt-19', options)
+            self.assertNotIn('zt-21', options)
             opened = self.call('bug-open', id='77')['bug']
             self.assertEqual(opened['title'], '登录后白屏')
-            # Bind to the existing 修 Bug task.
-            bound = self.call('bug-bind-task', id='77', key=task['key'])
+            # Bind to the remote ZenTao task: it is imported into this week and becomes a 修 Bug task.
+            bound = self.call('bug-bind-task', id='77', key='zt-18')
             self.assertEqual(bound['task']['bugfix']['bug'], '77')
-            self.assertTrue(bound['task']['name'].startswith('修复 Bug #77'))
-            # Creating a new task from the Bug page makes a 修 Bug task bound to it.
-            created = self.call('bug-bind-task', id='77')
-            self.assertIn('bug', created['task']['labels'])
-            self.assertEqual(created['task']['bugfix']['bug'], '77')
-            # Resolve with hours: resolve posted, Bug effort posted without any left field, log queued.
-            result = self.call('bug-resolve-hours', id='77', comment='根因：token 过期未跳转。\n验证：已复测。',
-                               resolvedBuild='2.3.1', hours=2, date=state_today(), work='修复登录后白屏')
-            self.assertIn('已记工时 2 小时', result['message'])
+            self.assertIn('bug', bound['task']['labels'])
+            state = self.ws.state()
+            self.assertIn('zt-18', {t['key'] for t in state['tasks']})
+            self.assertEqual(listing['bugs'][0]['bound'], {})
+            rebound = self.call('bugs-state')
+            self.assertEqual(rebound['bugs'][0]['bound']['key'], 'zt-18')
+            self.assertEqual(rebound['bugs'][0]['bound']['task_id'], '18')
+            # Resolve without hours: Bug resolve posted, no effort posted, note written by default.
+            result = self.call('bug-resolve-quick', id='77', comment='根因：token 过期未跳转。\n验证：已复测。',
+                               resolvedBuild='2.3.1')
+            self.assertIn('已回写禅道 Bug #77', result['message'])
+            self.assertIn('已把处理记录写入禅道任务 #18 备注', result['message'])
             sent = fixture.resolved[-1]
             self.assertEqual((sent['resolution'], sent['resolvedBuild']), ('fixed', '2.3.1'))
-            effort = fixture.bug_efforts[-1]
-            self.assertEqual(effort.get('objectType[1]'), 'bug')
-            self.assertEqual(effort.get('objectID[1]'), '77')
-            self.assertEqual(effort.get('consumed[1]'), '2')
-            self.assertNotIn('left[1]', effort)
-            self.assertIn('修复登录后白屏', effort.get('work[1]', ''))
-            # Rejected inputs: missing comment, out-of-range hours, future date.
+            self.assertEqual(fixture.bug_efforts, [])
+            path, note = fixture.task_comments[-1]
+            self.assertEqual(path, '/action-comment-task-18.html?onlybody=yes')
+            self.assertEqual(note['uid'], 'editor-uid')
+            self.assertEqual(note['comment'], note['actioncomment'])
+            self.assertIn('【Bug #77 修复记录】已解决', note['comment'])
+            self.assertIn('根因：token 过期未跳转。', note['comment'])
+            self.assertIn('解决版本：2.3.1', note['comment'])
+            # Unticking the checkbox skips the task note.
+            before = len(fixture.task_comments)
+            off = self.call('bug-resolve-quick', id='77', comment='不再写任务备注', log_task='0')
+            self.assertNotIn('备注', off['message'])
+            self.assertEqual(len(fixture.task_comments), before)
+            # A failed note keeps the Bug resolved but warns about the note.
+            fixture.comment_fail = True
+            failed = self.call('bug-resolve-quick', id='77', comment='任务备注会失败')
+            self.assertIn('已回写禅道 Bug #77', failed['message'])
+            self.assertIn('任务 #18 备注未写入', failed['message'])
+            fixture.comment_fail = False
+            # Missing handling record is rejected before talking to ZenTao; no hours or date checks.
             with self.assertRaisesRegex(ValueError, '处理记录'):
-                self.call('bug-resolve-hours', id='77', comment=' ')
-            with self.assertRaisesRegex(ValueError, '1–24'):
-                self.call('bug-resolve-hours', id='77', comment='x', hours=99)
-            with self.assertRaisesRegex(ValueError, '不能晚于今天'):
-                self.call('bug-resolve-hours', id='77', comment='x', date='2999-01-01')
+                self.call('bug-resolve-quick', id='77', comment=' ')
+            with self.assertRaisesRegex(ValueError, '处理记录'):
+                self.call('bug-resolve-quick', id='77', comment='   ', hours=99, date='2999-01-01')
+            # Binding only a local task: resolving warns that no ZenTao task note was written.
+            local = self.call('bug-bind-task', id='77', key=task['key'])
+            self.assertIn('已绑定到任务', local['message'])
+            local_done = self.call('bug-resolve-quick', id='77', comment='本地任务不写备注')
+            self.assertIn('不是禅道任务', local_done['message'])
+            # Creating a new task from the Bug page makes a 修 Bug task bound to it.
+            created = self.call('bug-bind-task', id='77')
+            self.assertEqual(created['task']['bugfix']['bug'], '77')
+            self.assertEqual(created['task']['labels'], ['bug'])
+            self.assertEqual(created['key'][:6], 'local-')
+            # Unbinding every task leaves the warning that no task is bound.
+            from ai_work_tasks.runtime import atomic as _atomic, json_text as _json_text
+            local_data = self.ws.read()
+            for item in local_data['tasks'].values():
+                item.get('workspace', {}).pop('bugfix', None)
+            _atomic(self.root / 'workspace.json', _json_text(local_data))
+            week = self.ws.store.read()
+            for bucket in week.values():
+                for item in bucket.get('tasks', {}).values():
+                    item.get('workspace', {}).pop('bugfix', None)
+            self.ws.store.write(week)
+            unbind = self.call('bug-resolve-quick', id='77', comment='未绑定也要提示')
+            self.assertIn('未绑定禅道任务', unbind['message'])
 
     def test_admin_workflow_reads_zentao_product_tree(self):
         """The admin console walks ZenTao's own hierarchy: product → executions → task lanes."""

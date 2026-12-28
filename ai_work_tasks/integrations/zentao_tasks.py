@@ -602,6 +602,33 @@ class ZenTao:
                 return list(found.values())
         raise ZenTaoError('禅道返回的 Bug 页数过多，请稍后再试。')
 
+    def task_comment(self, key, text):
+        """Append a note to a ZenTao task's history (the note box on the task page).
+
+        The page form carries the editor's ``uid``; older builds ignore it. Both the JSON
+        endpoints and the page form answer a successful comment with HTML or a result JSON.
+        """
+        referer = f'/task-view-{key}.html'
+        path = f'/action-comment-task-{key}.html?onlybody=yes'
+        form = self.request(path, referer=referer)
+        uid = re.search(r'''name=['"]uid['"][^>]*value=['"]([^'"]*)''', form) \
+            or re.search(r'''\buid\s*[:=]\s*['"]([^'"]*)''', form)
+        # Newer builds read ``actioncomment``, older ones ``comment``; sending both keeps either working.
+        payload = {'comment': text, 'actioncomment': text, 'uid': uid[1] if uid else ''}
+        result = self.request(path, payload, referer=referer, ajax=True)
+        body = result.lstrip()
+        if body.startswith('{'):
+            try:
+                reply = self.json(result)
+            except ZenTaoError:
+                reply = {}
+            if reply.get('result') in ('fail', 'error') or reply.get('status') == 'fail':
+                raise Rejected(reply.get('message') or str(reply.get('locate') or '')
+                               or f'禅道拒绝了任务 #{key} 的备注写入。')
+        elif re.search(r'js::error|alert\s*\(', result):
+            message = re.search(r'''(?:js::error|alert)\s*\(\s*['"]([^'"]+)''', result)
+            raise Rejected(message[1] if message else f'禅道拒绝了任务 #{key} 的备注写入。')
+
     def bug_worklog_form(self, key):
         """Confirm the Bug's effort form exists and return (post target, referer)."""
         referer = f'/bug-view-{key}.html'

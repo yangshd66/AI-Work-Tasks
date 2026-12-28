@@ -1093,6 +1093,130 @@ def login_input(agent, text):
     return public()
 
 
+# --------------------------------------------------------------------------------------------
+# Local project tree for the session sidebar: the registered code roots, the Git repositories
+# and sub-modules inside them (one level for sub-modules, so nested checkouts do not repeat),
+# plus the sessions stored under each folder.
+# --------------------------------------------------------------------------------------------
+PROJECT_CACHE = {}
+PROJECT_TTL = 15
+PROJECT_SKIP = {'.git', 'node_modules', '.idea', '.vscode', '.DS_Store', 'dist', 'build', '__pycache__'}
+
+
+def _git_dir(folder):
+    """The ``.git`` folder of a checkout (worktrees and sub-modules store a file pointing at it)."""
+    entry = Path(folder) / '.git'
+    if entry.is_dir():
+        return entry
+    if entry.is_file():
+        try:
+            line = entry.read_text(encoding='utf-8', errors='replace').strip()
+            if line.startswith('gitdir:'):
+                target = (Path(folder) / line.split(':', 1)[1].strip()).resolve()
+                if target.is_dir():
+                    return target
+        except OSError:
+            pass
+    return None
+
+
+def _git_branch(folder, marker):
+    try:
+        head = (marker / 'HEAD').read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return ''
+    if not head.startswith('ref:'):
+        return head[:12]
+    ref = head.split(':', 1)[1].strip()
+    name = ref.removeprefix('refs/heads/')
+    if name.startswith('refs/'):
+        name = name.rsplit('/', 1)[-1]
+    return name[:80]
+
+
+def _submodules(folder):
+    """Sub-module paths declared in ``.gitmodules`` that are checked out on disk."""
+    config = Path(folder) / '.gitmodules'
+    if not config.is_file():
+        return []
+    found = []
+    try:
+        text = config.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return []
+    for line in text.splitlines():
+        match = re.match(r'\s*path\s*=\s*(.+?)\s*$', line)
+        if not match:
+            continue
+        child = (Path(folder) / match[1]).resolve()
+        if child.is_dir() and _git_dir(child):
+            found.append(child)
+    return found
+
+
+def _checkout(folder, root, parent=''):
+    marker = _git_dir(folder)
+    if not marker:
+        return None
+    return dict(id=str(folder), name=folder.name or str(folder), path=str(folder), root=str(root),
+                parent=parent, branch=_git_branch(folder, marker),
+                nested=folder != Path(root))
+
+
+def _scan_projects(root):
+    """Folders the user works in: registered roots, the Git checkouts directly under each root and
+    their checked-out sub-modules. Each entry also notes whether a folder is a Git repository."""
+    from ai_work_tasks.core.workspace_connections import git_roots
+    from ai_work_tasks.runtime import configuration
+    roots = git_roots(configuration(root))
+    rows, seen = [], set()
+
+    def add(folder, base, parent=''):
+        folder = Path(folder).expanduser()
+        try:
+            folder = folder.resolve()
+        except OSError:
+            return
+        if not folder.is_dir() or str(folder) in seen:
+            return
+        seen.add(str(folder))
+        entry = _checkout(folder, base, parent) or dict(id=str(folder), name=folder.name or str(folder),
+                                                        path=str(folder), root=str(base), parent=parent,
+                                                        branch='', nested=folder != Path(base))
+        rows.append(entry)
+        if entry['branch'] is not None and _git_dir(folder):
+            for child in _submodules(folder):
+                add(child, base, str(folder))
+
+    for base in roots:
+        base = Path(base)
+        if not base.is_dir():
+            continue
+        add(base, base)
+        try:
+            children = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith('.') or child.name in PROJECT_SKIP or not child.is_dir():
+                continue
+            if _git_dir(child):
+                add(child, base, str(base.resolve()))
+    return rows
+
+
+def projects(root, force=False):
+    """The local project tree for the session sidebar (cached for a few seconds)."""
+    key = str(Path(root).resolve())
+    stamp = time.time()
+    cached = PROJECT_CACHE.get(key)
+    if not force and cached and stamp - cached[0] < PROJECT_TTL:
+        return cached[1]
+    rows = _scan_projects(root)
+    PROJECT_CACHE[key] = (stamp, rows)
+    return rows
+
+
 def image_file(root, sid, name):
     """Serve one stored chat image; returns (path, mime)."""
     path = image_path(root, sid, name)
@@ -1104,9 +1228,11 @@ def action(root, name, body):
     if name == 'chat-state':
         _forget_providers(root)
         return dict(sessions=[_summary(s, _JOBS.get(s['id'])) for s in _read(root)[:MAX_SESSIONS]],
-                    providers=provider_rows(root), brief=brief(root))
+                    providers=provider_rows(root), brief=brief(root), projects=projects(root))
     if name == 'chat-brief':
         return brief(root)
+    if name == 'chat-projects':
+        return dict(projects=projects(root, force=bool(body.get('refresh'))))
     if name == 'chat-open':
         return dict(session=_detail(root, str(body.get('id') or '')))
     if name == 'chat-send':
