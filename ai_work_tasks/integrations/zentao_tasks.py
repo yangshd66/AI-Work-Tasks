@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
-from .runtime import TZ, configuration, local_path, service_hosts, service_url
+from ai_work_tasks.runtime import TZ, configuration, local_path, service_hosts, service_url
 
 
 class ZenTaoError(RuntimeError):
@@ -152,7 +152,7 @@ class ZenTao:
         password = os.environ.get('WORK_TASK_ZENTAO_PASSWORD', '')
         credential_file = settings.get('zentao_login_file')
         if settings.get('zentao_keyring'):
-            from .workspace_connections import stored_secret
+            from ai_work_tasks.core.workspace_connections import stored_secret
             try:
                 password = stored_secret(settings, 'zentao')
             except ValueError as error:

@@ -7,7 +7,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .runtime import atomic, json_text, now
+from ai_work_tasks.runtime import atomic, json_text, now
 
 MAX_UPLOAD = 50 * 1024 * 1024
 

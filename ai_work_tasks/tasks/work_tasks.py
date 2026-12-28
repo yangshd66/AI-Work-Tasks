@@ -14,12 +14,12 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .runtime import atomic, configuration, default_data_dir, disk_lock, json_text, now, service_url
-from .zentao_tasks import Rejected, ZenTao, ZenTaoError, task_id
-from .work_task_evidence import git_root, local_project
-from .work_task_materials import Materials
-from .project_settings import code_task, read_workspace
-from .work_task_plan import (
+from ai_work_tasks.runtime import atomic, configuration, default_data_dir, disk_lock, json_text, now, service_url
+from ai_work_tasks.integrations.zentao_tasks import Rejected, ZenTao, ZenTaoError, task_id
+from ai_work_tasks.tasks.work_task_evidence import git_root, local_project
+from ai_work_tasks.tasks.work_task_materials import Materials
+from ai_work_tasks.core.project_settings import code_task, read_workspace
+from ai_work_tasks.tasks.work_task_plan import (
     DAILY_CEILING, DAILY_EXTENDED, DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date,
     generation_blockers, gitlab_repositories, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
     proposals, repo_catalog, supplemental_proposals, versions_for,
@@ -27,8 +27,9 @@ from .work_task_plan import (
 )
 
 # Keep the page and its API on the same version for the lifetime of this service.
+_WEB = Path(__file__).resolve().parent.parent / 'web'
 _TASK_ASSETS = {
-    route: (Path(__file__).with_name(filename).read_bytes(),
+    route: ((_WEB / filename).read_bytes(),
             mime + ('' if mime.startswith('image/') else '; charset=utf-8'))
     for route, filename, mime in (
         ('/daily/tasks', 'work-tasks.html', 'text/html'),
@@ -279,7 +280,7 @@ class TaskStore:
             return {'attachments': self.attachments(data, key), 'warning': warning}
 
     def cleanup(self, day, key, body, *, preview):
-        from .work_task_development import DevelopmentChats
+        from ai_work_tasks.tasks.work_task_development import DevelopmentChats
 
         chats = DevelopmentChats(self.root)
         with self.lock(), disk_lock(self.root, 'work-tasks-development.lock'):
@@ -1253,7 +1254,7 @@ def handle_post(handler, path, body, root):
             picker = getattr(handler.server, 'choose_directory', choose_directory)
             handler.send(200, {'path': picker(clean(body.get('start', ''), 2000, '请检查本地项目目录。'), root)})
         elif path == '/api/work-tasks/development':
-            from .work_task_development import DevelopmentChats
+            from ai_work_tasks.tasks.work_task_development import DevelopmentChats
             key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), root)
             with store.lock():
                 data = store.read()
@@ -1299,7 +1300,7 @@ def main(argv=None):
         if args.command == 'generate':
             state = store.mutate('generate', {'date': args.date})
         elif args.command == 'evidence':
-            from .work_task_evidence import collect
+            from ai_work_tasks.tasks.work_task_evidence import collect
             state = store.state()
             if any(task['active'] for task in state['tasks']) and not state['draft']['version']:
                 state = store.mutate('refresh', {'date': state['date']})

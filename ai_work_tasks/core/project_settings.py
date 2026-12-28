@@ -49,7 +49,7 @@ def normalize_repositories(raw, side_filter=None, resolve_folder=None):
     is set must point at an existing folder; ``resolve_folder`` is injected so tests can stub the check.
     """
     if resolve_folder is None:
-        from .work_task_evidence import local_project as resolve_folder
+        from ai_work_tasks.tasks.work_task_evidence import local_project as resolve_folder
 
     if not isinstance(raw, list):
         raise ValueError('请检查仓库配置。')

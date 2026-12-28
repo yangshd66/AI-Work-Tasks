@@ -10,8 +10,8 @@ import re
 from urllib import request as url_request
 from urllib.error import HTTPError, URLError
 
-from .runtime import atomic, configuration, json_text, now
-from .work_tasks import clean
+from ai_work_tasks.runtime import atomic, configuration, json_text, now
+from ai_work_tasks.tasks.work_tasks import clean
 
 STEPS = ('sync', 'ai', 'review', 'publish')
 LIMIT_PUBLISH = 200

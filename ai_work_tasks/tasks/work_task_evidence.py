@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .runtime import TZ, configuration, default_data_dir, local_path
+from ai_work_tasks.runtime import TZ, configuration, default_data_dir, local_path
 
 
 def git(repo, *args):

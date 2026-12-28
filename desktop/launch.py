@@ -13,7 +13,7 @@ import webview
 
 from ai_work_tasks.__main__ import TaskServer, reset_role
 from ai_work_tasks.runtime import APPS, APP_ENV, app_name, now
-from ai_work_tasks.project_settings import read_workspace
+from ai_work_tasks.core.project_settings import read_workspace
 
 # A frozen bundle is one product: the build wrote it into app.env next to the bundled script.
 # It wins over anything in the environment, so launching AI Work Manage never comes up as Tasks.
@@ -126,7 +126,7 @@ def run(root, test=False, daily=False):
                 route = '/daily/tasks?from=workspace&generate=1'
             window = webview.create_window('AI Work · 工时填报' if daily else title, server.address + route,
                                            width=1320, height=860, min_size=(980, 670),
-                                           background_color='#F8F9F7', text_select=True)
+                                           background_color='#f8f8f8', text_select=True)
             picker = threading.Lock()
 
             def choose_directory(start, _root):

@@ -18,10 +18,10 @@ from urllib.parse import parse_qs
 
 from ai_work_tasks.__main__ import TaskServer
 from ai_work_tasks.runtime import TZ, now
-from ai_work_tasks.workspace import Workspace, commit_step
-from ai_work_tasks.work_task_evidence import git
-from ai_work_tasks.workspace_ai import Runs
-from ai_work_tasks.workspace_labels import LABEL_RULES
+from ai_work_tasks.workbench.workspace import Workspace, commit_step
+from ai_work_tasks.tasks.work_task_evidence import git
+from ai_work_tasks.integrations.workspace_ai import Runs
+from ai_work_tasks.core.workspace_labels import LABEL_RULES
 
 
 @contextmanager
@@ -209,7 +209,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(FileExistsError, '首次配置'):
             ws.action('detail', {'role': 'qa', 'key': 'zt-1'})
         # Connections may still be saved and tested while the gate is closed.
-        with patch('ai_work_tasks.workspace_connections.ZenTao'):
+        with patch('ai_work_tasks.core.workspace_connections.ZenTao'):
             ws.action('connections-test', {'service': 'zentao'})
         self.assertEqual(ws.action('setup-state', {})['setup']['role'], 'qa')
 
@@ -353,7 +353,7 @@ class WorkspaceTests(unittest.TestCase):
         task = self.create(labels=['bug'], tool='cli')
         with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
              patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'), \
-             patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')), \
+             patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')), \
              patch.object(self.ws, 'inspect', return_value={'head': 'abc123', 'status': '', 'stat': '', 'issue': ''}):
             task = self.call('save', task, name='本机任务', tool='cli', local_path='/tmp/bugfix-repo')['task']
             fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '上游标题', [], []
@@ -380,7 +380,7 @@ class WorkspaceTests(unittest.TestCase):
             # Triage starts the local AI (mocked) with the Bug and the step rule in the prompt.
             launched = {}
             with patch.object(self.ws.runs, 'start', side_effect=lambda item, role, text, kind='task': launched.update(text=text, kind=kind, role=role)), \
-                 patch('ai_work_tasks.workspace.ai.launch_desktop', return_value='已请求打开 Codex'):
+                 patch('ai_work_tasks.workbench.workspace.ai.launch_desktop', return_value='已请求打开 Codex'):
                 done = self.call('bug-step', task, step='triage')['task']
             self.assertEqual(launched['kind'], 'bug:triage')
             self.assertIn('修复禅道 Bug #77', launched['text'])
@@ -401,7 +401,7 @@ class WorkspaceTests(unittest.TestCase):
             fixed = self.call('bug-accept', fixed, result='已修改 router/index.js 的守卫逻辑；npm test 通过。')['task']
             self.assertEqual(fixed['bugfix']['step'], 'commit')
             # Committing without any code change since the step's baseline is refused.
-            with patch('ai_work_tasks.workspace.commit_step', return_value=''), \
+            with patch('ai_work_tasks.workbench.workspace.commit_step', return_value=''), \
                  self.assertRaisesRegex(ValueError, '没有代码改动'):
                 self.call('bug-step', fixed, step='commit')
             # Resolve writes the record back to ZenTao and finishes the steps.
@@ -506,7 +506,7 @@ class WorkspaceTests(unittest.TestCase):
             self.call('connections-save', tool_order=['nonsense'])
 
     def test_project_inheritance_and_weekly_hours(self):
-        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', return_value=(self.root, self.root, '')):
             self.call('defaults-save', stack='Vue', local_path=str(self.root), tool='cursor', branch='dev')
         pid = self.call('profile-save', project='平台', zentao_id='42', branch='dev')['id']
         project = self.ws.read()['profiles'][pid]
@@ -528,7 +528,7 @@ class WorkspaceTests(unittest.TestCase):
         week['tasks']['80'] = dict(id='80', name='本周任务', project='平台一期', project_id='42', active=True)
         self.ws.store.write(data)
         project = self.ws.read()['profiles'][pid]
-        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', return_value=(self.root, self.root, '')):
             self.call('profile-save', **dict(project, local_path=str(self.root)))
         daily = self.ws.store.state()
         self.assertFalse(daily['generation_blockers'])
@@ -558,15 +558,15 @@ class WorkspaceTests(unittest.TestCase):
             self.call('save', task, start='2026-12-26', end='2026-12-24')
 
     def test_gitlab_repository_list_reports_missing_credentials_instead_of_failing(self):
-        from ai_work_tasks.work_task_plan import gitlab_repositories
+        from ai_work_tasks.tasks.work_task_plan import gitlab_repositories
         # No token anywhere: the endpoint must answer with a hint, not drop the connection.
-        with patch('ai_work_tasks.work_task_plan.gitlab_api', return_value=None):
+        with patch('ai_work_tasks.tasks.work_task_plan.gitlab_api', return_value=None):
             result = gitlab_repositories(self.root, refresh=True)
         self.assertEqual(result['projects'], [])
         self.assertIn('GitLab', result['warnings'][0])
 
     def test_gitlab_repository_list_merges_local_checkouts(self):
-        from ai_work_tasks.work_task_plan import gitlab_repositories
+        from ai_work_tasks.tasks.work_task_plan import gitlab_repositories
         (self.root / 'client-repo').mkdir()
         rows = [{'id': 1, 'name': 'sacp-ui', 'path_with_namespace': 'aui/sacp-ui', 'web_url': 'http://gl/aui/sacp-ui',
                  'default_branch': 'master'},
@@ -576,8 +576,8 @@ class WorkspaceTests(unittest.TestCase):
             if path == 'user':
                 return {'username': 'yangshd'}
             return rows if path.startswith('projects') else []
-        with patch('ai_work_tasks.work_task_plan.gitlab_api', return_value=api), \
-                patch('ai_work_tasks.work_task_plan.local_checkouts', return_value={'aui/sacp-ui': '/code/sacp-ui'}):
+        with patch('ai_work_tasks.tasks.work_task_plan.gitlab_api', return_value=api), \
+                patch('ai_work_tasks.tasks.work_task_plan.local_checkouts', return_value={'aui/sacp-ui': '/code/sacp-ui'}):
             result = gitlab_repositories(self.root, refresh=True)
         self.assertEqual(result['account'], 'yangshd')
         # Repositories with a local checkout sort first so they are quick to pick.
@@ -587,7 +587,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_missing_required_fields_are_listed_for_projects_and_tasks(self):
         # A main project with both sides but only a frontend repository is missing the backend one.
-        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', return_value=(self.root, self.root, '')):
             pid = self.call('profile-save', project='平台', sides=['frontend', 'backend'],
                             repositories=[dict(id='fe', side='frontend', name='ui', path='g/ui', url='http://gl/g/ui',
                                                local_path=str(self.root), branch='', note='')])['id']
@@ -621,7 +621,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.ws.read()['profiles'][legacy]['sides'], ['frontend'])
         self.assertEqual(self.call('save', name='旧任务', profile_id=legacy)['task']['side'], 'frontend')
 
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             full = self.call('profile-save', project='全栈', sides=['frontend', 'backend'], stack='Vue',
                              local_path='/tmp/web', gitlab='http://git.example.test/a/web', branch='dev',
                              backend=dict(stack='Java', rules='ACX 约定', repos=[
@@ -645,7 +645,7 @@ class WorkspaceTests(unittest.TestCase):
         self.call('defaults-save', revision=self.ws.read().get('defaults', {}).get('revision'), stack='Vue', tool='codex')
         self.assertNotIn('backend', self.ws.read()['defaults'])
         # Sub projects choose a branch per side; everything else comes from the main project.
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             sub = self.call('profile-save', project='全栈 2.3', parent_id=full, branch='feature/x',
                             backend=dict(repos=[dict(branch='1.0/sub'), dict(branch='')]))['id']
             self.assertEqual(self.ws.read()['profiles'][sub]['branch'], 'feature/x')
@@ -686,7 +686,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('/tmp/web', self.call('preview', front)['prompt'])
         self.assertNotIn('acx-auth', self.call('preview', front)['prompt'])
         # Deselecting the backend drops its data rather than hiding it; the frontend checkout stays.
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             self.call('profile-save', **dict(project, revision=project['revision'], sides=['frontend']))
         trimmed = self.ws.read()['profiles'][full]
         self.assertEqual((trimmed['sides'], trimmed.get('backend')), (['frontend'], {}))
@@ -694,7 +694,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_project_changes_are_offered_to_tasks_as_old_to_new(self):
         """A sub project edit shows on its tasks as 「项目值 → 任务值」 until the user accepts or keeps."""
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             main = self.call('profile-save', project='主项目', sides=['frontend'], stack='Vue', tool='codex',
                              model='gpt-4', local_path='/tmp/web', gitlab='http://git.example.test/a/web')['id']
             sub = self.call('profile-save', project='子项目 2.3', parent_id=main, branch='main',
@@ -708,7 +708,7 @@ class WorkspaceTests(unittest.TestCase):
                          [('branch', 'hotfix', 'main', False)])
 
         # The sub project moves to another branch.
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             sub_row = self.ws.read()['profiles'][sub]
             self.call('profile-save', **dict(sub_row, revision=sub_row['revision'], branch='feature/x'))
         follower = self.call('detail', task=follower)['task']
@@ -730,7 +730,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((other['branch'], other['drift']), ('release', []))
         self.assertEqual(other['overrides']['branch'], 'release')
         # The declined row returns only when the project moves to yet another value.
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             sub_row = self.ws.read()['profiles'][sub]
             self.call('profile-save', **dict(sub_row, revision=sub_row['revision'], branch='release/2.4'))
         other = self.call('detail', task=other)['task']
@@ -746,7 +746,7 @@ class WorkspaceTests(unittest.TestCase):
             self.call('accept-project', task=other, field='branch', choice='maybe')
 
         # Switching the checkout through 接受 invalidates the Git baseline like a save would.
-        with patch('ai_work_tasks.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
             moved = self.call('save', name='目录例外', profile_id=main, local_path='/tmp/mine')['task']
         from ai_work_tasks.runtime import atomic, json_text
         local = self.ws.read()
@@ -762,7 +762,7 @@ class WorkspaceTests(unittest.TestCase):
         # Connection edits start from an unconfigured directory: switching sites while an
         # external credential file is present is refused by design.
         self.unconfigured()
-        with patch('ai_work_tasks.workspace_connections.vault') as vault:
+        with patch('ai_work_tasks.core.workspace_connections.vault') as vault:
             result = self.call('connections-save', zentao_url='http://work.example.test/my',
                                zentao_account='alice', zentao_password='mock-password',
                                gitlab_url='http://gitlab.example.test:6883/', gitlab_account='alice')
@@ -859,7 +859,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(sent['assignedTo[]'], 'alice')
 
     def test_delete_zentao_task_purges_every_local_trace(self):
-        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+        with patch('ai_work_tasks.core.workspace_connections.ZenTao') as client:
             remote = client.return_value
             remote.assigned.return_value = [dict(id='42')]
             remote.details.return_value = dict(id='42', name='删除我', project='项目')
@@ -886,7 +886,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('zt-42', self.ws.read()['tasks'])
         # Only the id is remembered, so an automatic sync does not resurrect the deleted task.
         self.assertEqual(self.ws.read().get('dismissed'), ['42'])
-        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+        with patch('ai_work_tasks.core.workspace_connections.ZenTao') as client:
             remote = client.return_value
             remote.assigned.return_value = [dict(id='42', name='删除我', project='项目')]
             result = self.call('sync')
@@ -925,7 +925,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertNotIn('mock',(self.root/'local.json').read_text())
 
     def test_slow_sync_allows_concurrent_edits(self):
-        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+        with patch('ai_work_tasks.core.workspace_connections.ZenTao') as client:
             remote=client.return_value
             remote.assigned.return_value=[dict(id='42')]
             remote.details.return_value=dict(id='42',name='before',project='项目')
@@ -952,7 +952,7 @@ class WorkspaceTests(unittest.TestCase):
         task = self.create(tool='cli', selected=['vue'])
         with self.assertRaisesRegex(ValueError, '本地代码目录'):
             self.call('launch', task, seal=self.call('preview', task)['seal'])
-        with patch('ai_work_tasks.workspace.local_project', return_value=(self.root, self.root, '')):
+        with patch('ai_work_tasks.workbench.workspace.local_project', return_value=(self.root, self.root, '')):
             task = self.call('save', task, name='开发任务', tool='cli', local_path=str(self.root),
                              branch='main', requirement='开发页面', acceptance='验收', evidence='已检查',
                              selected=['vue'])['task']
@@ -981,7 +981,7 @@ assert 'read-only' in sys.argv and 'test-model' in sys.argv
 assert '展示用户' in sys.stdin.buffer.read().decode()
 pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('用例一',encoding='utf-8')
 """,encoding='utf-8')
-        with patch('ai_work_tasks.workspace_ai.codex_command',return_value=[sys.executable,str(script),'app-server']):
+        with patch('ai_work_tasks.integrations.workspace_ai.codex_command',return_value=[sys.executable,str(script),'app-server']):
             self.call('launch',task,seal=seal)
             for _ in range(100):
                 job=self.call('runs')['runs'][0]
@@ -1023,7 +1023,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
                     roleWithUsers={role: {'roleCode': role, 'config': cfg} for role, cfg in config.items()})
 
     def test_competence_view_aggregates_roles_dimensions_and_projects(self):
-        from ai_work_tasks.zentao_tasks import ZenTao
+        from ai_work_tasks.integrations.zentao_tasks import ZenTao
         client = ZenTao.__new__(ZenTao)
         client.account = 'admin'
         replies = []
@@ -1036,7 +1036,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
             roles = self._competence_fixture()['roleWithUsers'] if period == '2026-Q01' else {}
             return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
         client.request = request
-        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+        with patch('ai_work_tasks.integrations.zentao_tasks.datetime') as clock:
             clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
             result = client.competence(period='quarter', trend=2)
         people = {p['account']: p for p in result['people']}
@@ -1087,7 +1087,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         self.assertNotIn('_internal', result)
 
     def test_competence_scopes_to_project_and_marks_partial_period(self):
-        from ai_work_tasks.zentao_tasks import ZenTao
+        from ai_work_tasks.integrations.zentao_tasks import ZenTao
         client = ZenTao.__new__(ZenTao)
         client.account = 'admin'
         replies = []
@@ -1124,7 +1124,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
                 users = [u for u in users if any(p['projectId'] == 3 for p in u['projects'])]
             return json.dumps({'data': {'usersWithProjects': users, 'roleWithUsers': roles}})
         client.request = request
-        with patch('ai_work_tasks.zentao_tasks.datetime') as clock:
+        with patch('ai_work_tasks.integrations.zentao_tasks.datetime') as clock:
             clock.now.return_value = datetime(2026, 3, 31, tzinfo=TZ)
             scoped = client.competence(period='quarter', trend=0, project='3')
             partial = client.competence(period='month', trend=0, current_only=True)
@@ -1160,12 +1160,12 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         def call(action, **params):
             return manage.action(action, dict(role='admin', **params))
 
-        with patch('ai_work_tasks.workspace_connections.ZenTao') as client:
+        with patch('ai_work_tasks.core.workspace_connections.ZenTao') as client:
             client.return_value.competence.return_value = {'people': []}
             # The personal workbench never reaches the admin capability view.
             with self.assertRaisesRegex(FileExistsError, '仅管理员'):
                 self.call('zentao-competence')
-            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+            with patch('ai_work_tasks.core.workspace_connections.settings') as settings:
                 # The mock also feeds the first-run gate, so keep GitLab marked as configured.
                 settings.return_value = {'zentao_ready': False, 'gitlab_ready': True}
                 with self.assertRaisesRegex(ValueError, '尚未连接禅道'):
@@ -1178,12 +1178,40 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
                 result = call('zentao-competence', period='month', trend=0)
             self.assertEqual(result, {'people': []})
             client.return_value.competence.assert_called_with(period='month', trend=0, project=None, current_only=False)
-            with patch('ai_work_tasks.workspace_connections.settings') as settings:
+            with patch('ai_work_tasks.core.workspace_connections.settings') as settings:
                 settings.return_value = {'zentao_ready': True, 'gitlab_ready': True}
                 with self.assertRaisesRegex(ValueError, '项目编号'):
                     call('zentao-competence', project='abc')
                 call('zentao-competence', period='month', trend=0, project='695', current='1')
             client.return_value.competence.assert_called_with(period='month', trend=0, project='695', current_only=True)
+
+    def test_external_agents_detect_and_toggle_locally(self):
+        """The settings center lists installed agents; the switch is a local preference in local.json."""
+        def which(name):
+            return {'codex': '/usr/local/bin/codex', 'claude': '/usr/local/bin/claude'}.get(name)
+        versions = {'/usr/local/bin/codex': 'codex-cli 0.180.0\n', '/usr/local/bin/claude': '2.1.158 (Claude Code)\n'}
+        with patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
+             patch('ai_work_tasks.integrations.workspace_agents._run_version', side_effect=lambda path: versions.get(path, '').strip()), \
+             patch('ai_work_tasks.integrations.workspace_agents._app_path', return_value=''):
+            state = self.call('agents-state')
+            rows = {row['id']: row for row in state['agents']}
+            self.assertEqual((state['installed'], state['enabled']), (2, 2))
+            self.assertTrue(rows['codex']['installed'] and rows['codex']['enabled'])
+            self.assertEqual(rows['codex']['version'], 'codex-cli 0.180.0')
+            self.assertFalse(rows['cursor']['installed'])
+            # An installed agent defaults on; turning it off is remembered in local.json.
+            off = self.call('agent-toggle', id='codex', enabled=False)
+            self.assertEqual(next(r for r in off['agents'] if r['id'] == 'codex')['enabled'], False)
+            self.assertEqual((off['installed'], off['enabled']), (2, 1))
+            stored = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+            self.assertEqual(stored['agents'], {'codex': False})
+            again = self.call('agents-state')
+            self.assertEqual(next(r for r in again['agents'] if r['id'] == 'codex')['ready'], False)
+            self.assertEqual(next(r for r in again['agents'] if r['id'] == 'claude')['enabled'], True)
+        with self.assertRaisesRegex(ValueError, '未知的外部智能体'):
+            self.call('agent-toggle', id='nonsense', enabled=False)
+        with self.assertRaisesRegex(ValueError, '开关状态'):
+            self.call('agent-toggle', id='codex', enabled='no')
 
     def test_admin_workflow_reads_zentao_product_tree(self):
         """The admin console walks ZenTao's own hierarchy: product → executions → task lanes."""

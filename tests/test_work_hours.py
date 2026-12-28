@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_work_tasks import work_task_plan as plan
-from ai_work_tasks.work_tasks import TaskStore, ZenTaoError
+from ai_work_tasks.tasks import work_task_plan as plan
+from ai_work_tasks.tasks.work_tasks import TaskStore, ZenTaoError
 
 
 class WorkHoursTests(unittest.TestCase):

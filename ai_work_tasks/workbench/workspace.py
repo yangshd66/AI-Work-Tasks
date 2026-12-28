@@ -4,17 +4,18 @@ import re
 import shutil
 from urllib.parse import urlsplit
 
-from . import workspace_ai as ai, workspace_connections as connections, workspace_skills as skills
-from .runtime import atomic, configuration, json_text, now
+from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills
+from ai_work_tasks.core import workspace_connections as connections
+from ai_work_tasks.runtime import atomic, configuration, json_text, now
 from pathlib import Path
-from .work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
-from .work_task_evidence import local_project
-from .work_task_plan import repo_catalog
-from .project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, DRIFT_FIELDS, read_workspace, resolve,
+from ai_work_tasks.tasks.work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
+from ai_work_tasks.tasks.work_task_evidence import local_project
+from ai_work_tasks.tasks.work_task_plan import repo_catalog
+from ai_work_tasks.core.project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, DRIFT_FIELDS, read_workspace, resolve,
                                code_task, sides_of, side_repos, normalize_repositories, profile_missing,
                                inherited_snapshot)
-from .workspace_labels import LABEL_NAMES, LABEL_RULES
-from .zentao_tasks import bug_id, Rejected as BugRejected
+from ai_work_tasks.core.workspace_labels import LABEL_NAMES, LABEL_RULES
+from ai_work_tasks.integrations.zentao_tasks import bug_id, Rejected as BugRejected
 
 ROLES = tuple(ai.INSTRUCTIONS)
 # Which roles a product offers. ``tasks`` is the personal workbench; ``manage`` is the admin console.
@@ -39,6 +40,8 @@ BUG_STEP_HINTS = {
 }
 # Steps the local AI performs; the others are done by this program.
 BUG_AI_STEPS = ('triage', 'fix')
+WEB = Path(__file__).resolve().parent.parent / 'web'
+# URL -> asset path relative to the web folder. Everything the browser loads is defined here.
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
@@ -51,6 +54,14 @@ ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/icons/icon-192.png': ('icons/icon-192.png', 'image/png'),
           '/icons/icon-512.png': ('icons/icon-512.png', 'image/png'),
           '/icons/icon-maskable-512.png': ('icons/icon-maskable-512.png', 'image/png')}
+
+
+def read_asset(relative):
+    """Resolve a path inside the web folder; refuse anything escaping it."""
+    path = (WEB / relative).resolve()
+    if not path.is_relative_to(WEB.resolve()):
+        raise ValueError('资源路径无效。')
+    return path.read_bytes()
 
 
 def field(body, key, size):
@@ -155,7 +166,7 @@ def commit_step(repo, baseline, message):
     there was nothing to commit.
     """
     import subprocess
-    from .work_task_evidence import git
+    from ai_work_tasks.tasks.work_task_evidence import git
     root = Path(git(repo, 'rev-parse', '--show-toplevel').strip()).resolve()
     changed = git(root, '-c', 'core.quotePath=false', 'diff', '--name-only', '-z', baseline).split('\0')
     untracked = git(root, '-c', 'core.quotePath=false', 'ls-files', '--others', '--exclude-standard', '-z').split('\0')
@@ -382,7 +393,7 @@ class Workspace:
         so the admin sees at a glance where each execution is stuck. Only the admin role calls
         this. Execution roles never see other people's flow details.
         """
-        from .zentao_tasks import ZenTao, ZenTaoError
+        from ai_work_tasks.integrations.zentao_tasks import ZenTao, ZenTaoError
         local = self.read()
         today = now().date().isoformat()
         today_date = date.fromisoformat(today)
@@ -1031,6 +1042,10 @@ class Workspace:
             if not self.read()['role'] or body.get('role') != self.read()['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             return connections.action(self.root, name, body)
+        if name in ('agents-state', 'agent-toggle'):
+            if name == 'agents-state':
+                return agents.state(self.root)
+            return agents.toggle(self.root, body.get('id'), body.get('enabled'))
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
         if name.startswith(('skill-', 'skills-')):

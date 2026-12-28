@@ -36,8 +36,15 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'连接设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
-const themes = [['mint','薄荷'], ['violet','霓虹'], ['aurora','极光']];
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+/* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。 */
+const palettes = [
+  ['terracotta', '赤陶', '中性灰阶与赤陶色'],
+  ['indigo', '靛蓝', '冷灰与一点靛蓝'],
+  ['nord', '极夜', '极地蓝灰与霜色'],
+  ['paper', '宣纸', '暖纸色与古铜'],
+  ['catppuccin', '猫爪', 'Latte 与 Mocha，淡紫'],
+];
 const icons = {
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18', check:'m5 12 4 4L19 6',
   arrow:'M4 12h16m-6-6 6 6-6 6', back:'M20 12H4m6-6-6 6 6 6',
@@ -229,6 +236,8 @@ function external(url, label) {
 const search = placeholder => `<label class="search">${icon('search')}<input type="search" id="search" value="${h(query)}" aria-label="${placeholder}" placeholder="${placeholder}"></label>`;
 
 let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open';
+/* 设置中心当前子页与外部智能体探测结果（进入「外部智能体」时按需读取）。 */
+let settingsSection = 'appearance', agentsState = null;
 /* Week being viewed (a Monday). Defaults to the current week; the picker / arrows change it. */
 let viewWeek = '';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
@@ -245,9 +254,6 @@ const isMine = stage => stage === currentRole() || (stage === 'release' && curre
 const ref = () => ({key:task?.key || '', revision:task?.revision || ''});
 const formData = form => Object.fromEntries(new FormData(form));
 const workURL = '/api/workspace/';
-const themeNow = () => themes.some(([id]) => id === document.documentElement.dataset.theme) ? document.documentElement.dataset.theme : 'mint';
-const themePicker = () => `<div class="theme-picker" role="group" aria-label="主题">${themes.map(([id, name]) =>
-  `<button type="button" class="theme-dot ${id}" data-action="theme" ${data(id)} title="${name}主题" aria-label="${name}主题" aria-pressed="${themeNow() === id}"><i></i></button>`).join('')}</div>`;
 /* 核心配置是否齐全：决定侧栏「连接设置」是否显示红点。 只有禅道和 GitLab 是核心。 */
 function missingCore() {
   const s = state?.setup || {};
@@ -291,7 +297,7 @@ function scoreMetric() {
   const base = '<span class="chip-icon">' + icon('check') + '</span>';
   if (!state.connections.zentao_ready) {
     return `<div class="metric score empty">${base}<div><small>能力评分</small><strong>—</strong>
-      <p>${button('nav','去连接禅道','link','text',data('settings'))}</p></div></div>`;
+      <p>${button('nav','去连接禅道','link','text',data('settings')+' data-section="connections"')}</p></div></div>`;
   }
   if (scoreLoading || !scores) {
     return `<div class="metric score loading">${base}<div><small>能力评分</small><strong class="skeleton-text">—</strong>
@@ -375,7 +381,7 @@ function showScore() {
   const appliedLine = applied ? `<div class="applied-query"><span class="dot"></span>当前显示：<b>${h(applied.name || '')}</b>${applied.account && applied.account !== state.connections.zentao_user ? ` <span class="tag">${h(applied.account)}</span>` : ''} · <b>${h(scoreLabel(applied.period))}</b>${custom ? ' · 参考分' : ''}</div>` : '';
   const banner = custom ? `<div class="notice custom-note"><b>自定义时间段</b> · 禅道只对月 / 季 / 年打分，这段区间的分数是按最近季度基线（μ/σ）用同一公式估算的<b>参考分</b>，没有全公司排名。</div>` : '';
   if (!state.connections.zentao_ready) {
-    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">尚未连接禅道。${button('nav','去连接','link','text',data('settings'))}</p></section></div>`;
+    $('#content').innerHTML = `<div class="page score-page">${head}<section class="tile"><p class="empty-line">尚未连接禅道。${button('nav','去连接','link','text',data('settings')+' data-section="connections"')}</p></section></div>`;
     return;
   }
   // Nothing loaded yet → skeleton under the (still visible) filter bar.
@@ -534,10 +540,10 @@ function weekBars(hours, days) {
       <text class="tick" x="${(x + barW / 2).toFixed(1)}" y="${height - 8}" text-anchor="middle">${today ? '今天' : '周' + '日一二三四五六'[weekday]}</text></g>`;
   }).join('');
   return `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="近 7 天工时柱状图">
-    <defs><linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent-2)"/></linearGradient></defs>
+    <defs><linearGradient id="bar-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="color-mix(in srgb, var(--accent) 62%, var(--surface))"/></linearGradient></defs>
     ${grid}${bars}</svg>`;
 }
-const stageColors = {product:'var(--role-product)', ui:'var(--role-ui)', dev:'var(--role-dev)', qa:'var(--role-qa)', release:'#e0993a', done:'#6c7bd9'};
+const stageColors = {product:'var(--role-product)', ui:'var(--role-ui)', dev:'var(--role-dev)', qa:'var(--role-qa)', release:'var(--project-orange)', done:'var(--status-done)'};
 function stageDonut(rows) {
   const counts = {};
   for (const row of rows) counts[row.stage] = (counts[row.stage] || 0) + 1;
@@ -721,7 +727,7 @@ function shell() {
     profiles:button('profile',isAdmin()?'绑定产品':'新建产品','plus','primary'),
     defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
-    settings:button('connections-save','保存设置','check','primary'),
+    settings:'',
     overview:button('admin-refresh','刷新总览','sync','quiet'),
     competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
     company:button('connections-save','保存公司设置','check','primary'),
@@ -745,7 +751,6 @@ function shell() {
       ${nav('defaults','code') + nav('skills','books')}
     </nav>`}
     <div class="bottom">${nav('settings','settings',settingsDot)}
-      ${themePicker()}
       <button type="button" class="who ${role}" title="当前角色：${roles[role][0]}（已在本机锁定）">
         <i>${icon(roles[role][3])}</i><span><strong>${roles[role][0]}</strong><small>${isAdmin() ? '管理员视角' : '角色已锁定'}</small></span>
       </button>
@@ -766,6 +771,7 @@ async function navigate(next, key='', creating=false) {
   const previous = page;
   if (page !== next) resetFilters(true);
   page = next;
+  if (next === 'settings' && settingsTitle[key]) settingsSection = key;
   task = null;
   markDirty(false);
   // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
@@ -1393,7 +1399,7 @@ function welcome() {
   const ready = state.connections.zentao_ready;
   return blank(ready ? '同步本周的禅道任务' : '从一项任务开始',
     ready ? '读取指派给你的任务和工时，保留已补充的本机资料。' : '连接禅道，获取指派给你的任务。也可以先建一项本机任务。',
-    button(ready?'sync':'nav',ready?'同步禅道':'连接禅道',ready?'sync':'link','primary',ready?'':data('settings')) + button('new','新建本机任务','plus'));
+    button(ready?'sync':'nav',ready?'同步禅道':'连接禅道',ready?'sync':'link','primary',ready?'':data('settings')+' data-section="connections"') + button('new','新建本机任务','plus'));
 }
 async function showList(key) {
   const any = state.tasks.some(t => t.archived === (page === 'archive'));
@@ -2102,33 +2108,168 @@ function cards() {
   }).join('') || (query || scope ? '<p>没有匹配的记录。</p>' :
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
-function showSettings() {
+/* ========== 设置中心：左侧分组导航 + 右侧分段内容（结构取自 Antumi） ========== */
+const settingsTitle = {appearance:'外观', agents:'外部智能体', connections:'连接配置', about:'关于'};
+const settingsGroups = [
+  ['个性化', [['appearance', '外观', 'pen']]],
+  ['扩展', [['agents', '外部智能体', 'ai']]],
+  ['连接与设备', [['connections', '连接配置', 'link']]],
+  ['其他', [['about', '关于', 'notes']]],
+];
+const paletteName = id => (palettes.find(([key]) => key === id) || palettes[0])[1];
+const schemeName = id => ({light:'浅色', dark:'深色', system:'跟随系统'}[id] || '跟随系统');
+function settingsNav() {
+  return `<nav class="settings-nav" aria-label="设置分组">${settingsGroups.map(([group, items]) => `<div class="settings-group">
+    <p class="settings-group-title">${h(group)}</p>
+    ${items.map(([id, text, symbol]) => `<button type="button" class="settings-nav-item" data-action="settings-section" ${data(id)}
+      ${settingsSection === id ? 'aria-current="page"' : ''}>${icon(symbol)}${h(text)}</button>`).join('')}
+  </div>`).join('')}</nav>`;
+}
+function settingsHeader(title, sub) {
+  return `<header class="settings-section-header"><h2>${h(title)}</h2><p>${h(sub)}</p></header>`;
+}
+function paletteOptions() {
+  const current = document.documentElement.dataset.palette || 'terracotta';
+  return `<div class="palette-options" role="radiogroup" aria-label="配色">${palettes.map(([id, name, note]) => `
+    <button type="button" class="palette-option" role="radio" data-palette-set="${id}" data-palette-pick="${id}"
+      aria-checked="${current === id}" title="${h(name + ' · ' + note)}">
+      <span class="palette-swatch" aria-hidden="true">
+        <span class="palette-swatch-half" data-palette="${id}" data-scheme="light"><span class="palette-swatch-card"><i class="palette-swatch-dot"></i><i class="palette-swatch-line"></i></span></span>
+        <span class="palette-swatch-half" data-palette="${id}" data-scheme="dark"><span class="palette-swatch-card"><i class="palette-swatch-dot"></i><i class="palette-swatch-line"></i></span></span>
+      </span>
+      <span>${h(name)}</span>
+    </button>`).join('')}</div>`;
+}
+function appearanceSection() {
+  const scheme = document.documentElement.dataset.scheme || 'system';
+  return `${settingsHeader('外观', '选择界面配色与明暗方案。选择会立即生效，并记住在本机。')}
+    <section class="settings-subsection"><h3 class="settings-subsection-title">明暗</h3>
+      <div class="settings-card"><div class="settings-row">
+        <div class="settings-row-text"><div class="settings-row-label">界面方案</div>
+          <p class="settings-row-description">「跟随系统」会随 macOS 的浅色 / 深色自动切换。</p></div>
+        <div class="settings-row-control"><div class="segmented" role="radiogroup" aria-label="界面方案">
+          ${[['light','浅色'],['dark','深色'],['system','跟随系统']].map(([id, text]) => `<button type="button" role="radio"
+            data-scheme-set="${id}" data-scheme-pick="${id}" aria-checked="${scheme === id}">${text}</button>`).join('')}
+        </div></div></div></div></section>
+    <section class="settings-subsection"><h3 class="settings-subsection-title">配色</h3>
+      <div class="settings-card"><div class="settings-row">
+        <div class="settings-row-text"><div class="settings-row-label">主题配色</div>
+          <p class="settings-row-description">当前：${h(paletteName(document.documentElement.dataset.palette || 'terracotta'))}。五套配色各自定义浅色与深色两面的颜色。</p></div>
+        <div class="settings-row-control">${paletteOptions()}</div></div></div></section>
+    <section class="settings-subsection"><h3 class="settings-subsection-title">实时预览</h3>
+      <div class="appearance-preview">
+        <div class="preview-card">
+          <div class="preview-head"><span class="preview-dot"></span><strong>卡片标题</strong><span class="preview-pill">进行中</span></div>
+          <div class="preview-line"></div><div class="preview-line short"></div>
+          <div class="preview-actions"><button type="button" class="primary">主要操作</button><button type="button">次要操作</button></div>
+          <div class="preview-swatches" aria-hidden="true"><i class="t1"></i><i class="t2"></i><i class="t3"></i><i class="t4"></i><i class="t5"></i></div>
+        </div>
+        <div class="preview-card">
+          <div class="preview-head"><span class="preview-pill" style="margin-left:0">${h(schemeName(document.documentElement.dataset.scheme || 'system'))} · ${h(paletteName(document.documentElement.dataset.palette || 'terracotta'))}</span></div>
+          <div class="preview-line"></div><div class="preview-line short"></div>
+          <p class="settings-row-description">正文文本、弱化文本与状态色都取自当前配色。</p>
+        </div>
+      </div></section>`;
+}
+function agentIcon(id) {
+  return {codex:'ai', claude:'ai', cursor:'code', dsh:'ai', codebuddy:'ai', workbuddy:'laptop'}[id] || 'ai';
+}
+function agentsSection() {
+  if (!agentsState) return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具，并决定是否在任务中使用。')}
+    <div class="settings-card"><div class="settings-row"><div class="settings-row-text">
+      <p class="settings-row-description">正在检测本机的命令行与桌面应用…</p></div></div></div>`;
+  const rows = agentsState.agents || [];
+  return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具。关闭开关后，该工具不会出现在任务的 AI 工具选项里（复制提示词始终可用）。')}
+    <section class="settings-subsection">
+      <div class="between"><h3 class="settings-subsection-title">本机已检测到 ${agentsState.installed} 个 · 已启用 ${agentsState.enabled} 个</h3>
+        ${button('agents-refresh','重新检测','sync','quiet')}</div>
+      <div class="settings-card agent-card"><div class="agent-list">${rows.map(row => `
+        <div class="agent-item" data-off="${!row.ready}">
+          <div class="agent-item-main">
+            <span class="agent-row-icon">${icon(agentIcon(row.id))}</span>
+            <div class="agent-item-text">
+              <div class="agent-row-head">
+                <span class="settings-row-label">${h(row.name)}</span>
+                ${row.version ? `<span class="agent-row-pill">${h(row.version)}</span>` : ''}
+                ${row.tools && row.tools.length ? `<span class="agent-row-tool">任务工具</span>` : ''}
+              </div>
+              <p class="agent-row-version">${h(row.hint || '')}${row.path ? ' · ' + h(row.path) : (row.app ? ' · ' + h(row.app) : '')}</p>
+            </div>
+            <div class="agent-item-actions">
+              <span class="agent-status ${row.ready ? 'ready' : (row.installed ? 'off' : '')}"><i></i>${row.installed ? (row.enabled ? '已启用' : '已停用') : '未安装'}</span>
+              <button type="button" class="switch" role="switch" aria-checked="${row.enabled ? 'true' : 'false'}"
+                aria-label="${h(row.name)} 开关" data-action="agent-toggle" ${data(row.id)} ${row.installed ? '' : 'disabled'}>
+                <span class="switch-track"></span></button>
+            </div>
+          </div>
+        </div>`).join('')}</div></div>
+      <p class="settings-note">启用状态只影响任务里的 AI 工具选择；工具优先级仍在「个人配置」中调整。未安装的工具会显示为灰色。</p></section>`;
+}
+function connectionsSection() {
   const c = state.connections;
   const mark = core => core ? '<b class="dot" title="核心配置，建议先完成"></b>' : '';
-  const service = (key, title, field, label, known, core) => `<section class="settings stack">
+  const service = (key, title, field, label, known, core) => `<section class="settings-card pad">
     <div class="between"><h2>${title}${mark(core)}</h2>${button('test','测试已保存的连接','link','',data(key))}</div>
     <div class="grid">${input(key+'_url',key==='zentao'?'站点地址':'站点根地址（可带端口）',c[key+'_url'],'https://…')}
       ${input(key+'_account','登录账号',c[key+'_account'],'填写账号','autocomplete="off"')}</div>
-    ${key==='zentao' ? '<p class="hint">可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。</p>' : ''}
+    ${key==='zentao' ? '<p class="settings-note" style="margin:0">可粘贴「我的地盘」的 /my 地址，保存时会自动去掉页面路径。</p>' : ''}
     ${input(field,label,'',known?'已配置，留空保留凭据':'保存在本机系统凭据库','type="password" autocomplete="new-password"')}
     ${c[key+'_stored'] ? `<label class="tick"><input name="clear_${key}" type="checkbox">移除已保存的系统凭据</label>`:''}
     </section>`;
-  $('#content').innerHTML = `<form id="settings" class="page settings-page">
-    <p>设置一次，所有项目和任务都会沿用。标 <b class="dot"></b> 的为核心配置，未完成时侧栏会提示红点。密码和 Token 存放在系统凭据库。</p>
-    ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
-    ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
-    <section class="settings stack"><h2>本机 Git${mark(!c.git_root)}</h2>
-      <p>影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
-      <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
-        ${button('nav','去登记目录','arrow','text',data('defaults'))}</div>
-      <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
-    <section class="settings stack"><h2>飞书发布</h2>
-      ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
-      <p class="hint">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
-    <details class="settings stack advanced"><summary>高级设置</summary>
-      <div class="between"><div><strong>工作角色</strong><p>当前：${roles[currentRole()][0]}。角色在本机已锁定，不能在这里更改。</p></div></div>
-    </details>
-    <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div></form>`;
+  return `${settingsHeader('连接配置', '设置一次，所有项目和任务都会沿用。标红点的为核心配置，未完成时侧栏会提示红点；密码和 Token 存放在系统凭据库。')}
+    <form id="settings" class="settings-form">
+      ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
+      ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
+      <section class="settings-card pad"><h2>本机 Git${mark(!c.git_root)}</h2>
+        <p class="settings-row-description">影响每日工时的 Git 提交归集。代码目录在「个人配置」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
+        <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
+          ${button('nav','去登记目录','arrow','text',data('defaults'))}</div>
+        <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+      <section class="settings-card pad"><h2>飞书发布</h2>
+        ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
+        <p class="settings-row-description">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
+      <details class="settings-card pad"><summary style="margin:0">高级设置</summary>
+        <div class="between" style="margin-top:10px"><div><strong>工作角色</strong><p class="settings-row-description">当前：${roles[currentRole()][0]}。角色在本机已锁定，不能在这里更改。</p></div></div>
+      </details>
+      <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div>
+    </form>`;
+}
+function aboutSection() {
+  const role = currentRole();
+  return `${settingsHeader('关于', '本机工作台的基本信息。')}
+    <section class="settings-subsection"><div class="settings-card">
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">产品</div>
+        <p class="settings-row-description">${h(PRODUCT_NAME[state.app] || 'AI Work')} · ${state.app === 'manage' ? '管理端' : '工作台'}</p></div></div>
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">当前角色</div>
+        <p class="settings-row-description">${h(roles[role]?.[0] || '')}（已在本机锁定）</p></div></div>
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">本机数据目录</div>
+        <p class="settings-row-description">${h(state.directory)}</p></div></div>
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">数据与凭据</div>
+        <p class="settings-row-description">任务记录保存在本机数据目录；禅道密码与 GitLab Token 保存在系统凭据库。</p></div></div>
+    </div></section>`;
+}
+function settingsBody() {
+  if (settingsSection === 'agents') return agentsSection();
+  if (settingsSection === 'connections') return connectionsSection();
+  if (settingsSection === 'about') return aboutSection();
+  return appearanceSection();
+}
+function renderSettingsBody() {
+  let body = $('#settings-body');
+  if (!body) return;
+  body.innerHTML = settingsBody();
+  const nav = $('.settings-nav');
+  if (nav) nav.outerHTML = settingsNav();
+}
+async function loadAgents() {
+  try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
+  if (page === 'settings' && settingsSection === 'agents') renderSettingsBody();
+}
+function showSettings() {
+  if (!settingsTitle[settingsSection]) settingsSection = 'appearance';
+  $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
+    <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
+  if (settingsSection === 'agents' && !agentsState) loadAgents();
 }
 function editSkill(id) {
   const s = library.skills.find(s=>s.id===id) || {};
@@ -2593,14 +2734,26 @@ async function dispatch(b) {
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
     case 'setup-save': await saveSetup(b); break;
-    case 'nav': if (leave()) await navigate(id); break;
-    case 'theme': {
-      try { localStorage.setItem('aiwork.theme', id); } catch (error) { /* ignore */ }
-      if (id === 'mint') delete document.documentElement.dataset.theme;
-      else document.documentElement.dataset.theme = id;
-      $$('.theme-dot').forEach(dot => dot.setAttribute('aria-pressed', String(dot.dataset.id === id)));
+    case 'nav': if (leave()) await navigate(id, b.dataset.section || ''); break;
+    case 'agent-toggle': {
+      const enabled = b.getAttribute('aria-checked') !== 'true';
+      agentsState = await post('agent-toggle', {id, enabled});
+      renderSettingsBody();
+      notice(`已${enabled ? '启用' : '停用'}该智能体。`);
       break;
     }
+    case 'settings-section':
+      if (!id || !settingsTitle[id] || id === settingsSection) break;
+      if (settingsSection === 'connections' && dirty && !confirm('连接配置有未保存的修改，确认放弃并切换？')) break;
+      settingsSection = id;
+      markDirty(false);
+      showSettings();
+      break;
+    case 'agents-refresh':
+      agentsState = null;
+      renderSettingsBody();
+      await loadAgents();
+      break;
     case 'admin-refresh':
       board = overview = null;
       await navigate(isAdmin() ? 'overview' : 'home');
@@ -2850,11 +3003,15 @@ async function dispatch(b) {
 }
 async function connectFirst() {
   if (leave()) {
-    await navigate('settings');
+    await navigate('settings', 'connections');
     notice('请先保存禅道地址、账号和登录凭据，再回到「本周任务」同步。');
     $('[name=zentao_url]').focus();
   }
 }
+// 外观切换（theme.js 触发）后，设置中心里的当前配色文字与预览要同步。
+document.addEventListener('aiwork:appearance', () => {
+  if (typeof page !== 'undefined' && page === 'settings' && settingsSection === 'appearance') renderSettingsBody();
+});
 async function guarded(fn, b) {
   if (busy) return;
   busy=true;

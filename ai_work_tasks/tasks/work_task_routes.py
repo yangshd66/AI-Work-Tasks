@@ -4,7 +4,7 @@ import re
 import subprocess
 from collections import defaultdict
 
-from .work_task_evidence import git
+from ai_work_tasks.tasks.work_task_evidence import git
 
 MENU_FILES = ('src/router/menu.js', 'src/router/menu.ts', 'router/menu.js', 'router/menu.ts')
 JS_TOKENS = re.compile(

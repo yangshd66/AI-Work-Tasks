@@ -12,9 +12,9 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from .runtime import atomic, disk_lock, json_text
-from .work_task_evidence import local_project
-from .work_task_plan import repo_catalog
+from ai_work_tasks.runtime import atomic, disk_lock, json_text
+from ai_work_tasks.tasks.work_task_evidence import local_project
+from ai_work_tasks.tasks.work_task_plan import repo_catalog
 
 THREAD_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|thr_[a-z0-9_-]{1,100}', re.I)
 

@@ -12,11 +12,11 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 
-from .runtime import TZ, atomic, configuration, json_text, local_path, service_hosts, service_url
-from .work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
-from .work_task_routes import component_score, route_component_scopes
+from ai_work_tasks.runtime import TZ, atomic, configuration, json_text, local_path, service_hosts, service_url
+from ai_work_tasks.tasks.work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
+from ai_work_tasks.tasks.work_task_routes import component_score, route_component_scopes
 
-from .zentao_tasks import SameSiteRedirect, ZenTaoError
+from ai_work_tasks.integrations.zentao_tasks import SameSiteRedirect, ZenTaoError
 FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
 DAILY_TARGET = 8       # the reference load for a day; below it the page nudges to supplement
 DAILY_CEILING = 10     # hours may still be supplemented up to here; beyond it only a warning is shown
@@ -129,7 +129,7 @@ def gitlab_api(root):
     base = service_url(settings.get('gitlab_url'))
     token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
     if settings.get('gitlab_keyring'):
-        from .workspace_connections import stored_secret
+        from ai_work_tasks.core.workspace_connections import stored_secret
         try:
             token = stored_secret(settings, 'gitlab')
         except ValueError:
@@ -265,7 +265,7 @@ def connect_gitlab(root, folder):
     else:
         token = os.environ.get('WORK_TASK_GITLAB_TOKEN', '')
         if settings.get('gitlab_keyring'):
-            from .workspace_connections import stored_secret
+            from ai_work_tasks.core.workspace_connections import stored_secret
             token = stored_secret(settings, 'gitlab')
         token_file = settings.get('gitlab_token_file')
         if not token and token_file:

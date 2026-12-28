@@ -13,12 +13,12 @@ import time
 from urllib.parse import urlencode
 import uuid
 
-from .runtime import atomic, now
-from .work_task_development import codex_command, open_codex
-from .work_task_evidence import git, local_project
-from .work_task_plan import in_version
-from .workspace_skills import selected_skills
-from .workspace_labels import LABEL_NAMES, LABEL_RULES
+from ai_work_tasks.runtime import atomic, now
+from ai_work_tasks.tasks.work_task_development import codex_command, open_codex
+from ai_work_tasks.tasks.work_task_evidence import git, local_project
+from ai_work_tasks.tasks.work_task_plan import in_version
+from ai_work_tasks.integrations.workspace_skills import selected_skills
+from ai_work_tasks.core.workspace_labels import LABEL_NAMES, LABEL_RULES
 
 
 INSTRUCTIONS = {

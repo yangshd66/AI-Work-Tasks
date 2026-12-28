@@ -8,11 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
-from .runtime import app_name, configuration, default_data_dir
-from .work_task_materials import MAX_UPLOAD
-from . import work_tasks, workspace
-from .workspace_ai import Runs
-from .zentao_tasks import ZenTaoError
+from ai_work_tasks.runtime import app_name, configuration, default_data_dir
+from ai_work_tasks.tasks.work_task_materials import MAX_UPLOAD
+from ai_work_tasks.tasks import work_tasks
+from ai_work_tasks.workbench import workspace
+from ai_work_tasks.integrations.workspace_ai import Runs
+from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 
 
 def reset_role(root):
@@ -96,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path in workspace.ASSETS:
                 asset, mime = workspace.ASSETS[url.path]
                 charset = '' if mime.startswith('image/') else '; charset=utf-8'
-                return self.send(200, (Path(__file__).parent / asset).read_bytes(), mime + charset)
+                return self.send(200, workspace.read_asset(asset), mime + charset)
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
                 return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))

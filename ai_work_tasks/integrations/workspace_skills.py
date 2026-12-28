@@ -6,7 +6,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .runtime import atomic, disk_lock, json_text
+from ai_work_tasks.runtime import atomic, disk_lock, json_text
 
 
 EXAMPLES = {

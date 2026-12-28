@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#11694f">
+  <meta name="theme-color" content="#c2542d">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="AI Work">
@@ -22,11 +22,11 @@
   <aside>
     <div class="brand"><svg class="art" aria-hidden="true" viewBox="0 0 36 36">
       <defs><linearGradient id="logo-fill" x1="0" y1="0" x2=".4" y2="1">
-        <stop stop-color="#17805d"/><stop offset="1" stop-color="#074a3b"/>
+        <stop stop-color="var(--accent)"/><stop offset="1" stop-color="color-mix(in srgb, var(--accent) 78%, #000)"/>
       </linearGradient></defs>
         <rect width="36" height="36" rx="10" fill="url(#logo-fill)"/>
         <path d="m8 18 6.5 6.5L28 10.5" stroke="white" stroke-width="3.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M8 11h6M23 25h5" stroke="#b9f1aa" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M8 11h6M23 25h5" stroke="var(--accent-text)" opacity=".75" stroke-width="3.2" stroke-linecap="round"/>
       </svg>AI Work</div>
     <nav aria-label="工作台">
       <small>工作台</small>
@@ -40,12 +40,7 @@
       <a class="nav" href="/workspace#skills" title="Skills 仓库"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM11 4v16M14 5l4-1 3 15-4 1z"/></svg>Skills 仓库</a>
     </nav>
     <div class="bottom">
-      <div class="theme-picker" role="group" aria-label="主题">
-        <button type="button" class="theme-dot mint" data-theme-next title="薄荷主题" aria-label="薄荷主题"><i></i></button>
-        <button type="button" class="theme-dot violet" data-theme-next title="霓虹主题" aria-label="霓虹主题"><i></i></button>
-        <button type="button" class="theme-dot aurora" data-theme-next title="极光主题" aria-label="极光主题"><i></i></button>
-      </div>
-      <a class="nav" href="/workspace#settings" title="连接设置"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h10m4 0h2M4 12h3m4 0h9M4 18h8m4 0h4M18 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM16 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>连接设置</a>
+      <a class="nav" href="/workspace#settings" title="设置"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h10m4 0h2M4 12h3m4 0h9M4 18h8m4 0h4M18 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM16 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"/></svg>设置</a>
       <a class="who" href="/workspace#home" id="role-link" title="返回工作台">
         <i><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10"/></svg></i>
         <span><strong id="role-name">工作台</strong><small>返回工作台</small></span>

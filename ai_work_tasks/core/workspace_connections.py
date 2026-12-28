@@ -6,12 +6,12 @@ import uuid
 from datetime import timedelta, date
 from pathlib import Path
 
-from .runtime import atomic, configuration, json_text, service_url
-from .project_settings import read_workspace
-from .work_task_plan import connect_gitlab
-from .work_tasks import TaskStore, clean, monday, workday
-from .zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
-from .workspace_ai import TOOLS as TOOL_ORDER
+from ai_work_tasks.runtime import atomic, configuration, json_text, service_url
+from ai_work_tasks.core.project_settings import read_workspace
+from ai_work_tasks.tasks.work_task_plan import connect_gitlab
+from ai_work_tasks.tasks.work_tasks import TaskStore, clean, monday, workday
+from ai_work_tasks.integrations.zentao_tasks import ZenTao, ZenTaoError, login_file, task_id
+from ai_work_tasks.integrations.workspace_ai import TOOLS as TOOL_ORDER
 
 FIELDS = ('zentao_url', 'zentao_account', 'gitlab_url', 'gitlab_account',
           'git_root', 'git_name', 'git_email')
