@@ -103,14 +103,22 @@ def state(root):
         info = meta.get(agent, {})
         login = str(info.get('login') or 'unknown')
         login_account = str(info.get('login_account') or '')
-        if agent != 'custom' and not mine:
-            # An agent that is already signed in on this machine works without binding anything:
-            # it needs no "add account" card or login status here. Only show it as a quiet
-            # "signed in, usable directly" row; agents that are not signed in are left out.
-            if login == 'in':
-                standalone.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
-                                       login_account=login_account))
-            continue
+        # Antumi-style: every built-in agent gets its own group with「添加账号」, even when
+        # nothing is bound yet. A tool that is already signed in on this machine shows a
+        # synthetic「当前 · 已登录」card (from the tool's own login record) so the user sees
+        # the account, can「重新登录」or「改名」(which creates a bound row) — instead of the
+        # agent silently disappearing from this page.
+        virtual = None
+        if agent != 'custom' and not mine and login == 'in':
+            virtual = dict(id='', agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
+                           label=login_account or AGENT_NAMES.get(agent, agent), email=login_account, plan='',
+                           model='', base_url='', has_key=False, created_at='', active=True,
+                           login='in', login_account=login_account,
+                           usage=dict(percent=None, reset_at='', updated_at=''), note='本机工具登录', virtual=True)
+            mine = [virtual]
+            items.append(virtual)
+            standalone.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
+                                   login_account=login_account))
         groups.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
                            login=login, login_account=login_account,
                            login_cmd=str(info.get('login_cmd') or ''),
@@ -118,7 +126,8 @@ def state(root):
                            login_exec=agent in ('codex', 'claude', 'cursor'),
                            docs=str(info.get('docs') or ''),
                            active=str(block['active'].get(agent) or ''),
-                           accounts=[item['id'] for item in mine]))
+                           virtual=bool(virtual),
+                           accounts=[item['id'] for item in mine if item['id']]))
     return dict(accounts=items, groups=groups, standalone=standalone, active=block['active'],
                 autoSwitch=block['autoSwitch'], agent_ids=list(AGENT_IDS),
                 agent_names=AGENT_NAMES)
@@ -199,11 +208,53 @@ def save(root, body):
     return ident
 
 
+def _materialise(block, agent):
+    """Turn the tool's own login into a bound row (id '') so it can carry a name / usage."""
+    row = next((r for r in block['items'] if r['id'] == '' and r.get('agent') == agent), None)
+    if row is None:
+        row = dict(id=uuid.uuid4().hex[:12], agent=agent, created_at=now().isoformat(timespec='seconds'),
+                   email=agents.account_meta(agent).get('login_account') or '', plan='', model='', base_url='',
+                   usage={'percent': None, 'reset_at': '', 'updated_at': ''})
+        row['label'] = AGENT_NAMES.get(agent, agent)
+        block['items'].append(row)
+        if not block['active'].get(agent):
+            block['active'][agent] = row['id']
+    return row
+
+
+def rename(root, ident, label, agent=''):
+    """Change only the display name of an account (Antumi「改名」). An empty ``ident`` means
+    the tool's own login card: materialise it into a bound row first."""
+    ident = str(ident or '').strip()
+    label = str(label or '').strip()[:80]
+    if not label:
+        raise ValueError('请填写账号名称。')
+    cfg, block = _store(root)
+    if not ident:
+        agent = str(agent or '').strip()
+        if agent not in AGENT_IDS or agent == 'custom':
+            raise ValueError('账号不存在，请刷新。')
+        row = _materialise(block, agent)
+    else:
+        row = next((r for r in block['items'] if r['id'] == ident), None)
+        if not row:
+            raise ValueError('账号不存在，请刷新。')
+    row['label'] = label
+    row['updated_at'] = now().isoformat(timespec='seconds')
+    _save(root, cfg, block)
+
+
 def update_usage(root, body):
     """Record a manually measured monthly usage (0–100%) and when the quota resets."""
     cfg, block = _store(root)
     ident = str(body.get('id') or '').strip()
-    row = next((r for r in block['items'] if r['id'] == ident), None)
+    if not ident:
+        agent = str(body.get('agent') or '').strip()
+        if agent not in AGENT_IDS or agent == 'custom':
+            raise ValueError('账号不存在，请刷新。')
+        row = _materialise(block, agent)
+    else:
+        row = next((r for r in block['items'] if r['id'] == ident), None)
     if not row:
         raise ValueError('账号不存在，请刷新。')
     raw = body.get('percent')
@@ -266,6 +317,9 @@ def action(root, name, body):
         return state(root)
     if name == 'account-usage':
         update_usage(root, body)
+        return state(root)
+    if name == 'account-rename':
+        rename(root, body.get('id'), body.get('label'), body.get('agent'))
         return state(root)
     if name == 'account-delete':
         remove(root, str(body.get('id') or ''))

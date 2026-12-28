@@ -23,6 +23,10 @@ from ai_work_tasks.tasks.work_task_evidence import git
 from ai_work_tasks.integrations.workspace_ai import Runs
 from ai_work_tasks.core.workspace_labels import LABEL_RULES
 
+# Captured before any test patches it: setUp() neutralises the Gatekeeper probe for the whole
+# suite (it depends on the real machine), and the one test that exercises the probe needs the original.
+_REAL_GATEKEEPER = __import__('ai_work_tasks.integrations.workspace_agents', fromlist=['x']).gatekeeper_verdict
+
 
 @contextmanager
 def serving(server):
@@ -111,7 +115,8 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         elif self.path.startswith('/my-task-assignedTo-'):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01'),
-                               dict(task, id=21, status='closed')], pager={'pageTotal': 1})
+                               dict(task, id=21, status='closed'),
+                               dict(task, id=22, status='pause', name='已暂停的任务')], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
             data = dict(task=task, project=dict(id=1, name='项目'),
                         story=dict(title='需求标题', spec='<p>需求正文</p>', verify='<p>通过条件</p>'))
@@ -158,6 +163,12 @@ class WorkspaceTests(unittest.TestCase):
         probe = patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('in', ''))
         probe.start()
         self.addCleanup(probe.stop)
+        # Same for Gatekeeper: whether the real codex on this Mac is notarised must not leak into
+        # the suite. Tests about the blocked state patch ``gatekeeper_verdict`` themselves.
+        gate = patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict',
+                     return_value=dict(ok=True, reason='', path='', fix=''))
+        gate.start()
+        self.addCleanup(gate.stop)
         self.ws.action('role', {'role': self.role})
         # Most tests exercise the workbench behind the first-run gate. Mark both services as
         # configured through external credential files (no keyring in tests); individual tests that
@@ -1291,9 +1302,10 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
 
     def test_accounts_bind_models_and_never_return_secrets(self):
         state = self.call('accounts-state')
-        self.assertEqual(state['accounts'], [])
+        # Nothing bound yet: only virtual cards derived from the tools' own logins.
+        self.assertFalse([a for a in state['accounts'] if a['id']])
         state = self.call('account-save', agent='codex', label='工作账号', email='me@example.test')
-        codex = next(a for a in state['accounts'] if a['agent'] == 'codex')
+        codex = next(a for a in state['accounts'] if a['agent'] == 'codex' and a['id'])
         self.assertTrue(codex['active'])
         state = self.call('account-save', agent='claude', label='备用 Claude')
         self.assertEqual(sum(1 for a in state['accounts'] if a['agent'] == 'claude'), 1)
@@ -1423,23 +1435,106 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
         self.assertEqual(captured['body']['model'], 'glm-5.4')
         self.assertEqual(captured['body']['messages'][-1], {'role': 'user', 'content': '自定义你好'})
 
+    def test_gatekeeper_precheck_never_launches_a_blocked_codex(self):
+        """A signed-but-unnotarised native binary is reported as blocked and is never launched for
+        version detection (that launch is what triggers the「已阻止恶意软件」dialog). Shell / Node
+        launchers and "valid but not an app" binaries are not blocked."""
+        from ai_work_tasks.integrations import workspace_agents as agents
+        fake = self.root / 'codex'
+        fake.write_bytes(b'\xcf\xfa\xed\xfe' + b'\0' * 32)
+        self.assertTrue(agents._is_mach_o(fake))
+        script = self.root / 'cursor-agent'
+        script.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        self.assertFalse(agents._is_mach_o(script))
+
+        def spctl(*args, **kwargs):
+            class R:
+                def __init__(self, code, text): self.returncode, self.stderr, self.stdout = code, text, ''
+            return R(3, 'x: rejected\nsource=Unnotarized Developer ID\n')
+        with patch('ai_work_tasks.integrations.workspace_agents.shutil.which',
+                   side_effect=lambda n: '/usr/bin/spctl' if n == 'spctl' else None), \
+             patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict', _REAL_GATEKEEPER), \
+             patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
+            agents._GATEKEEPER_CACHE.clear()
+            blocked = agents.gatekeeper_verdict(str(fake))
+            self.assertFalse(blocked['ok'])
+            self.assertIn('未经 Apple 公证', blocked['reason'])
+            self.assertIn('xattr -dr com.apple.quarantine', blocked['fix'])
+            # Cached per path.
+            self.assertIs(blocked, agents.gatekeeper_verdict(str(fake)))
+            # A launcher script is never assessed → never blocked.
+            self.assertTrue(agents.gatekeeper_verdict(str(script))['ok'])
+            # Version detection must not spawn the blocked binary; it falls back to package.json.
+            # Real layout: <pkg>/bin/codex.js + <pkg>/package.json.
+            pkg = self.root / '@openai' / 'codex' / 'package.json'
+            pkg.parent.mkdir(parents=True)
+            pkg.write_text('{"version": "0.180.0"}', encoding='utf-8')
+            launcher = self.root / '@openai' / 'codex' / 'bin' / 'codex.js'
+            launcher.parent.mkdir()
+            launcher.write_text('// launcher', encoding='utf-8')
+            agents._GATEKEEPER_CACHE.clear()
+            with patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict', _REAL_GATEKEEPER), \
+                 patch('ai_work_tasks.integrations.workspace_agents._codex_native_binary', return_value=str(fake)), \
+                 patch('ai_work_tasks.integrations.workspace_agents.shutil.which',
+                       side_effect=lambda n: '/usr/bin/spctl' if n == 'spctl' else None), \
+                 patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
+                self.assertEqual(agents._run_version(str(launcher)), '0.180.0')
+            # "valid but does not seem to be an app" (Claude Code's bun binary) is fine.
+            agents._GATEKEEPER_CACHE.clear()
+            fine = self.root / 'claude.exe'
+            fine.write_bytes(b'\xcf\xfa\xed\xfe' + b'\0' * 32)
+            with patch('ai_work_tasks.integrations.workspace_agents.subprocess.run',
+                       side_effect=lambda *a, **k: type('R', (), {'returncode': 3, 'stdout': '',
+                                             'stderr': 'y: rejected (the code is valid but does not seem to be an app)'})()):
+                self.assertTrue(agents.gatekeeper_verdict(str(fine))['ok'])
+            # require_ready refuses to start a blocked tool with the fix in the message.
+            from ai_work_tasks.runtime import atomic, json_text, configuration
+            cfg = configuration(self.root)
+            cfg['agents'] = {'codex': True}
+            atomic(self.root / 'local.json', json_text(cfg))
+            agents._GATEKEEPER_CACHE.clear()
+            with patch('ai_work_tasks.integrations.workspace_agents._command_for', return_value=str(fake)), \
+                 patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
+                with self.assertRaisesRegex(ValueError, '被 macOS 拦截'):
+                    agents.require_ready(self.root, 'codex')
+
     def test_accounts_page_hides_signed_in_agents_without_binding(self):
-        """A signed-in agent works without binding: no add-account card, shown as a quiet row instead."""
+        """Antumi-style accounts page: every built-in agent gets a group with「添加账号」; a signed-in
+        tool shows a virtual「当前 · 已登录」card from its own login record (nothing bound yet)."""
         state = self.call('accounts-state')
-        self.assertEqual(state['accounts'], [])
-        self.assertEqual([g['id'] for g in state['groups']], ['custom'])
+        # Virtual cards carry the tool's own login; they are not stored rows.
+        virtual = [a for a in state['accounts'] if a.get('virtual')]
+        self.assertEqual({a['agent'] for a in virtual}, {'codex', 'claude', 'cursor', 'dsh', 'codebuddy', 'workbuddy'})
+        self.assertTrue(all(a['active'] and a['login'] == 'in' and a['id'] == '' for a in virtual))
+        self.assertEqual([g['id'] for g in state['groups']],
+                         ['codex', 'claude', 'cursor', 'dsh', 'codebuddy', 'workbuddy', 'custom'])
         self.assertEqual({s['id'] for s in state['standalone']}, {'codex', 'claude', 'cursor', 'dsh', 'codebuddy', 'workbuddy'})
-        self.assertNotIn('codex', {g['id'] for g in state['groups']})
-        # Binding one account moves that agent into the grouped list; others stay unbound and hidden.
+        # Binding a real account to codex replaces its virtual card.
         state = self.call('account-save', agent='codex', label='工作账号', email='me@example.test')
-        self.assertEqual([g['id'] for g in state['groups']], ['codex', 'custom'])
-        self.assertEqual(state['groups'][0]['accounts'], [state['accounts'][0]['id']])
+        codex_rows = [a for a in state['accounts'] if a['agent'] == 'codex']
+        self.assertEqual(len(codex_rows), 1)
+        self.assertFalse(codex_rows[0].get('virtual'))
+        self.assertEqual(state['groups'][0]['accounts'], [codex_rows[0]['id']])
         self.assertNotIn('codex', {s['id'] for s in state['standalone']})
-        # Signed-out agents are never shown as groups or rows.
+        #「改名」on a virtual card materialises it into a bound row carrying the new name.
+        state = self.call('account-rename', id='', agent='claude', label='我的 Claude')
+        claude = next(a for a in state['accounts'] if a['agent'] == 'claude')
+        self.assertEqual((claude['label'], claude['id'] != ''), ('我的 Claude', True))
+        self.assertNotIn('claude', {s['id'] for s in state['standalone']})
+        # Renaming a bound row only changes the label.
+        state = self.call('account-rename', id=codex_rows[0]['id'], label='公司账号')
+        self.assertEqual(next(a for a in state['accounts'] if a['id'] == codex_rows[0]['id'])['label'], '公司账号')
+        with self.assertRaisesRegex(ValueError, '账号名称'):
+            self.call('account-rename', id=codex_rows[0]['id'], label='   ')
+        # Signed-out agents keep their group (with a login entry) but lose the virtual card.
         with patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('out', '')):
             state = self.call('accounts-state')
-        self.assertEqual([g['id'] for g in state['groups']], ['codex', 'custom'])
+        self.assertEqual([g['id'] for g in state['groups']],
+                         ['codex', 'claude', 'cursor', 'dsh', 'codebuddy', 'workbuddy', 'custom'])
         self.assertEqual(state['standalone'], [])
+        self.assertFalse(any(a.get('virtual') for a in state['accounts']))
+        self.assertEqual(state['groups'][2]['login'], 'out')
+        self.assertTrue(state['groups'][2]['login_exec'])
 
     def test_agent_login_runs_command_and_streams_output(self):
         from ai_work_tasks.integrations import workspace_chat as chat
@@ -1546,15 +1641,38 @@ sys.exit(1)
             listing = self.call('bugs-state')
             self.assertEqual([b['id'] for b in listing['bugs']], ['77'])
             self.assertEqual(listing['bugs'][0]['opened_by'], '鲍勃')
-            # Candidates: the local 修 Bug task + remote unfinished tasks assigned to alice (18, 20).
-            # 19 belongs to bob and 21 is closed, so both are left out.
+            # Candidates: the local 修 Bug task + remote tasks assigned to alice. Open ones are
+            # selectable; done / paused / closed ones stay listed but are marked unselectable
+            # (user rule: 已完成 and 已暂停 can never be picked). 19 belongs to bob → not listed.
             options = {row['key']: row for row in listing['tasks']}
             self.assertEqual(options[task['key']]['source'], 'local')
+            self.assertTrue(options[task['key']]['selectable'])
             self.assertIn('zt-18', options)
             self.assertTrue(options['zt-18']['remote'])
+            self.assertTrue(options['zt-18']['selectable'])
             self.assertIn('zt-20', options)
             self.assertNotIn('zt-19', options)
-            self.assertNotIn('zt-21', options)
+            self.assertIn('zt-21', options)
+            self.assertEqual((options['zt-21']['status'], options['zt-21']['selectable']), ('closed', False))
+            self.assertIn('zt-22', options)
+            self.assertEqual((options['zt-22']['status'], options['zt-22']['selectable']), ('pause', False))
+            # Binding to a closed / paused task is refused server-side, even if the client sends it.
+            with self.assertRaisesRegex(ValueError, '已完成或已暂停'):
+                self.call('bug-bind-task', id='77', key='zt-21')
+            with self.assertRaisesRegex(ValueError, '已完成或已暂停'):
+                self.call('bug-bind-task', id='77', key='zt-22')
+            # A local 修 Bug task that has reached the「已发布」stage (done) is listed but unselectable.
+            from ai_work_tasks.runtime import atomic as _a, json_text as _j
+            local_data = self.ws.read()
+            local_data['tasks'][task['key']]['workspace']['stage'] = 'done'
+            _a(self.root / 'workspace.json', _j(local_data))
+            again = self.call('bugs-state')
+            row = next(r for r in again['tasks'] if r['key'] == task['key'])
+            self.assertEqual((row['status'], row['selectable']), ('done', False))
+            with self.assertRaisesRegex(ValueError, '已完成或已暂停'):
+                self.call('bug-bind-task', id='77', key=task['key'])
+            local_data['tasks'][task['key']]['workspace']['stage'] = 'dev'
+            _a(self.root / 'workspace.json', _j(local_data))
             opened = self.call('bug-open', id='77')['bug']
             self.assertEqual(opened['title'], '登录后白屏')
             # Bind to the remote ZenTao task: it is imported into this week and becomes a 修 Bug task.

@@ -77,6 +77,7 @@ const icons = {
   terminal:'m5 8 4 4-4 4m6 0h6', account:'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20a8 8 0 0 1 16 0',
   key:'M15 9a5 5 0 1 0-4.7 5L12 16l2 2h3v-3l-2-2-2-2',
   stop:'M7 7h10v10H7z', filter:'M4 6h16M7 12h10M10 18h4', image:'M4 5h16v14H4zM8 11l3 3 2-2 3 3M9 8h.01',
+  more:'M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
 };
 const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
   <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -764,8 +765,12 @@ function monthPercent(today) {
 function statusAccount() {
   const accounts = state.accounts?.accounts || [];
   const activeMap = state.accounts?.active || {};
-  const active = accounts.filter(a => activeMap[a.agent] === a.id);
-  return active[0] || null;
+  // A bound row is current when the block points at its id. A virtual row (id === '',「本机登录」)
+  // stands in for the tool itself, so it is current whenever that tool has no bound row in use.
+  const active = accounts.filter(a => a.id && activeMap[a.agent] === a.id);
+  if (active.length) return active[0];
+  const used = new Set(Object.entries(activeMap).filter(([, id]) => id).map(([agent]) => agent));
+  return accounts.find(a => a.virtual && !used.has(a.agent)) || null;
 }
 function relativeTime(value) {
   if (!value) return '';
@@ -795,7 +800,7 @@ function statusbar() {
   const brief = state.agents_brief || {updates: 0};
   const updates = Number(brief.updates) || 0;
   const account = statusAccount();
-  const accountLabel = account ? (account.label || account.email || account.id.slice(0, 8)) : '未绑定账号';
+  const accountLabel = account ? (account.label || account.email || account.agent_name || account.agent || '当前账号') : '未绑定账号';
   const accountPct = account && typeof account.usage?.percent === 'number' ? account.usage.percent : null;
   const monthPct = monthPercent(state.today);
   const tip = account ? usageTip(account) : null;
@@ -2038,9 +2043,10 @@ async function loadDay(date = state.today) {
 }
 async function openDay(date = state.today) {
   dayTab = 'draft';
+  // Batch actions (生成任务 / 全部完成) live in the tab row inside the dialog; the footer keeps
+  // save + close so the two rows do not repeat each other.
   pop('今日工时', `<div id="day-body">${loading('正在读取工时…', true)}</div>`,
-    button('day-generate', '按 Git 记录生成草稿', 'sync') + button('day-save', '保存草稿', 'check') +
-    button('day-submit', '确认写入禅道', 'arrow-up', 'primary'), 'day', true);
+    button('day-save', '保存草稿', 'check') + button('close', '关闭', '', 'quiet'), 'day', true);
   try { await loadDay(date); } catch (error) { $('#day-body').innerHTML = `<p class="warning">${h(error.message)}</p>`; return; }
   renderDay();
 }
@@ -2080,7 +2086,12 @@ function renderDay() {
         ${s.supplement ? `<span class="hint">还可补充到 ${s.supplement.ceiling}h</span>` : ''}</div></div>
     ${blockers.length ? `<p class="message warning">${blockers.map(h).join('；')}</p>` : ''}
     <div class="day-tabs"><button type="button" class="${dayTab === 'draft' ? 'current' : ''}" data-action="day-tab" data-id="draft">工时草稿</button>
-      <button type="button" class="${dayTab === 'stats' ? 'current' : ''}" data-action="day-tab" data-id="stats">每周统计</button></div>
+      <button type="button" class="${dayTab === 'stats' ? 'current' : ''}" data-action="day-tab" data-id="stats">每周统计</button>
+      ${dayTab === 'draft' ? `<span class="day-batch">
+        ${supplementRoom(s) > 0 ? `<button type="button" class="quiet" data-action="day-supplement-open" data-tip="从尚未记工时的任务里补几小时">${icon('plus')}补充工时</button>` : ''}
+        <button type="button" class="quiet" data-action="day-generate" id="day-batch-generate" ${s.generation_blockers?.length ? 'disabled' : ''} data-tip="按当天 Git 提交一键生成全部草稿">${icon('sync')}生成任务</button>
+        <button type="button" class="primary" data-action="day-submit-all" id="day-batch-submit" ${!draftRows.length || pending.length ? 'disabled' : ''} data-tip="把当天全部草稿一次写入禅道">${icon('check')}全部完成</button>
+      </span>` : ''}</div>
     <div ${dayTab === 'draft' ? '' : 'hidden'} id="day-draft-panel">
       ${s.logs.length ? `<details class="day-logged"><summary>禅道已记录 ${s.logs.length} 条 · ${logSum}h</summary>
         ${s.logs.map(l => `<div class="day-row written"><span class="hours-num">${hourText(l.hours)}h</span><span class="clip">${h(l.work)}</span></div>`).join('')}</details>` : ''}
@@ -2091,9 +2102,42 @@ function renderDay() {
     <div ${dayTab === 'stats' ? '' : 'hidden'} id="day-stats-panel">
       <table class="day-stats"><thead><tr><th>周</th><th class="numeric">合计</th><th class="numeric">已写入</th><th class="numeric">草稿</th></tr></thead><tbody>${stats}</tbody></table>
     </div>`;
-  $('#day-submit') && ($('#day-submit').disabled = !draftRows.length || pending.length > 0);
+  $('#day-batch-submit') && ($('#day-batch-submit').disabled = !draftRows.length || pending.length > 0);
   $('#day-save') && ($('#day-save').disabled = !draftRows.length && !$('[name=task_id]', host)?.value);
   $('#day-date')?.addEventListener('change', e => { if (e.target.value) openDay(e.target.value); });
+}
+/*「全部完成」: write every draft row of the day to ZenTao in one go (same server path as the
+   footer「确认写入禅道」, so locked-day / ceiling / version checks are unchanged). */
+async function daySubmitAll() {
+  const rows = (dayState?.draft?.rows || []).filter(r => r.status === 'draft');
+  if (!rows.length) throw new Error('没有可写入的草稿。');
+  const tasks = new Set(rows.map(r => r.task_id));
+  if (!confirm(`全部完成：把 ${dayState.date} 的 ${rows.length} 条草稿（${tasks.size} 个任务）一次写入禅道？\n\n写入后不可修改。`)) return;
+  await daySubmit();
+}
+/* ---- 补充工时（用户自选小时数；范围 1 … min(上限 − 当前合计, 任务可用容量)，与独立工时页同一套后端规则） ---- */
+function supplementRoom(s = dayState) {
+  const room = s?.supplement;
+  if (!room) return 0;
+  const draft = (s.draft?.rows || []).filter(r => r.status === 'draft').reduce((t, r) => t + Number(r.hours || 0), 0);
+  const written = (s.draft?.rows || []).filter(r => r.status === 'written').reduce((t, r) => t + Number(r.hours || 0), 0)
+    + (s.logs || []).reduce((t, l) => t + Number(l.hours || 0), 0);
+  const total = Number(room.total ?? (draft + written));
+  return Math.max(0, Math.min(Number(room.ceiling || 10) - total, Number(room.capacity || 0)));
+}
+function daySupplementDialog() {
+  const room = dayState?.supplement || {total: 0, ceiling: 10, extended: 12, capacity: 0};
+  const max = supplementRoom();
+  if (max < 1) throw new Error(Number(room.capacity || 0) < 1 ? '当前没有可补充的任务工时。' : `已达每日 ${room.ceiling} 小时上限，不可再补充。`);
+  const chips = [];
+  for (let hour = 1; hour <= Math.min(max, 6); hour++) chips.push(hour);
+  if (max > 6) chips.push(max);
+  pop('补充工时', `<div class="stack small-gap" id="supplement-body">
+      <p class="hint" style="margin:0">从当天尚未记工时的任务里补几小时。可补充 <b>1–${max}</b> 小时（当前合计 ${hourText(room.total ?? 0)}h，上限 ${room.ceiling}h）。</p>
+      <div class="day-supplement-chips">${chips.map((n, i) => `<button type="button" class="chip${i === Math.min(1, chips.length - 1) ? ' current' : ''}" data-action="day-supplement-pick" data-id="${n}" aria-pressed="${i === Math.min(1, chips.length - 1)}">${n}h</button>`).join('')}</div>
+      ${input('hours', '或填写小时数', String(chips[Math.min(1, chips.length - 1)] || 1), '', 'type="number" min="1" max="' + max + '" step="1"')}
+    </div>`,
+    button('close', '取消', '', 'quiet') + button('day-supplement-save', '补充', 'check', 'primary'), 'day-supplement');
 }
 function collectDayRows() {
   const host = $('#day-body');
@@ -2127,15 +2171,15 @@ async function daySubmit() {
   notice(warning || '已写入禅道。', !!warning);
 }
 async function dayGenerate() {
-  const b = $('#day-generate');
-  b.disabled = true; b.textContent = '正在读取 Git 记录…';
+  const b = $('#day-batch-generate');
+  if (b) { b.disabled = true; b.classList.add('is-loading'); }
   try {
     dayState = await request('/api/work-tasks/generate', {date: dayState.date, version: dayState.draft.version});
     renderDay();
     const warning = (dayState.warnings || []).join('\n');
     notice(warning || `已生成 ${dayState.generated ?? 0} 条草稿，请核对。`, !!warning && !dayState.generated);
   } catch (error) { notice(error.message, true); }
-  finally { if ($('#day-generate')) { b.disabled = false; b.innerHTML = icon('sync') + '按 Git 记录生成草稿'; } }
+  finally { if (b?.isConnected) { b.disabled = false; b.classList.remove('is-loading'); } }
 }
 function switchTab(id) {
   tab = id;
@@ -2333,20 +2377,31 @@ function bugBindDialog(id) {
   const candidates = bugsState?.tasks || [];
   const local = candidates.filter(t => t.source !== 'zentao');
   const remote = candidates.filter(t => t.source === 'zentao' && t.key !== bound);
+  // Open tasks first, then the closed ones (greyed out) so the list stays informative.
+  const closedStatus = new Set(['done', 'pause', 'closed', 'cancel']);
+  const isOpen = t => t.selectable !== false && !closedStatus.has(t.status);
+  const ordered = [...candidates.filter(isOpen), ...candidates.filter(t => !isOpen(t))];
   const label = t => {
     const st = t.status ? `（${statusNames[t.status] || t.status}）` : '';
     const dead = t.deadline && !t.deadline.startsWith('0000') ? ` · 截止 ${t.deadline.slice(5)}` : '';
     return `${t.source === 'zentao' ? '#' + t.key.slice(3) + ' ' : '本地 · '}${t.name}${st}${dead}`;
   };
-  const items = candidates.map(t => [t.key, label(t)]);
+  const openCount = candidates.filter(isOpen).length;
+  const closedCount = candidates.length - openCount;
   const hint = candidates.length
-    ? `共 ${candidates.length} 个可选任务：本地修 Bug 任务 ${local.length} 个，远端未完成任务 ${remote.length} 个。`
+    ? `共 ${candidates.length} 个任务：可选 ${openCount} 个（本地修 Bug 任务 ${local.filter(isOpen).length} 个，远端未完成任务 ${remote.filter(isOpen).length} 个）${closedCount ? `，已完成 / 已暂停 ${closedCount} 个（不可选）` : ''}。`
     : '还没有可选任务，可以直接新建一个「修 Bug」任务。';
-  pop(`绑定 Bug #${h(id)} 到任务`, `<div class="stack small-gap">
+  // Native <select> with disabled options: done / paused tasks are listed but cannot be picked.
+  const picker = candidates.length ? `<label>选择任务（本地修 Bug 任务 / 远端未完成任务）
+      <select name="key">
+        <option value="">请选择…</option>
+        ${ordered.map(t => `<option value="${h(t.key)}" ${t.key === bound ? 'selected' : ''} ${isOpen(t) ? '' : 'disabled'}>${h(label(t))}${isOpen(t) ? '' : ' — 不可选'}</option>`).join('')}
+      </select></label>` : '';
+  return pop(`绑定 Bug #${h(id)} 到任务`, `<div class="stack small-gap">
       <p>将 Bug <strong>#${h(id)}</strong> ${h(row.title || '')} 绑定到任务；绑定后可在任务页按步骤修复并回写禅道。</p>
       <p class="hint" style="margin-top:0">${hint}</p>
-      ${candidates.length ? select('key', '选择任务（本地修 Bug 任务 / 远端未完成任务）', Object.fromEntries(items), bound || '') : ''}
-      <label class="tick"><input type="checkbox" name="create_new" value="1" ${candidates.length ? '' : 'checked'}> 新建「修 Bug」任务并绑定</label>
+      ${picker}
+      <label class="tick"><input type="checkbox" name="create_new" value="1" ${candidates.some(isOpen) ? '' : 'checked'}> 新建「修 Bug」任务并绑定</label>
     </div>`,
     button('close', '取消', '', 'quiet') + button('bug-bind-submit', '绑定并打开任务', 'check', 'primary', data(id)), 'bug-bind');
 }
@@ -2354,6 +2409,10 @@ async function bugBindSubmit(id) {
   const form = $('#dialog-body');
   const values = formData(form);
   const createNew = !!values.create_new || !values.key;
+  if (!createNew) {
+    const picked = (bugsState?.tasks || []).find(t => t.key === values.key);
+    if (picked && picked.selectable === false) throw new Error(`「${picked.name}」已完成或已暂停，不能再绑定 Bug。请选择一个进行中的任务。`);
+  }
   if (!createNew && !values.key) throw new Error('请选择一个任务，或勾选新建任务。');
   const result = await post('bug-bind-task', createNew ? {id} : {id, key: values.key});
   closeModal(true);
@@ -2511,29 +2570,38 @@ function agentLoginText(row) {
 }
 function agentPanel(row) {
   const ready = row.state === 'ready';
+  const gate = row.gatekeeper || {};
+  const blocked = row.state === 'blocked';
   const line = !row.installed ? '未安装：按下面的步骤安装后再回来启用。'
-    : row.state === 'login' ? '已安装但未登录：请在下面点「登录」完成登录，启用后启动仍会被拦截。'
+    : blocked ? '已被 macOS 拦截：该工具的二进制未经 Apple 公证，系统会在启动时弹「已阻止恶意软件」并终止进程。按下面「处理方法」解除一次即可。'
+    : row.state === 'login' ? '已安装但未登录：点右侧「登录」完成登录，启用后即可使用。'
     : row.state === 'off' ? '已安装，默认停用：确认已安装并登录后，打开右侧开关启用。'
     : '环境已就绪：已安装、已登录并已启用，任务里可以选择这个工具。';
   const install = row.install ? codeLine(row.install)
     : `<p>这个工具通过桌面应用分发，请从${row.docs ? `<a href="${h(row.docs)}" target="_blank" rel="noopener">官网</a>` : '官网'}下载安装并登录。</p>`;
   const canRun = LOGIN_AGENTS.includes(row.id);
   const login = row.login === 'in'
-    ? `<p class="agent-login-ok">${icon('check')}已检测到登录${row.login_account ? `：${h(row.login_account)}` : ''}。已登录的工具可以直接在会话里使用，不需要在这里绑定账号。</p>`
+    ? `<p class="agent-login-ok">${icon('check')}已检测到登录${row.login_account ? `：${h(row.login_account)}` : ''}。已登录的工具可以直接在会话里使用，不需要在这里绑定账号。</p>
+       ${canRun ? `<div class="agent-step-actions">${button('agent-login-start', '重新登录', 'key', '', `data-agent="${h(row.id)}"`)}</div>` : ''}`
     : `<p>${h(row.login_hint || '登录由工具自身完成。')}</p>
        ${row.login_cmd ? codeLine(row.login_cmd) : ''}
        <div class="agent-step-actions">
          ${canRun ? button('agent-login-start', row.login === 'out' ? '开始登录' : '登录 / 重新登录', 'key', 'primary', `data-agent="${h(row.id)}"`) : ''}
          <button type="button" class="quiet" data-action="agent-login-refresh" data-agent="${h(row.id)}">${icon('sync')}刷新登录状态</button>
        </div>`;
+  const gateBlock = blocked ? `<div class="agent-step"><h4>处理方法</h4>
+      <p>${h(gate.reason || '')}</p>
+      ${codeLine(`xattr -dr com.apple.quarantine "${gate.path || ''}"`)}
+      <p class="hint">执行后点「重新检测」。也可以打开「系统设置 → 隐私与安全性」，在拦截提示下方点「仍要打开」。在解除之前，本产品不会自动启动这个工具，避免反复弹窗。</p></div>` : '';
   return `<div class="agent-panel">
-    <p class="agent-ready ${ready ? 'ok' : ''}">${icon(ready ? 'check' : 'ai')}<span>${h(line)}</span></p>
+    <p class="agent-ready ${ready ? 'ok' : (blocked ? 'blocked' : '')}">${icon(ready ? 'check' : 'ai')}<span>${h(line)}</span></p>
     <dl class="agent-detail">
       <div><dt>最新版本</dt><dd>${row.version ? h(row.version) : '未检测到'}${row.latest ? (row.outdated ? ` → <b class="agent-new">${h(row.latest)}（可升级）</b>` : `（npm 最新 ${h(row.latest)}）`) : ' · 点「检查更新」查询 npm 最新版本'}</dd></div>
       <div><dt>登录状态</dt><dd>${h(agentLoginText(row))}</dd></div>
       ${row.path || row.app_path ? `<div><dt>可执行文件</dt><dd class="path">${h(row.path || row.app_path)}</dd></div>` : ''}
       <div><dt>说明</dt><dd>${h(row.hint || '')}${row.docs ? ` · <a href="${h(row.docs)}" target="_blank" rel="noopener">官方文档</a>` : ''}</dd></div>
     </dl>
+    ${gateBlock}
     <div class="agent-step"><h4>${row.installed ? '升级 / 重装' : '安装'}</h4>${install}
       <p class="hint">本产品不会自动执行安装命令，请复制后在终端运行。</p></div>
     <div class="agent-step"><h4>登录</h4>${login}
@@ -2555,7 +2623,13 @@ function agentsSection() {
         <span class="actions">${button('agents-refresh','重新检测','sync','quiet')}${button('agents-check', checking ? '正在检查更新…' : '检查更新', 'arrow-up', 'quiet', checking ? 'disabled' : '')}</span></div>
       <div class="settings-card agent-card"><div class="agent-list">${rows.map(row => {
         const open = expandedAgents.has(row.id);
-        const stateText = !row.installed ? '未安装' : row.state === 'login' ? '未登录' : row.enabled ? '已启用' : '未启用';
+        const stateText = !row.installed ? '未安装' : row.state === 'blocked' ? '被系统拦截' : row.state === 'login' ? '未登录' : row.enabled ? '已启用' : '未启用';
+        // Antumi: an installed-but-signed-out tool gets a「登录」button right in the row; a blocked
+        // one gets「处理」which opens the panel with the fix. The enable switch stays where it was.
+        const rowAction = !row.installed ? ''
+          : row.state === 'blocked' ? button('agent-expand', '处理', 'external', '', `data-id="${h(row.id)}" data-open="1"`)
+          : row.login === 'out' && LOGIN_AGENTS.includes(row.id) ? button('agent-login-start', '登录', 'key', 'primary', `data-agent="${h(row.id)}"`)
+          : '';
         return `<div class="agent-item${open ? ' open' : ''}" data-off="${!row.ready}">
           <div class="agent-item-main">
             <button type="button" class="agent-expand" data-action="agent-expand" ${data(row.id)} aria-expanded="${open ? 'true' : 'false'}" title="查看安装与登录步骤">
@@ -2572,7 +2646,8 @@ function agentsSection() {
               <span class="agent-chevron" aria-hidden="true">${icon('chevron')}</span>
             </button>
             <div class="agent-item-actions">
-              <span class="agent-status ${row.ready ? 'ready' : (row.installed ? 'off' : '')}"><i></i>${stateText}</span>
+              <span class="agent-status ${row.ready ? 'ready' : (row.state === 'blocked' ? 'blocked' : (row.installed ? 'off' : ''))}"><i></i>${stateText}</span>
+              ${rowAction}
               <button type="button" class="switch" role="switch" aria-checked="${row.enabled ? 'true' : 'false'}"
                 aria-label="${h(row.name)} 启用开关" data-action="agent-toggle" ${data(row.id)} ${row.installed ? '' : 'disabled'}>
                 <span class="switch-track"></span></button>
@@ -2580,7 +2655,7 @@ function agentsSection() {
           </div>
           ${open ? agentPanel(row) : ''}
         </div>`; }).join('')}</div></div>
-      <p class="settings-note">默认停用是为了避免未经确认就调用本机工具：未安装、未登录或未启用的工具，任务启动时都会被拦截。启用状态只影响任务里的 AI 工具选择；工具优先级在「设置 → 本机工作区」中调整。</p></section>`;
+      <p class="settings-note">默认停用是为了避免未经确认就调用本机工具：未安装、未登录、被系统拦截或未启用的工具，任务启动时都会被拦截。启用状态只影响任务里的 AI 工具选择；工具优先级在「设置 → 本机工作区」中调整。</p></section>`;
 }
 
 /* ---- 会话（仿 Antumi）：侧栏会话列表 + 对话页 + 智能体输入框 + 模型弹层 + 登录控制台。 ----
@@ -2750,11 +2825,19 @@ function chatMessageHTML(message, pending = false) {
   const usage = message.usage && typeof message.usage === 'object' && Object.keys(message.usage).length ? message.usage : null;
   const usageLine = pending && usage
     ? `<small class="chat-usage">${h(usage.input_tokens ? `输入 ${usage.input_tokens}` : '')}${usage.output_tokens ? ` · 输出 ${usage.output_tokens}` : ''}</small>` : '';
+  // While the CLI is still starting (cursor-agent needs ~30 s per cold start) say so, instead of
+  // three anonymous dots that look like a hang. ``phase`` comes from chat-poll.
+  const phase = pending?.phase || '';
+  const phaseHTML = pending && !text
+    ? (phase === 'starting'
+        ? `<span class="chat-phase"><span class="chat-typing"><i></i><i></i><i></i></span><span class="chat-phase-text">正在启动 ${h(agent ? (chatProvider(agent)?.name || agent) : '智能体')}…${pending.phase_hint ? `<small>${h(pending.phase_hint)}</small>` : ''}</span></span>`
+        : '<span class="chat-typing"><i></i><i></i><i></i></span>')
+    : '';
   return `<div class="chat-msg agent${pending ? ' pending' : ''}">
     ${chatAvatar(agent)}
     <div class="chat-msg-main">
       <div class="chat-msg-head"><strong>${h(agent ? (chatProvider(agent)?.name || agent) : 'Agent')}</strong>${model ? `<span>${h(chatModelLabel(agent, model))}</span>` : ''}</div>
-      <div class="chat-bubble agent">${text || (pending ? '' : '<p class="chat-msg-note">（没有返回文本）</p>')}${pending && !text ? '<span class="chat-typing"><i></i><i></i><i></i></span>' : ''}${pending && text ? '<span class="chat-caret" aria-hidden="true"></span>' : ''}${error}${stopped}</div>
+      <div class="chat-bubble agent">${text || (pending ? '' : '<p class="chat-msg-note">（没有返回文本）</p>')}${phaseHTML}${pending && text ? '<span class="chat-caret" aria-hidden="true"></span>' : ''}${error}${stopped}</div>
       ${usageLine || foot.length ? `<div class="chat-msg-foot">${usageLine}${foot.length ? `<small>${h(foot.join(' · '))}</small>` : ''}</div>` : ''}
     </div>
   </div>`;
@@ -3581,22 +3664,36 @@ function usageRowTip(a) {
 }
 function accountRow(a) {
   const pct = typeof a.usage?.percent === 'number' ? a.usage.percent : null;
+  const virtual = !!a.virtual;
+  // Antumi-style card: title line = name · 「当前」pill · green「已登录」pill; meta line; usage bar;
+  // right side = a single「…」menu (重新登录 / 改名 / 记录用量 / 设为当前 / 删除).
+  // A *virtual* card is the tool's own on-disk login (nothing bound yet): it can be re-logged-in,
+  // renamed (creates a bound row) and given a usage number, but not edited or deleted.
+  const canLogin = LOGIN_AGENTS.includes(a.agent) && a.agent !== 'custom';
   return `<div class="account-row${a.active ? ' active' : ''}" data-account="${h(a.id)}">
     <div class="account-main">
       <div class="account-title">
         <strong>${h(a.label || a.agent_name)}</strong>
         ${a.active ? '<span class="account-badge active">当前</span>' : ''}
+        ${a.login === 'in' ? '<span class="account-badge ok">已登录</span>' : a.login === 'out' ? '<span class="account-badge warn">未登录</span>' : ''}
         ${a.agent === 'custom' ? '<span class="account-badge">自定义模型</span>' : ''}
-        <span class="account-login ${h(a.login)}"><i></i>${h(loginText(a.login))}${a.login_account ? ' · ' + h(a.login_account) : ''}</span>
+        ${virtual ? '<span class="account-badge" title="这是工具自身的登录记录，还没有在这里绑定账号">本机登录</span>' : ''}
       </div>
-      <p class="account-meta">${a.email ? h(a.email) : ''}${a.plan ? ' · ' + h(a.plan) : ''}${a.model ? ' · 模型 ' + h(a.model) : ''}${a.base_url ? ' · ' + h(a.base_url) : ''}${a.has_key ? ' · API Key 已保存在系统凭据库' : ''}${a.note ? ' · ' + h(a.note) : ''}</p>
+      <p class="account-meta">${a.email && a.email !== a.label ? h(a.email) : ''}${a.plan ? ' · ' + h(a.plan) : ''}${a.model ? ' · 模型 ' + h(a.model) : ''}${a.base_url ? ' · ' + h(a.base_url) : ''}${a.has_key ? ' · API Key 已保存在系统凭据库' : ''}${a.login_account && a.agent !== 'custom' && a.login_account !== a.label ? ' · 本机登录 ' + h(a.login_account) : ''}</p>
       ${a.usage?.percent !== null && a.usage?.percent !== undefined || a.usage?.reset_at ? `<p class="account-usage" data-tip="${h(usageRowTip(a))}"><span class="sb-meter" aria-hidden="true"><i style="width:${pct ?? 0}%"></i></span> 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>` : ''}
     </div>
     <div class="account-actions">
-      ${a.active ? '' : button('account-use', '设为当前', 'check', 'quiet', data(a.id))}
-      ${button('account-usage-open', '记录用量', 'chart', 'quiet', data(a.id))}
-      ${mini('account-edit', '编辑账号', 'edit', data(a.id) + ` data-agent="${h(a.agent)}"`)}
-      ${mini('account-delete', '删除账号', 'trash', data(a.id))}
+      <details class="menu account-menu">
+        <summary class="menu-trigger" aria-label="账号操作" title="更多操作">${icon('more')}</summary>
+        <div class="menu-list" role="menu">
+          ${canLogin ? button('agent-login-start', '重新登录', 'key', '', `data-agent="${h(a.agent)}"`) : ''}
+          ${button('account-rename', '改名', 'edit', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
+          ${button('account-usage-open', '记录用量', 'chart', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
+          ${virtual ? '' : button('account-edit', '编辑', 'settings', '', data(a.id) + ` data-agent="${h(a.agent)}"`)}
+          ${a.active || virtual ? '' : button('account-use', '设为当前', 'check', '', data(a.id))}
+          ${virtual ? '' : button('account-delete', '删除', 'trash', 'danger', data(a.id))}
+        </div>
+      </details>
     </div>
   </div>`;
 }
@@ -3608,37 +3705,37 @@ function accountsSection() {
   const all = accountsState.accounts || [];
   const groups = accountsState.groups || [];
   const standalone = accountsState.standalone || [];
-  const bound = all.length;
+  const bound = all.filter(a => a.id).length;
+  const signedIn = all.filter(a => a.virtual).length;
   const groupCard = group => {
     const mine = all.filter(a => a.agent === group.id);
     const custom = group.id === 'custom';
     const hint = custom
       ? ''
       : group.login === 'in'
-        ? `<p class="account-login-cmd">${icon('check')}已登录${group.login_account ? ' · <b>' + h(group.login_account) + '</b>' : ''}，可直接在会话里使用；这里有多个账号时才需要登记。</p>`
-        : `<div class="account-login-cmd">${group.login_exec ? button('agent-login-start', '开始登录', 'key', 'primary', `data-agent="${h(group.id)}"`) : ''}
+        ? `<p class="account-login-cmd">${icon('check')}已在本机登录${group.login_account ? ' · <b>' + h(group.login_account) + '</b>' : ''}，可直接在会话里使用；有多个账号时再在这里登记。</p>`
+        : `<div class="account-login-cmd">${group.login_exec ? button('agent-login-start', '登录', 'key', 'primary', `data-agent="${h(group.id)}"`) : ''}
             ${group.login_cmd ? `<span>登录命令：<code>${h(group.login_cmd)}</code></span>${button('agent-copy', '复制', 'copy', 'quiet', `data-copy="${h(group.login_cmd)}"`)}` : `<span>${h(group.login_hint || '')}</span>`}</div>`;
+    // Antumi header: "<Icon> Codex  <n> 个账号 ............ [添加 Codex 账号]"
+    const count = mine.length ? `<span class="account-count">${mine.length} 个账号</span>` : '';
     return `<section class="settings-card pad account-group">
       <div class="between"><div>
         <h2><span class="agent-row-icon">${icon(custom ? 'key' : agentIcon(group.id))}</span>${h(group.name)}
-          ${custom ? '' : `<span class="account-login ${h(group.login || 'unknown')}"><i></i>${h(loginText(group.login || 'unknown'))}${group.login_account ? ' · ' + h(group.login_account) : ''}</span>`}</h2>
+          ${count}</h2>
         <p class="settings-row-description">${custom ? '自定义 OpenAI 兼容接口：登记地址、模型与 API Key，Key 只保存到系统凭据库，不会回显。保存后可在会话的模型列表里选用。' : '这里只记录同一工具下的多个账号与各自额度；账号的登录由工具自身完成。'}</p>
       </div>
       <span class="actions">${group.docs ? `<a class="button text" href="${h(group.docs)}" target="_blank" rel="noopener">${icon('external')}官方文档</a>` : ''}
-        ${button('account-add', custom ? '添加模型' : '添加账号', 'plus', custom ? 'primary' : '', `data-agent="${h(group.id)}"`)}</span></div>
+        ${button('account-add', custom ? '添加模型' : `添加 ${group.name} 账号`, 'plus', custom ? 'primary' : '', `data-agent="${h(group.id)}"`)}</span></div>
       ${hint}
       ${mine.length ? `<div class="account-list">${mine.map(accountRow).join('')}</div>`
-        : `<p class="hint" style="margin:0">${custom ? '还没有自定义模型。点击「添加模型」登记接口地址、模型和 API Key。' : '还没有绑定第二个账号。只有一个已登录的账号时无需登记，直接在会话里使用即可。'}</p>`}
+        : `<p class="hint" style="margin:0">${custom ? '还没有自定义模型。点击「添加模型」登记接口地址、模型和 API Key。' : '这个工具还没有在本机登录，也没有绑定账号。先登录，或点右上角「添加账号」手动登记。'}</p>`}
     </section>`;
   };
   const builtin = groups.filter(g => g.id !== 'custom');
   const custom = groups.find(g => g.id === 'custom');
-  const standaloneCard = standalone.length ? `<section class="settings-subsection"><h3 class="settings-subsection-title">已登录 · 可直接使用</h3>
-      <div class="standalone-list">${standalone.map(s => `<div class="standalone-row">
-        <span class="agent-row-icon">${icon(agentIcon(s.id))}</span>
-        <div><strong>${h(s.name)}</strong><p>已在本机登录${s.login_account ? ' · ' + h(s.login_account) : ''}，可直接在会话里选用，无需绑定账号。</p></div>
-        <span class="account-login in"><i></i>已登录</span></div>`).join('')}</div>
-      <p class="settings-note">这些工具都已登录。只有需要管理多个账号、记录额度或自动切换时，才需要在对应工具下「添加账号」。</p></section>` : '';
+  // Signed-in tools now appear as their own group card with a「当前 · 已登录」row, so the
+  // separate「已登录 · 可直接使用」block is only a short note pointing at them.
+  const standaloneCard = standalone.length ? `<p class="settings-note">${standalone.map(s => h(s.name)).join('、')} 已在本机登录，可直接在会话里选用（见下方各自的账号卡片）。</p>` : '';
   return `${settingsHeader('账号', '已登录的工具可以直接在会话里使用，不需要先绑定账号。这里用于补充：自定义模型（OpenAI 兼容接口）与同一工具下的多账号/额度记录。')}
     ${standaloneCard}
     <section class="settings-subsection"><h3 class="settings-subsection-title">已绑定账号</h3><div class="settings-card">
@@ -3647,7 +3744,7 @@ function accountsSection() {
         <div class="settings-row-control"><button type="button" class="switch" role="switch" aria-checked="${accountsState.autoSwitch ? 'true' : 'false'}"
           aria-label="自动切换账号" data-action="accounts-autoswitch"><span class="switch-track"></span></button></div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">已绑定账号</div>
-        <p class="settings-row-description">共 ${bound} 个，分布在 ${groups.filter(g => (g.accounts || []).length).length} 个工具下。底部状态栏显示当前账号的本月用量，鼠标移上去可看明细。</p></div>
+        <p class="settings-row-description">已绑定 ${bound} 个，分布在 ${groups.filter(g => (g.accounts || []).length).length} 个工具下${signedIn ? `；另有 ${signedIn} 个工具已在本机登录，可直接使用` : ''}。底部状态栏显示当前账号的本月用量，鼠标移上去可看明细。</p></div>
         <div class="settings-row-control">${button('accounts-refresh','重新读取','sync','quiet')}</div></div>
     </div></section>
     ${builtin.length ? `<section class="settings-subsection"><h3 class="settings-subsection-title">内置智能体账号</h3>
@@ -3674,7 +3771,14 @@ function accountDialog(agent, id = '') {
     button('close', '取消', '', 'quiet') + button('account-save', id ? '保存账号' : '添加账号', 'check', 'primary',
       `data-id="${h(id)}" data-agent="${h(agent)}"`), 'account');
 }
-function accountUsageDialog(id) {
+function accountRenameDialog(id, agent = '') {
+  const existing = (accountsState?.accounts || []).find(a => a.id === id) || {};
+  pop('改名', `<div class="stack small-gap">
+      ${input('label', '账号名称', existing.label || '', '如：个人账号 / 工作账号', 'maxlength="80"')}
+    </div>`,
+    button('close', '取消', '', 'quiet') + button('account-rename-save', '保存', 'check', 'primary', data(id) + ` data-agent="${h(agent || existing.agent || '')}"`), 'account-rename');
+}
+function accountUsageDialog(id, agent = '') {
   const existing = (accountsState?.accounts || []).find(a => a.id === id) || {};
   const current = existing.usage?.percent;
   pop('记录本月用量', `<div class="stack small-gap">
@@ -3683,7 +3787,7 @@ function accountUsageDialog(id) {
       ${input('reset_at', '额度重置日期', existing.usage?.reset_at || '', '', 'type="date"')}
       <p class="hint" style="margin:0">本产品不读取外部工具的真实额度，请按工具里显示的用量填写。</p>
     </div>`,
-    button('close', '取消', '', 'quiet') + button('account-usage-save', '保存用量', 'check', 'primary', data(id)), 'account-usage');
+    button('close', '取消', '', 'quiet') + button('account-usage-save', '保存用量', 'check', 'primary', data(id) + ` data-agent="${h(agent || existing.agent || '')}"`), 'account-usage');
 }
 function connectionsSection() {
   const c = state.connections;
@@ -4453,7 +4557,10 @@ async function dispatch(b) {
     }
     case 'agent-expand': {
       if (!id) break;
-      if (expandedAgents.has(id)) expandedAgents.delete(id); else expandedAgents.add(id);
+      // The row-level「处理」button must always open the panel (never toggle it shut).
+      const forceOpen = b.dataset.open === '1';
+      if (forceOpen) expandedAgents.add(id);
+      else if (expandedAgents.has(id)) expandedAgents.delete(id); else expandedAgents.add(id);
       renderSettingsBody();
       break;
     }
@@ -4513,10 +4620,21 @@ async function dispatch(b) {
       notice('账号已删除。');
       break;
     }
-    case 'account-usage-open': accountUsageDialog(id); break;
+    case 'account-usage-open': accountUsageDialog(id, b.dataset.agent || ''); break;
+    case 'account-rename': accountRenameDialog(id, b.dataset.agent || ''); break;
+    case 'account-rename-save': {
+      const values = formData($('#dialog-body'));
+      if (!String(values.label || '').trim()) throw new Error('请填写账号名称。');
+      accountsState = await post('account-rename', {id, label: values.label.trim().slice(0, 80), agent: b.dataset.agent || ''});
+      closeModal(true);
+      state = await load();
+      showSettings();
+      notice('已改名。');
+      break;
+    }
     case 'account-usage-save': {
       const values = formData($('#dialog-body'));
-      accountsState = await post('account-usage', {id, percent: values.percent ?? '', reset_at: values.reset_at || ''});
+      accountsState = await post('account-usage', {id, agent: b.dataset.agent || '', percent: values.percent ?? '', reset_at: values.reset_at || ''});
       state = await load();
       closeModal(true);
       shell();
@@ -4546,6 +4664,25 @@ async function dispatch(b) {
     case 'day-generate': await dayGenerate(); break;
     case 'day-save': try { await daySave(); } catch (error) { notice(error.message, true); } break;
     case 'day-submit': try { await daySubmit(); } catch (error) { notice(error.message, true); } break;
+    case 'day-submit-all': try { await daySubmitAll(); } catch (error) { notice(error.message, true); } break;
+    case 'day-supplement-open': try { daySupplementDialog(); } catch (error) { notice(error.message, true); } break;
+    case 'day-supplement-pick': {
+      const input = $('[name=hours]', $('#dialog-body'));
+      if (input) input.value = id;
+      $$('#dialog-body .day-supplement-chips .chip').forEach(c => { const on = c.dataset.id === id; c.classList.toggle('current', on); c.setAttribute('aria-pressed', String(on)); });
+      break;
+    }
+    case 'day-supplement-save': {
+      const values = formData($('#dialog-body'));
+      const max = supplementRoom();
+      const hours = Number(values.hours);
+      if (!Number.isInteger(hours) || hours < 1 || hours > max) throw new Error(`请填写 1–${max} 之间的整数小时。`);
+      dayState = await request('/api/work-tasks/supplement', {date: dayState.date, version: dayState.draft.version, hours});
+      closeModal(true);
+      renderDay();
+      notice(`已补充 ${hours} 小时，请核对草稿。`);
+      break;
+    }
     case 'day-remove': {
       // A saved row is removed by sending the remaining rows back; an unsaved one just vanishes.
       const row = b.closest('.day-row');
@@ -4831,6 +4968,10 @@ async function upload(files) {
 }
 document.addEventListener('keydown',event=>{
   const el = event.target;
+  if (event.key === 'Escape') {
+    const openMenu = $('details.menu[open]');
+    if (openMenu) { openMenu.open = false; event.preventDefault(); return; }
+  }
   if (el.id === 'chat-input') {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -4885,9 +5026,14 @@ document.addEventListener('mousedown', event => {
 });
 /* 切换模型/智能体或发送后，弹层里的搜索框会先被 focus；输入框失去焦点并不影响草稿。 */
 document.addEventListener('click',event=>{
+  //「…」menus: close any open one when clicking elsewhere (Antumi-style popover behaviour).
+  $$('details.menu[open]').forEach(d => { if (!d.contains(event.target)) d.open = false; });
   const b=event.target.closest('[data-action], [data-role]');
   if (!b || b.disabled || busy) return;
   const action=b.dataset.action;
+  // Picking an item from a menu closes it before the action runs.
+  const menu = b.closest('details.menu');
+  if (menu) menu.open = false;
   if (action==='sync' || action==='sync-links') {
     if (!state.connections.zentao_ready) return guarded(connectFirst,b);
     const explicit=action==='sync-links';

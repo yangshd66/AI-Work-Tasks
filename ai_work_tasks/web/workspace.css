@@ -1527,9 +1527,16 @@ details.stories[open] summary { margin-bottom:12px }
 .day-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px }
 .day-metrics { display:flex; gap:16px; font-size:var(--fs-sub); color:var(--muted) }
 .day-metrics strong { color:var(--ink); font-variant-numeric:tabular-nums }
-.day-tabs { display:flex; gap:4px; border-bottom:1px solid var(--line); margin-bottom:4px }
+.day-tabs { display:flex; align-items:center; gap:4px; border-bottom:1px solid var(--line); margin-bottom:4px }
 .day-tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; padding:8px 14px; color:var(--muted) }
 .day-tabs button.current { color:var(--accent); border-bottom-color:var(--accent); font-weight:600 }
+/* Batch actions sit at the right end of the tab row (Antumi-style toolbar). */
+.day-batch { margin-left:auto; display:flex; align-items:center; gap:8px; padding-bottom:6px }
+.day-batch button { border-radius:8px; min-height:28px; padding:0 10px; font-size:12px; display:inline-flex; align-items:center; gap:6px }
+.day-batch button .icon { width:13px; height:13px }
+.day-supplement-chips { display:flex; flex-wrap:wrap; gap:6px }
+.day-supplement-chips .chip { min-height:30px; padding:0 12px; border-radius:8px; border:1px solid var(--border); background:var(--canvas); color:var(--text); font-size:13px; cursor:pointer }
+.day-supplement-chips .chip.current { border-color:transparent; background:var(--accent); color:#fff; font-weight:600 }
 .day-row { display:grid; grid-template-columns:minmax(160px,1.2fr) 64px minmax(0,2fr) auto auto; gap:10px; align-items:center; padding:8px 10px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--card); margin-bottom:6px }
 .day-row.written, .day-row.sending { background:var(--canvas); border-color:transparent }
 .day-row.sending .week-state { color:var(--warn); font-weight:600 }
@@ -1596,6 +1603,8 @@ details.stories[open] summary { margin-bottom:12px }
 .settings-section-header p { margin:0; font-size:14px; line-height:1.6; color:var(--text-muted) }
 .settings-subsection + .settings-subsection { margin-top:28px }
 .settings-subsection-title { margin:0 0 8px; padding:0 4px; font-size:13px; font-weight:600; color:var(--text-muted) }
+/* A note directly above a sub-section title must not touch it. */
+.settings-note + .settings-subsection { margin-top:20px }
 .settings-subsection > .between { margin-bottom:8px }
 .settings-subsection > .between .settings-subsection-title { margin:0; padding:0 4px }
 .settings-card { padding:4px 24px; border:1px solid var(--border); border-radius:12px; background:color-mix(in srgb, var(--bg) 55%, var(--surface)) }
@@ -1691,6 +1700,9 @@ details.stories[open] summary { margin-bottom:12px }
 .agent-status i { width:6px; height:6px; border-radius:50%; background:var(--text-3) }
 .agent-status.ready i { background:var(--status-done) }
 .agent-status.off i { background:var(--warning) }
+.agent-status.blocked { color:var(--danger) }
+.agent-status.blocked i { background:var(--danger) }
+.agent-item-actions > button.primary { min-height:26px; height:26px; padding:0 10px; font-size:12px }
 .agent-item-actions { display:flex; flex-shrink:0; align-items:center; gap:12px }
 
 @media (max-width: 860px) {
@@ -1745,6 +1757,7 @@ details.stories[open] summary { margin-bottom:12px }
 .agent-ready { display:flex; align-items:center; gap:8px; margin:0; font-size:13px; color:var(--text); font-weight:500 }
 .agent-ready .icon { width:15px; height:15px; color:var(--muted); flex:none }
 .agent-ready.ok .icon { color:var(--status-done) }
+.agent-ready.blocked .icon { color:var(--danger) }
 .agent-detail { margin:0; display:grid; gap:5px; font-size:12px }
 .agent-detail > div { display:grid; grid-template-columns:76px minmax(0,1fr); gap:8px }
 .agent-detail dt { color:var(--text-muted) }
@@ -1764,6 +1777,7 @@ details.stories[open] summary { margin-bottom:12px }
 .account-group h2 { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:15px }
 .account-group h2 .agent-row-icon { width:26px; height:26px; border-radius:8px }
 .account-group h2 .agent-row-icon .icon { width:14px; height:14px }
+.account-count { font-size:12px; font-weight:400; color:var(--text-muted) }
 .account-login { display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:400; color:var(--text-muted); white-space:nowrap }
 .account-login i { width:6px; height:6px; border-radius:50%; background:var(--text-3); flex:none }
 .account-login.in i { background:var(--status-done) }
@@ -1780,11 +1794,25 @@ details.stories[open] summary { margin-bottom:12px }
 .account-title strong { font-size:13px; font-weight:600; color:var(--text) }
 .account-badge { padding:0 6px; border-radius:999px; border:1px solid var(--border-2); font-size:10px; line-height:16px; color:var(--text-muted) }
 .account-badge.active { border-color:transparent; background:var(--accent-bg); color:var(--accent); font-weight:600 }
+.account-badge.ok { border-color:transparent; background:color-mix(in srgb, var(--status-done) 14%, transparent); color:var(--status-done); font-weight:600 }
+.account-badge.warn { border-color:transparent; background:color-mix(in srgb, var(--warning) 16%, transparent); color:var(--warning); font-weight:600 }
 .account-meta { margin:0; color:var(--text-muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere }
 .account-usage { display:flex; align-items:center; gap:6px; margin:2px 0 0; color:var(--text-muted); font-size:12px; flex-wrap:wrap }
 .account-usage b { color:var(--text) }
 .account-actions { display:flex; align-items:center; gap:4px; flex:none; flex-wrap:wrap; justify-content:flex-end }
 .account-actions button { min-height:28px; padding:3px 8px; font-size:12px }
+/* Antumi-style「…」menu: a native <details> popover, closed on outside click / Esc. */
+details.menu { position:relative }
+.menu-trigger { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border-radius:8px; border:1px solid var(--border); background:var(--canvas); color:var(--text-muted); cursor:pointer; list-style:none; transition:background .15s, border-color .15s }
+.menu-trigger::-webkit-details-marker { display:none }
+.menu-trigger:hover, details[open] > .menu-trigger { background:var(--chip); color:var(--text); border-color:var(--border-2) }
+.menu-trigger .icon { width:16px; height:16px }
+.menu-list { position:absolute; right:0; top:calc(100% + 6px); z-index:40; min-width:148px; padding:4px; border-radius:10px; border:1px solid var(--border); background:var(--canvas); box-shadow:0 8px 24px rgba(0,0,0,.14); display:flex; flex-direction:column }
+.menu-list button { display:flex; align-items:center; gap:8px; width:100%; min-height:32px; padding:0 10px; border:0; border-radius:7px; background:transparent; color:var(--text); font-size:13px; text-align:left; cursor:pointer }
+.menu-list button:hover { background:var(--chip) }
+.menu-list button .icon { width:14px; height:14px; color:var(--text-muted) }
+.menu-list button.danger { color:var(--danger) }
+.menu-list button.danger .icon { color:var(--danger) }
 .standalone-list { display:flex; flex-direction:column; border:1px solid var(--border); border-radius:10px; background:var(--canvas); overflow:hidden; margin-bottom:8px }
 .standalone-row { display:flex; align-items:center; gap:10px; padding:10px 14px; min-width:0 }
 .standalone-row + .standalone-row { border-top:1px solid var(--border) }
@@ -1932,6 +1960,10 @@ button.text.is-loading::after { width:11px; height:11px }
 .chat-typing i { width:6px; height:6px; border-radius:50%; background:var(--text-3); animation:chat-bounce 1.1s ease-in-out infinite }
 .chat-typing i:nth-child(2) { animation-delay:.15s }
 .chat-typing i:nth-child(3) { animation-delay:.3s }
+.chat-phase { display:inline-flex; align-items:flex-start; gap:10px; padding:2px 0 }
+.chat-phase .chat-typing { margin-top:7px; flex:none }
+.chat-phase-text { display:flex; flex-direction:column; gap:3px; font-size:13px; color:var(--text-2); line-height:1.45 }
+.chat-phase-text small { font-size:12px; color:var(--text-3); line-height:1.5 }
 @keyframes chat-bounce { 0%, 60%, 100% { transform:translateY(0); opacity:.45 } 30% { transform:translateY(-4px); opacity:1 } }
 .chat-caret { display:inline-block; width:7px; height:1.05em; margin-left:2px; vertical-align:-2px; border-radius:1px; background:var(--accent); animation:chat-blink 1s steps(2, start) infinite }
 @keyframes chat-blink { to { visibility:hidden } }

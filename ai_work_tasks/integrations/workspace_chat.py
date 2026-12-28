@@ -46,6 +46,17 @@ _LOGINS = {}        # agent id -> login job (in memory only)
 _MODELS_CACHE = {}  # agent id -> (timestamp, rows)
 _PROVIDER_CACHE = {}  # root -> (timestamp, rows) for the expensive detect step
 PROVIDER_TTL = 20
+_WARMED = {}        # agent id -> timestamp of the last warm-up run (in memory only)
+# ``cursor-agent`` is a Node launcher: every cold start spends 25–35 s loading the bundle and
+# talking to Cursor's servers before the model is even asked (measured on this machine: init at
+# 30.7 s, model answer in 8.4 s; a second run right after was still 32 s, so this is not just OS
+# file cache). The Cursor IDE feels instant only because it is a resident process. We cannot keep
+# the agent alive between turns (it exits after one answer), so: (1) show the user which phase
+# the turn is in instead of a bare "typing" animation, (2) warm the runtime in the background
+# after a send as a best-effort measure, (3) explain the cause in the UI.
+COLD_START_HINT = {'cursor': 'Cursor 命令行每次都要重新启动（约半分钟），模型本身的回答只需数秒；'
+                            'Cursor 编辑器不慢是因为它是常驻进程。'}
+WARM_TTL = 600
 
 
 def _store_path(root):
@@ -95,7 +106,36 @@ def _summary(session, job=None):
 def _public_job(job):
     return dict(state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
                 started=job.get('started') or '', agent=job.get('agent') or '', model=job.get('model') or '',
-                usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0)
+                usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0,
+                phase=job.get('_phase') or '', phase_hint=job.get('_phase_hint') or '')
+
+
+def _warm(ident):
+    """Best-effort warm-up of a Node-based agent CLI so the *next* turn starts faster.
+
+    Runs ``<exe> --version`` (no model call, no auth) in the background once per ``WARM_TTL``
+    seconds. It only primes the OS file cache and Node's compile cache; failures are ignored.
+    """
+    if ident not in ('cursor', 'claude', 'codebuddy'):
+        return
+    if time.time() - _WARMED.get(ident, 0) < WARM_TTL:
+        return
+    _WARMED[ident] = time.time()
+    exe = ''
+    try:
+        exe = _exe(ident)
+    except Exception:  # noqa: BLE001 - warm-up must never break a send
+        exe = ''
+    if not exe:
+        return
+
+    def run():
+        try:
+            subprocess.run([exe, '--version'], capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+                           env=_env(), start_new_session=os.name != 'nt')
+        except (OSError, subprocess.SubprocessError):
+            pass
+    threading.Thread(target=run, daemon=True).start()
 
 
 def brief(root):
@@ -540,6 +580,23 @@ def _stop_process(process):
             pass
 
 
+# Negative return codes are signals (Popen: -9 = SIGKILL, -15 = SIGTERM). On macOS a -9 right
+# after launch usually means Gatekeeper killed an un-notarised binary; explain that instead of
+# printing a bare number.
+_SIGNALS = {9: 'SIGKILL', 15: 'SIGTERM', 6: 'SIGABRT', 11: 'SIGSEGV'}
+
+
+def _exit_error(ident, code):
+    name = PROVIDER_NAMES.get(ident, ident)
+    sig = -code if code < 0 else 0
+    if sig == 9 and os.name != 'nt' and ident == 'codex':
+        return (f'{name} 进程刚启动就被系统强制结束（SIGKILL）。这通常是 macOS Gatekeeper 拦截了未经公证的 '
+                f'{name} 二进制（屏幕上会有「已阻止恶意软件」提示）。请到「设置 → 外部智能体」查看处理方法。')
+    if sig in _SIGNALS:
+        return f'{name} 进程被系统结束（{_SIGNALS[sig]}），未能完成回答。'
+    return f'运行失败（退出码 {code}）。'
+
+
 def _custom_config(root, account_id):
     cfg = accounts.active_account(root, 'custom') if not account_id else None
     # Look up by id among custom accounts (active_account only resolves the active one).
@@ -604,12 +661,17 @@ def _run(root, sid, job, session):
     started = time.time()
     try:
         if job['agent'] == 'custom':
+            job['_phase'] = 'thinking'
             _run_custom(root, job, session, job.pop('_prompt'))
         else:
             exe = _exe(job['agent'])
             cwd = session.get('cwd') or str(root)
             args = build_chat_command(job['agent'], session, job.get('_model') or '', cwd,
                                       session.get('mode') or 'agent', not job.get('_first_done'), exe=exe)
+            # Phase 1: the CLI itself is still starting (slow for Node launchers like cursor-agent).
+            job['_phase'] = 'starting'
+            job['_phase_hint'] = COLD_START_HINT.get(job['agent'], '')
+            job['_phase_at'] = started
             proc = subprocess.Popen(args, cwd=cwd if Path(cwd).is_dir() else str(root), stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
                                     start_new_session=os.name != 'nt', text=True, encoding='utf-8',
@@ -653,6 +715,11 @@ def _run(root, sid, job, session):
                     timed_out = True
                     _stop_process(proc)
                     break
+                # Phase 2: the CLI is up (init / session / first delta seen) but no text yet.
+                if job.get('_phase') == 'starting' and (job.get('_thread') or job.get('_stream')
+                                                        or (job.get('text') or '').strip()):
+                    job['_phase'] = 'thinking'
+                    job['_phase_hint'] = ''
                 time.sleep(0.15)
             proc.wait()
             for thread in threads[1:]:
@@ -667,16 +734,19 @@ def _run(root, sid, job, session):
                 state, error = 'error', job['_err']
             elif code != 0 and not (job.get('_stream') or job.get('text') or '').strip():
                 tail = ' '.join(x for x in stderr_lines if x.strip())[-400:].strip()
-                state, error = 'error', tail or f'运行失败（退出码 {code}）。'
+                state, error = 'error', tail or _exit_error(job['agent'], code)
             elif not (job.get('text') or '').strip():
                 state, error = 'error', '工具没有返回文本内容。'
             usage = job.get('usage') or {}
+            _warm(job['agent'])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         state, error = 'error', str(exc) or '运行失败，请检查工具安装、登录状态与模型设置。'
     except Exception as exc:  # noqa: BLE001 - one broken turn must not leave a silent empty reply
         state, error = 'error', f'运行失败：{exc}' if str(exc) else '运行失败，请检查工具安装、登录状态与模型设置。'
     finally:
         job.pop('_process', None)
+        job.pop('_phase', None)
+        job.pop('_phase_hint', None)
         duration = int((time.time() - started) * 1000)
         text = (job.get('text') or '').strip()
         with _lock:

@@ -1097,17 +1097,31 @@ class Workspace:
                               'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
         return bound
 
+    # A Bug can only be bound to a task that is still open. Finished / paused / closed / cancelled
+    # tasks stay in the list (so the user sees they exist) but are marked unselectable; ``pause``
+    # counts as not selectable (user rule). ZenTao tasks carry ``status``; a local task is finished
+    # when its stage is ``done`` (the local lifecycle has no status field).
+    CLOSED_TASK_STATUS = ('done', 'pause', 'closed', 'cancel')
+
+    @classmethod
+    def _task_closed(cls, task, work=None):
+        return task.get('status') in cls.CLOSED_TASK_STATUS or (work or task.get('workspace') or {}).get('stage') == 'done'
+
     def bug_candidates(self, local, data, api):
-        """Tasks a Bug can be bound to: local 修 Bug tasks plus unfinished tasks assigned in ZenTao."""
+        """Tasks a Bug can be bound to: local 修 Bug tasks plus unfinished tasks assigned in ZenTao.
+        Every row carries ``selectable``; done / paused / closed / cancelled tasks are shown but
+        must never be picked."""
         found, seen = [], set()
         for ident, (week, task) in self.records(local, data).items():
             work = task.get('workspace') or {}
             if work.get('archived') or 'bug' not in (work.get('labels') or []):
                 continue
+            status = task.get('status', '') or ('done' if work.get('stage') == 'done' else '')
             found.append({'key': ident, 'name': task.get('name', ''),
                           'source': 'zentao' if ident.startswith('zt-') else 'local',
-                          'status': task.get('status', ''), 'project': task.get('project', ''),
+                          'status': status, 'project': task.get('project', ''),
                           'deadline': task.get('deadline', ''),
+                          'selectable': not self._task_closed(task, work),
                           'bug': (work.get('bugfix') or {}).get('bug', '')})
             seen.add(ident)
         try:
@@ -1116,11 +1130,13 @@ class Workspace:
             remote = []
         for row in remote:
             ident = 'zt-' + row['id']
-            if ident in seen or row.get('status') in ('done', 'closed', 'cancel'):
+            if ident in seen:
                 continue
+            status = row.get('status', '')
             found.append({'key': ident, 'name': row.get('name', ''), 'source': 'zentao', 'remote': True,
-                          'status': row.get('status', ''), 'project': row.get('project', ''),
-                          'deadline': row.get('deadline', ''), 'bug': ''})
+                          'status': status, 'project': row.get('project', ''),
+                          'deadline': row.get('deadline', ''),
+                          'selectable': status not in self.CLOSED_TASK_STATUS, 'bug': ''})
         return found
 
     def bug_action(self, name, body):
@@ -1170,6 +1186,12 @@ class Workspace:
                     day = now().date()
                     try:
                         api = connections.ZenTao(self.root)
+                        # Gate before importing: a done / paused / closed task must never be bound.
+                        listed = next((r for r in api.assigned() if str(r.get('id')) == remote), None)
+                        if listed is None:
+                            raise ValueError('任务不在「指派给我」列表里，请刷新后重试。')
+                        if listed.get('status') in self.CLOSED_TASK_STATUS:
+                            raise ValueError('该任务已完成或已暂停，不能再绑定 Bug。请选择一个进行中的任务，或新建「修 Bug」任务。')
                         with self.store.lock():
                             data = self.store.read()
                             week = self.store.week(data, day)
@@ -1182,6 +1204,9 @@ class Workspace:
                     current = self.read()
                     data = self.store.read()
                     week, task = self.record(current, data, task_key)
+                    # Second gate: never bind to a finished / paused task even if the client sends one.
+                    if self._task_closed(task):
+                        raise ValueError('该任务已完成或已暂停，不能再绑定 Bug。请选择一个进行中的任务，或新建「修 Bug」任务。')
                     work = task.setdefault('workspace', {})
                     if 'bug' not in (work.get('labels') or []):
                         if not task_key.startswith('zt-'):
@@ -1309,7 +1334,7 @@ class Workspace:
                 return agents.check_updates(self.root)
             return agents.toggle(self.root, body.get('id'), body.get('enabled'))
         if name in ('accounts-state', 'account-save', 'account-usage', 'account-delete', 'account-use',
-                    'accounts-autoswitch'):
+                    'accounts-autoswitch', 'account-rename'):
             return accounts.action(self.root, name, body)
         if name.startswith('chat-') or name.startswith('agent-login-'):
             return chat.action(self.root, name, body)

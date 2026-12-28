@@ -9,10 +9,13 @@ module never executes them.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import plistlib
 import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
@@ -82,12 +85,147 @@ def _app_path(name):
     return str(bundle) if bundle.is_dir() else ''
 
 
+def _read_json(path):
+    try:
+        with path.open(encoding='utf-8') as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------------------------
+# Gatekeeper pre-check (macOS)
+#
+# ``codex`` on npm is a thin Node launcher that execs a native binary from
+# ``node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex``.
+# That binary is signed with OpenAI's Developer ID but **not notarised**, so ``spctl`` says
+# ``rejected: source=Unnotarized Developer ID`` and macOS shows「已阻止恶意软件」every time it is
+# launched from a non-terminal parent (our app). Other agents (cursor-agent, claude) are plain
+# Node scripts or notarised, which is why only Codex triggers it. We therefore never launch the
+# Codex binary just to *look* at it: read the version from package.json and check Gatekeeper
+# with ``spctl --assess`` (which itself never executes the binary). Launching is left to an
+# explicit user action and refused with a clear hint while Gatekeeper would block it.
+# ---------------------------------------------------------------------------------------------
+_GATEKEEPER_CACHE = {}  # path -> (timestamp, verdict dict)
+
+
+def _realpath(path):
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
+
+
+def _package_version(exe):
+    """Version printed in the launcher's package.json (no process spawn)."""
+    try:
+        folder = Path(_realpath(exe)).parent
+    except (OSError, ValueError):
+        return ''
+    for candidate in (folder / 'package.json', folder.parent / 'package.json'):
+        try:
+            data = json.loads(candidate.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        version = str(data.get('version') or '') if isinstance(data, dict) else ''
+        if version:
+            return version[:60]
+    return ''
+
+
+def _codex_native_binary(exe):
+    """Locate the native codex binary the npm launcher will exec, or ''."""
+    try:
+        base = Path(_realpath(exe)).parent
+        candidates = [base / 'node_modules']
+        if base.name == 'bin':
+            candidates.append(base.parent / 'node_modules')
+        for modules in candidates:
+            for hit in modules.glob('@openai/codex-*/vendor/*/bin/codex'):
+                if hit.is_file():
+                    return str(hit)
+    except (OSError, ValueError):
+        return ''
+    return ''
+
+
+def _is_mach_o(path):
+    """True for a native Mach-O executable (the only kind Gatekeeper actually blocks on launch).
+
+    Shell / Node launcher scripts are reported as ``rejected: no usable signature`` by ``spctl``
+    even though they run fine — Gatekeeper assesses the interpreter, not the script — so they
+    must not be treated as blocked.
+    """
+    try:
+        with open(path, 'rb') as handle:
+            head = handle.read(4)
+    except OSError:
+        return False
+    return head in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xcf')
+
+
+def gatekeeper_verdict(exe):
+    """Return dict(ok, reason, path, fix) for an executable on macOS without running it.
+
+    Only native Mach-O binaries are assessed (see ``_is_mach_o``); a signed-but-unnotarised one
+    is what triggers the「已阻止恶意软件」dialog. Cached per path for the process lifetime —
+    the verdict only changes when the user un-quarantines or re-installs the file.
+    """
+    real = _realpath(exe)
+    cached = _GATEKEEPER_CACHE.get(real)
+    if cached and time.time() - cached[0] < 300:
+        return cached[1]
+    verdict = dict(ok=True, reason='', path=real, fix='')
+    if sys.platform == 'darwin' and real:
+        target = _codex_native_binary(real) if 'codex' in Path(real).name else ''
+        target = target or (real if _is_mach_o(real) else '')
+        verdict['path'] = target
+        if target:
+            spctl = shutil.which('spctl')
+            if spctl:
+                try:
+                    result = subprocess.run([spctl, '--assess', '--type', 'execute', '-vv', target],
+                                            capture_output=True, text=True, timeout=6, stdin=subprocess.DEVNULL)
+                    text = (result.stderr or result.stdout or '')
+                except (OSError, subprocess.SubprocessError):
+                    text = ''
+                    result = None
+                if result is not None and result.returncode != 0:
+                    lower = text.lower()
+                    # ``spctl`` also rejects perfectly runnable signed binaries with
+                    # "the code is valid but does not seem to be an app" (e.g. Claude Code's
+                    # claude.exe). Only an un-notarised / unsigned Mach-O is really blocked.
+                    if 'does not seem to be an app' in lower or 'valid but does not seem' in lower:
+                        verdict['ok'] = True
+                    else:
+                        verdict['ok'] = False
+                        if 'unnotarized' in lower:
+                            verdict['reason'] = 'macOS Gatekeeper：该二进制有开发者签名但未经 Apple 公证，系统会在启动时弹出「已阻止恶意软件」并终止进程。'
+                        elif 'no usable signature' in lower or 'unsigned' in lower:
+                            verdict['reason'] = 'macOS Gatekeeper：该二进制没有签名，系统会在启动时拦截。'
+                        else:
+                            verdict['reason'] = 'macOS Gatekeeper 拒绝运行该二进制。'
+                        verdict['fix'] = ('处理方法（二选一，只需一次）：① 在终端执行 xattr -dr com.apple.quarantine "'
+                                          + target + '"；② 打开「系统设置 → 隐私与安全性」，在被拦截提示下方点「仍要打开」。')
+    _GATEKEEPER_CACHE[real] = (time.time(), verdict)
+    return verdict
+
+
 def _run_version(path):
+    # Never launch a native binary Gatekeeper would block: that is what produces the
+    #「已阻止恶意软件」dialog. Fall back to the package.json version instead.
+    if sys.platform == 'darwin':
+        try:
+            verdict = gatekeeper_verdict(path)
+        except Exception:  # noqa: BLE001 - a failed probe must not hide the tool
+            verdict = dict(ok=True)
+        if not verdict['ok']:
+            return _package_version(path)
     try:
         result = subprocess.run([path, '--version'], capture_output=True, text=True,
                                 timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
-        return ''
+        return _package_version(path)
     if result.returncode != 0:
         return ''
     # First non-empty line, trimmed; "codex-cli 0.180.0" and "2.1.158 (Claude Code)" both fit.
@@ -95,7 +233,7 @@ def _run_version(path):
         line = line.strip()
         if line:
             return line[:60]
-    return ''
+    return _package_version(path)
 
 
 def _read_json(path):
@@ -206,12 +344,19 @@ def detect(which=None, find_apps=None, home=None):
                         version = _app_version(name)
                     break
         login, account = _login(spec, home)
+        gate = dict(ok=True, reason='', path='', fix='')
+        if path and os.name != 'nt':
+            try:
+                gate = gatekeeper_verdict(path)
+            except Exception:  # noqa: BLE001 - a failed probe must not hide the tool
+                gate = dict(ok=True, reason='', path='', fix='')
         rows.append(dict(id=spec['id'], name=spec['name'], tools=list(spec['tools']), hint=spec['hint'],
                          installed=bool(path or app_path), command=command, path=path,
                          app=app_name, app_path=app_path, version=version,
                          package=spec['package'], install=spec['install'], upgrade=spec['install'],
                          login_cmd=spec['login_cmd'], login_hint=spec['login_hint'], docs=spec['docs'],
-                         login=login, login_account=account, latest='', outdated=False))
+                         login=login, login_account=account, latest='', outdated=False,
+                         gatekeeper=gate))
     return rows
 
 
@@ -234,10 +379,14 @@ def _enabled(root, rows):
     for row in rows:
         value = stored.get(row['id'])
         row['enabled'] = bool(row['installed'] and value is True)
+        gate = row.get('gatekeeper') or {}
+        row['blocked'] = bool(row['installed'] and row.get('path') and not gate.get('ok', True))
         if not row['installed']:
             row['state'] = 'missing'
         elif not row['enabled']:
             row['state'] = 'off'
+        elif row['blocked']:
+            row['state'] = 'blocked'
         elif row.get('login') == 'out':
             row['state'] = 'login'
         else:
@@ -295,12 +444,17 @@ def account_meta(ident, home=None):
 
 
 def require_ready(root, ident):
-    """Refuse to start an agent that is not installed, not explicitly enabled, or not logged in."""
+    """Refuse to start an agent that is not installed, not explicitly enabled, blocked by the OS, or not logged in."""
     spec = BY_ID.get(str(ident))
     if not spec:
         raise ValueError('未知的外部智能体。')
-    if not (_command_for(spec) or any(_app_path(name) for name in spec['apps'])):
+    exe = _command_for(spec)
+    if not (exe or any(_app_path(name) for name in spec['apps'])):
         raise ValueError(f'本机未安装 {spec["name"]}。请先到「设置 → 外部智能体」查看安装步骤。')
+    if exe and os.name != 'nt':
+        gate = gatekeeper_verdict(exe)
+        if not gate['ok']:
+            raise ValueError(f'{spec["name"]} 被 macOS 拦截，无法启动。{gate["reason"]}{gate["fix"]}')
     cfg = configuration(root)
     stored = cfg.get('agents') if isinstance(cfg.get('agents'), dict) else {}
     if stored.get(spec['id']) is not True:
