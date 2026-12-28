@@ -558,6 +558,73 @@ class ZenTao:
             for a in (actions or []) if isinstance(a, dict)][-20:]
         return result
 
+    def bugs(self):
+        """Every Bug assigned to the signed-in account (``我的地盘 → 我的 Bug``).
+
+        The list rows do not carry product / module display names on this ZenTao build, so those
+        stay empty and are filled in by ``bug_details`` when a Bug is opened.
+        """
+        found = {}
+        for page in range(1, 101):
+            data = self.view(f'/my-bug-assignedTo-id_desc-0-100-{page}.json')
+            rows = data.get('bugs')
+            pager = data.get('pager') or data
+            if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
+                raise ZenTaoError('禅道中「指派给我」的 Bug 格式已变化。')
+            if str(pager.get('pageID', page)) != str(page):
+                raise ZenTaoError('禅道 Bug 分页异常，请重试。')
+            users = data.get('users') or {}
+            for bug in rows.values() if isinstance(rows, dict) else rows:
+                if not isinstance(bug, dict) or not re.fullmatch(r'[1-9]\d{0,9}', str(bug.get('id'))):
+                    raise ZenTaoError('禅道返回了无效的 Bug。')
+                if bug.get('assignedTo') != self.account or str(bug.get('deleted')) == '1':
+                    continue
+                row = self.bug_fields(bug, users, {'name': bug.get('productName') or ''})
+                row['product_id'] = str(bug.get('product') or '')
+                row['assigned_date'] = str(bug.get('assignedDate') or bug.get('openedDate') or '')[:10]
+                row['last_edited'] = str(bug.get('lastEditedDate') or '')[:16]
+                deadline = str(bug.get('deadline') or '')
+                row['deadline'] = '' if deadline.startswith('0000') else deadline[:10]
+                row['opened_account'] = str(bug.get('openedBy') or '')
+                row['module_id'] = str(bug.get('module') or '')
+                row['type'] = str(bug.get('type') or '')
+                row['duplicate_bug'] = str(bug.get('duplicateBug') or '')
+                found[row['id']] = row
+            try:
+                if 'pageTotal' in pager:
+                    pages = int(pager['pageTotal'])
+                else:
+                    size = int(pager.get('recPerPage', 100))
+                    pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
+            except (TypeError, ValueError, ZeroDivisionError) as error:
+                raise ZenTaoError('无法读取禅道 Bug 分页信息。') from error
+            if page >= pages:
+                return list(found.values())
+        raise ZenTaoError('禅道返回的 Bug 页数过多，请稍后再试。')
+
+    def bug_worklog_form(self, key):
+        """Confirm the Bug's effort form exists and return (post target, referer)."""
+        referer = f'/bug-view-{key}.html'
+        destination = f'/effort-createForObject-bug-{key}.html?onlybody=yes'
+        form = self.request(destination, referer=referer)
+        if not re.search(r'action=[\'"]' + re.escape(destination) + r'[\'"]', form) \
+                or not re.search(r'''name=['"]consumed\[1\]['"]''', form):
+            raise Rejected(f'Bug #{key} 的工时表单不可用，请核对 Bug 状态和权限。')
+        return destination, referer
+
+    def bug_record(self, form, key, day, hours, work):
+        """Write one effort row on a Bug. Unlike a task, the Bug form has no remaining (left) field."""
+        destination, referer = form
+        payload = {}
+        for i in range(1, 4):
+            values = dict(id=i, dates=day, consumed='', objectType='bug', objectID=key, work='')
+            if i == 1:
+                values.update(consumed=work_hours_text(hours), work=work)
+            payload.update({f'{field}[{i}]': value for field, value in values.items()})
+        result = self.request(destination, payload, referer=referer, ajax=True)
+        if result.lstrip().startswith('{') and self.json(result).get('result') == 'fail':
+            raise Rejected(f'禅道拒绝了 Bug #{key} 的工时记录，请检查日期、工时和 Bug 状态。')
+
     def bug_resolve(self, key, row):
         """Mark a Bug resolved with a comment. ``row`` carries resolution / resolvedBuild / comment / assignedTo."""
         path = f'/bug-resolve-{key}.html?onlybody=yes'

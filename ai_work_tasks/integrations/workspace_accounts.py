@@ -1,0 +1,257 @@
+"""Model / tool accounts bound on this device (one place per agent, with quota awareness).
+
+Each external agent (Codex, Claude Code, Cursor, DeepSeek Harness, CodeBuddy, WorkBuddy) uses its
+own login on disk; here we record which account(s) the user bound to it, which one is active, and
+whether to switch to the next account when the current one has used up its quota. Custom
+OpenAI-compatible providers can also be registered with a base URL + model + API key; the key is
+stored in the system keyring (never returned to the browser).
+
+Usage percentages are either read from nothing (``null`` → shown as 未统计) or entered manually;
+this module never invents a quota number.
+"""
+import re
+import time
+import uuid
+from urllib.parse import urlsplit
+
+from ai_work_tasks.runtime import atomic, configuration, json_text, now
+from ai_work_tasks.integrations import workspace_agents as agents
+
+# Built-in agents (their login lives in the tool's own config) plus one custom provider type.
+AGENT_IDS = tuple(item['id'] for item in agents.AGENTS) + ('custom',)
+AGENT_NAMES = {**{item['id']: item['name'] for item in agents.AGENTS}, 'custom': '自定义模型'}
+CUSTOM_FIELDS = ('base_url', 'api_key', 'model')
+
+
+def _store(root):
+    cfg = configuration(root)
+    block = cfg.get('accounts')
+    if not isinstance(block, dict):
+        block = {}
+    items = [dict(row) for row in block.get('items', []) if isinstance(row, dict) and row.get('id')]
+    active = dict(block.get('active') or {}) if isinstance(block.get('active'), dict) else {}
+    return cfg, dict(version=1, items=items, active=active, autoSwitch=bool(block.get('autoSwitch')))
+
+
+def _save(root, cfg, block):
+    cfg['accounts'] = block
+    atomic(root / 'local.json', json_text(cfg))
+
+
+def _keyring_name(ident):
+    return 'AI Work Tasks/account/' + ident
+
+
+def _set_secret(ident, secret, label):
+    try:
+        from ai_work_tasks.core.workspace_connections import vault
+        vault().set_password(_keyring_name(ident), label or ident, secret)
+    except Exception as error:
+        raise ValueError('无法写入系统凭据库，请检查授权后重试（或先不填写 API Key）。') from error
+
+
+def _drop_secret(ident):
+    try:
+        from ai_work_tasks.core.workspace_connections import vault
+        vault().delete_password(_keyring_name(ident), '')
+    except Exception:
+        pass
+
+
+def _public(row, block, meta):
+    ident = row['id']
+    agent = row.get('agent', 'custom')
+    info = meta.get(agent, {}) if agent != 'custom' else {}
+    usage = row.get('usage') if isinstance(row.get('usage'), dict) else {}
+    percent = usage.get('percent')
+    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+        percent = None
+    else:
+        percent = max(0, min(100, int(round(percent))))
+    return dict(id=ident, agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
+                label=str(row.get('label') or ''),
+                email=str(row.get('email') or ''), plan=str(row.get('plan') or ''),
+                model=str(row.get('model') or ''), base_url=str(row.get('base_url') or ''),
+                has_key=bool(row.get('has_key')), created_at=str(row.get('created_at') or ''),
+                active=block.get('active', {}).get(agent) == ident,
+                login=str(info.get('login') or 'unknown') if agent != 'custom' else ('in' if row.get('has_key') else 'out'),
+                login_account=str(info.get('login_account') or '') if agent != 'custom' else str(row.get('email') or ''),
+                usage=dict(percent=percent, reset_at=str(usage.get('reset_at') or ''),
+                           updated_at=str(usage.get('updated_at') or '')),
+                note=('本机工具登录' if agent != 'custom' else 'API Key 存于系统凭据库'))
+
+
+def state(root):
+    _cfg, block = _store(root)
+    rows = block['items']
+    meta = {}
+    for agent in AGENT_IDS:
+        if agent == 'custom':
+            continue
+        meta[agent] = agents.account_meta(agent)
+    for row in rows:
+        if row.get('agent') and row['agent'] not in meta:
+            meta[row['agent']] = agents.account_meta(row['agent'])
+    items = [_public(row, block, meta) for row in rows]
+    groups = []
+    for agent in AGENT_IDS:
+        mine = [item for item in items if item['agent'] == agent]
+        if agent == 'custom' or mine or (meta.get(agent, {}).get('login') in ('in', 'out')):
+            info = meta.get(agent, {})
+            groups.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
+                               login=str(info.get('login') or 'unknown'),
+                               login_account=str(info.get('login_account') or ''),
+                               login_cmd=str(info.get('login_cmd') or ''),
+                               login_hint=str(info.get('login_hint') or ''),
+                               docs=str(info.get('docs') or ''),
+                               active=str(block['active'].get(agent) or ''),
+                               accounts=[item['id'] for item in mine]))
+    return dict(accounts=items, groups=groups, active=block['active'],
+                autoSwitch=block['autoSwitch'], agent_ids=list(AGENT_IDS),
+                agent_names=AGENT_NAMES)
+
+
+def active_account(root, agent):
+    _cfg, block = _store(root)
+    ident = block['active'].get(agent)
+    row = next((r for r in block['items'] if r['id'] == ident and r.get('agent') == agent), None)
+    return dict(row) if row else None
+
+
+def save(root, body):
+    cfg, block = _store(root)
+    ident = str(body.get('id') or '').strip()
+    agent = str(body.get('agent') or '').strip()
+    if agent not in AGENT_IDS:
+        raise ValueError('请选择有效的账号类型。')
+    label = str(body.get('label') or '').strip()[:80]
+    email = str(body.get('email') or '').strip()[:160]
+    plan = str(body.get('plan') or '').strip()[:60]
+    model = str(body.get('model') or '').strip()[:120]
+    base_url = str(body.get('base_url') or '').strip()[:300]
+    api_key = body.get('api_key')
+    old = next((r for r in block['items'] if r['id'] == ident), None) if ident else None
+    if old and old.get('agent') != agent:
+        raise ValueError('不能更改已保存账号的类型，请新建一个账号。')
+    if old and not ident:
+        raise ValueError('账号标识无效。')
+    if agent == 'custom':
+        if not label:
+            raise ValueError('请填写账号名称。')
+        if base_url:
+            url = urlsplit(base_url)
+            if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
+                raise ValueError('请填写有效的 API 地址（http/https，不要在地址里包含凭据）。')
+            base_url = base_url.rstrip('/')
+        else:
+            raise ValueError('请填写 API 地址。')
+        if not model:
+            raise ValueError('请填写模型名称。')
+        if api_key is not None and (not isinstance(api_key, str) or '\0' in api_key or len(api_key) > 4000):
+            raise ValueError('请检查 API Key 格式。')
+    else:
+        if not label:
+            label = AGENT_NAMES[agent]
+    if ident:
+        row = next((r for r in block['items'] if r['id'] == ident), None)
+        if not row:
+            raise ValueError('账号不存在，请刷新。')
+    else:
+        ident = uuid.uuid4().hex[:12]
+        row = dict(id=ident, agent=agent, created_at=now().isoformat(timespec='seconds'),
+                   usage={'percent': None, 'reset_at': '', 'updated_at': ''})
+        block['items'].append(row)
+    row.update(agent=agent, label=label, email=email, plan=plan,
+               model=model if agent == 'custom' else (model or ''), base_url=base_url,
+               updated_at=now().isoformat(timespec='seconds'))
+    secret = api_key.strip() if isinstance(api_key, str) else ''
+    if secret:
+        _set_secret(ident, secret, label)
+        row['has_key'] = True
+    if agent != 'custom':
+        row.pop('base_url', None)
+    # First account of an agent becomes its active one.
+    if not block['active'].get(agent):
+        block['active'][agent] = ident
+    _save(root, cfg, block)
+    return ident
+
+
+def update_usage(root, body):
+    """Record a manually measured monthly usage (0–100%) and when the quota resets."""
+    cfg, block = _store(root)
+    ident = str(body.get('id') or '').strip()
+    row = next((r for r in block['items'] if r['id'] == ident), None)
+    if not row:
+        raise ValueError('账号不存在，请刷新。')
+    raw = body.get('percent')
+    if raw in (None, ''):
+        percent = None
+    else:
+        try:
+            percent = int(round(float(raw)))
+        except (TypeError, ValueError) as error:
+            raise ValueError('请填写 0–100 的已用百分比。') from error
+        if percent < 0 or percent > 100:
+            raise ValueError('已用百分比需在 0–100 之间。')
+    reset_at = str(body.get('reset_at') or '').strip()[:40]
+    if reset_at and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', reset_at):
+        raise ValueError('重置日期格式为 YYYY-MM-DD。')
+    row['usage'] = dict(percent=percent, reset_at=reset_at, updated_at=now().isoformat(timespec='seconds'))
+    _save(root, cfg, block)
+
+
+def remove(root, ident):
+    cfg, block = _store(root)
+    row = next((r for r in block['items'] if r['id'] == ident), None)
+    if not row:
+        raise ValueError('账号不存在，请刷新。')
+    block['items'] = [r for r in block['items'] if r['id'] != ident]
+    for agent, current in list(block['active'].items()):
+        if current == ident:
+            nxt = next((r['id'] for r in block['items'] if r.get('agent') == agent), '')
+            if nxt:
+                block['active'][agent] = nxt
+            else:
+                block['active'].pop(agent, None)
+    if row.get('has_key'):
+        _drop_secret(ident)
+    _save(root, cfg, block)
+
+
+def use(root, ident):
+    cfg, block = _store(root)
+    row = next((r for r in block['items'] if r['id'] == ident), None)
+    if not row:
+        raise ValueError('账号不存在，请刷新。')
+    block['active'][row['agent']] = ident
+    _save(root, cfg, block)
+
+
+def set_auto_switch(root, value):
+    if not isinstance(value, bool):
+        raise ValueError('请检查自动切换开关。')
+    cfg, block = _store(root)
+    block['autoSwitch'] = value
+    _save(root, cfg, block)
+
+
+def action(root, name, body):
+    if name == 'accounts-state':
+        return state(root)
+    if name == 'account-save':
+        save(root, body)
+        return state(root)
+    if name == 'account-usage':
+        update_usage(root, body)
+        return state(root)
+    if name == 'account-delete':
+        remove(root, str(body.get('id') or ''))
+        return state(root)
+    if name == 'account-use':
+        use(root, str(body.get('id') or ''))
+        return state(root)
+    if name == 'accounts-autoswitch':
+        set_auto_switch(root, body.get('enabled'))
+        return state(root)
+    raise ValueError('账号操作不存在。')

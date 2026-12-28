@@ -4,9 +4,9 @@
    两个维度：data-palette（配色，五选一）、data-scheme（浅/深/跟随系统）。
    所有取值都只接受白名单，存储与链接参数都不可信。配色与浅深定义在 workspace.css 的令牌层。 */
 (function () {
-  const PALETTES = ['terracotta', 'indigo', 'nord', 'paper', 'catppuccin'];
+  const PALETTES = ['indigo', 'terracotta', 'nord', 'paper', 'catppuccin'];
   const SCHEMES = ['light', 'dark', 'system'];
-  const DEFAULT_PALETTE = 'terracotta';
+  const DEFAULT_PALETTE = 'indigo';
   const DEFAULT_SCHEME = 'system';
   const pick = (value, list, fallback) => list.includes(value) ? value : fallback;
   const read = (key, fallback, list) => {

@@ -4,7 +4,7 @@ import re
 import shutil
 from urllib.parse import urlsplit
 
-from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills
+from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills, workspace_accounts as accounts
 from ai_work_tasks.core import workspace_connections as connections
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
 from pathlib import Path
@@ -15,7 +15,7 @@ from ai_work_tasks.core.project_settings import (PROFILE, STORY, REPO, BACKEND, 
                                code_task, sides_of, side_repos, normalize_repositories, profile_missing,
                                inherited_snapshot)
 from ai_work_tasks.core.workspace_labels import LABEL_NAMES, LABEL_RULES
-from ai_work_tasks.integrations.zentao_tasks import bug_id, Rejected as BugRejected
+from ai_work_tasks.integrations.zentao_tasks import bug_id, work_hours_text, ZenTaoError, Rejected as BugRejected
 
 ROLES = tuple(ai.INSTRUCTIONS)
 # Which roles a product offers. ``tasks`` is the personal workbench; ``manage`` is the admin console.
@@ -208,6 +208,37 @@ def history(work, role, text):
     del records[150:]
 
 
+def usage_summary(data, today):
+    """Work-hour totals for the status bar: today / this week / this month (written + drafts)."""
+    day = date.fromisoformat(today)
+    week_start = monday(day)
+    month_start = day.replace(day=1)
+    totals = {'today': 0.0, 'week': 0.0, 'month': 0.0}
+
+    def add(stamp, hours):
+        value = float(hours or 0)
+        if not value or not stamp:
+            return
+        when = date.fromisoformat(str(stamp)[:10])
+        if when == day:
+            totals['today'] += value
+        if week_start <= when <= week_start.fromordinal(week_start.toordinal() + 6):
+            totals['week'] += value
+        if when.year == day.year and when.month == day.month:
+            totals['month'] += value
+
+    for bucket in (data or {}).values():
+        if not isinstance(bucket, dict):
+            continue
+        for log in (bucket.get('logs') or {}).values():
+            add(log.get('date'), log.get('hours'))
+        for day_key, draft in (bucket.get('days') or {}).items():
+            for row in draft.get('rows', []):
+                if row.get('status') in ('draft', 'sending') and (not row.get('finished_at') or str(row['finished_at'])[:10] == day_key):
+                    add(day_key, float(row.get('hours', 0)) / 100)
+    return {key: round(value, 1) for key, value in totals.items()}
+
+
 def requirements_ready(item):
     return ((item.get('acceptance') or item.get('story_verify'))
             and (item.get('requirement') or item.get('description') or item.get('story_spec')))
@@ -337,7 +368,9 @@ class Workspace:
                     tasks=tasks, role=role, defaults=local.get('defaults', {}),
                     profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
                     library=library, connections=connections.settings(self.root), directory=str(self.root),
-                    runs=self.runs.state(summary), setup=self.setup(local), app=self.app)
+                    runs=self.runs.state(summary), setup=self.setup(local), app=self.app,
+                    accounts=accounts.state(self.root), agents_brief=agents.brief(self.root),
+                    usage=usage_summary(data, now().date().isoformat()))
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
@@ -659,9 +692,11 @@ class Workspace:
         check = self.inspect(item)
         progress['baseline'] = check['head']
         text = ai.bug_prompt(self.root, item, progress, target)
+        # The external agent must be installed, explicitly enabled by the user, and signed in.
+        ready = agents.require_ready(self.root, 'codex' if item['tool'] in ('cli', 'codex') else 'cursor')
         if item['tool'] == 'cli':
             self.runs.start(item, 'dev', text, kind='bug:' + target)
-            message = f'已启动本机 Codex CLI 执行「{BUG_STEP_NAMES[target]}」。'
+            message = f'已启动本机 {ready["name"]} CLI 执行「{BUG_STEP_NAMES[target]}」。'
         else:
             message = ai.launch_desktop(self.root, item, 'dev', text)
             message = message.replace('此次任务说明', f'「{BUG_STEP_NAMES[target]}」说明')
@@ -702,7 +737,7 @@ class Workspace:
         return f'已提交改动 {message}，提交信息：fix(bug #{progress["bug"]}): {title}'
 
     def bug_resolve(self, work, progress, body):
-        """Write the handling record back to the ZenTao Bug and mark it resolved."""
+        """Write the handling record back to the ZenTao Bug, mark it resolved, and optionally log hours."""
         commits = [r['commit'] for r in progress['records'] if r.get('commit')]
         comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
         if not comment and not commits:
@@ -714,15 +749,42 @@ class Workspace:
                'resolvedBuild': clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk',
                'assignedTo': clean(body.get('assignedTo', ''), 64, '指派人过长。'),
                'comment': text}
+        hours = 0
+        raw = body.get('hours', '')
+        if str(raw).strip() != '' and raw not in (None, 0, '0'):
+            try:
+                hours = int(raw)
+            except (TypeError, ValueError) as error:
+                raise ValueError('请填写整数工时。') from error
+            if hours < 1 or hours > 24:
+                raise ValueError('Bug 工时需在 1–24 小时之间。')
+        day = str(body.get('date') or now().date().isoformat())[:10]
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+            raise ValueError('请检查工作日期。')
+        if day > now().date().isoformat():
+            raise ValueError('工作日期不能晚于今天。')
         try:
-            connections.ZenTao(self.root).bug_resolve(progress['bug'], row)
+            api = connections.ZenTao(self.root)
+            form = api.bug_worklog_form(progress['bug']) if hours else None
+            api.bug_resolve(progress['bug'], row)
+            if hours:
+                api.bug_record(form, progress['bug'], day, hours,
+                               clean(body.get('work', ''), 600, '工作内容过长。')
+                               or f'修复 Bug #{progress["bug"]}：{text.splitlines()[0][:120]}')
+                self._queue_bug_hours(progress['bug'], day, hours)
         except BugRejected as error:
             raise ValueError(str(error)) from error
+        except ZenTaoError as error:
+            raise ValueError(str(error)) from error
         record = {'step': 'resolve', 'time': now().isoformat(timespec='seconds'), 'comment': text}
+        if hours:
+            record['hours'] = hours
+            record['date'] = day
         progress['records'].append(record)
         progress['step'] = 'done'
-        history(work, 'dev', f'已回写禅道 Bug #{progress["bug"]} 并标记为已解决。')
-        return f'已回写禅道 Bug #{progress["bug"]}。'
+        history(work, 'dev', f'已回写禅道 Bug #{progress["bug"]} 并标记为已解决。'
+                + (f' 已记工时 {hours} 小时。' if hours else ''))
+        return f'已回写禅道 Bug #{progress["bug"]}。' + (f' 已记工时 {hours} 小时。' if hours else '')
 
     def run(self, name, work, item, role, body):
         if role == 'dev':
@@ -744,9 +806,10 @@ class Workspace:
                 raise ValueError('请先在个人配置、项目或任务中选择本地代码目录，或复制任务说明。')
             check = self.inspect(item)
             work.setdefault('baseline', check['head'])
+        ready = agents.require_ready(self.root, 'codex' if item['tool'] in ('cli', 'codex') else 'cursor')
         if item['tool'] == 'cli':
             self.runs.start(item, role, text)
-            message = '已启动本机 Codex CLI。'
+            message = f'已启动本机 {ready["name"]} CLI。'
         else:
             message = ai.launch_desktop(self.root, item, role, text)
         history(work, role, message)
@@ -992,6 +1055,148 @@ class Workspace:
             profiles[ident] = dict(old, stories=stories, revision=serial())
         return {'id': ident}
 
+    def bug_action(self, name, body):
+        """Bug page: read assigned Bugs and run「绑定任务 → 解决 → 记工时」without holding the store lock
+        while talking to ZenTao.
+
+        ``bugs-state`` lists the Bugs assigned to the signed-in account. ``bug-bind-task`` creates a
+        修 Bug task (or reuses one already bound to that Bug) and reads the Bug into it. 
+        ``bug-resolve-hours`` marks the Bug resolved in ZenTao; when hours are given the same call
+        also writes the effort row (one path), then shows up in this week's work-hour draft.
+        """
+        local = self.read()
+        role = local['role']
+        if not role or body.get('role') != role:
+            raise FileExistsError('当前角色发生变化，请刷新工作台。')
+        if not connections.settings(self.root).get('zentao_ready'):
+            raise ValueError('尚未连接禅道，请先在「连接配置」保存禅道连接。')
+        if name == 'bugs-state':
+            try:
+                api = connections.ZenTao(self.root)
+                rows = api.bugs()
+            except ZenTaoError as error:
+                raise ValueError(str(error)) from error
+            bound = {}
+            data = self.store.read()
+            for week, bucket in sorted(data.items()):
+                for key, task in bucket['tasks'].items():
+                    bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
+                    if bug and task.get('active', True):
+                        bound[bug] = {'key': 'zt-' + key, 'name': task.get('name', ''),
+                                      'week': week, 'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
+            for key, task in local['tasks'].items():
+                bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
+                if bug:
+                    bound[bug] = {'key': key, 'name': task.get('name', ''), 'week': '',
+                                  'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
+            for row in rows:
+                row['bound'] = bound.get(row['id']) or {}
+            return {'bugs': rows, 'account': local.get('zentao_account') or connections.settings(self.root).get('zentao_account', ''),
+                    'base': connections.settings(self.root).get('zentao_url', '')}
+        if name == 'bug-open':
+            key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
+            try:
+                return {'bug': connections.ZenTao(self.root).bug_details(key)}
+            except ZenTaoError as error:
+                raise ValueError(str(error)) from error
+        if name == 'bug-bind-task':
+            key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
+            task_key = str(body.get('key') or '').strip()
+            if task_key:
+                with self.store.lock():
+                    current = self.read()
+                    data = self.store.read()
+                    week, task = self.record(current, data, task_key)
+                    work = task.setdefault('workspace', {})
+                    if 'bug' not in (work.get('labels') or []):
+                        raise ValueError('只有「修 Bug」标签的任务才能关联禅道 Bug。')
+                    progress = self.bugfix(work)
+                    if progress.get('bug') and progress['bug'] != key:
+                        raise ValueError(f'该任务已关联 Bug #{progress["bug"]}，请换一个任务或先更换 Bug。')
+                    detail = self.bug_bind(work, task, {'bug': key})
+                    work['updated'] = now().isoformat(timespec='microseconds')
+                    if week:
+                        self.store.write(data)
+                    else:
+                        atomic(self.path, json_text(current))
+                    item = self.view(current, data, task_key, week, task)
+            else:
+                # No task picked: create a 修 Bug task for this Bug, then bind it through the normal path.
+                current = self.read()
+                task_key = 'local-' + serial()
+                week = ''
+                with self.store.lock():
+                    current = self.read()
+                    task = current['tasks'][task_key] = {'id': task_key, 'name': '修复 Bug #' + key}
+                    work = task.setdefault('workspace', {})
+                    work['labels'] = ['bug']
+                    detail = self.bug_bind(work, task, {'bug': key})
+                    work['stage'] = role if role in STAGES else 'dev'
+                    history(work, role, f'从 Bug 页面创建并关联禅道 Bug #{key}')
+                    work['updated'] = now().isoformat(timespec='microseconds')
+                    atomic(self.path, json_text(current))
+                    data = self.store.read()
+                    item = self.view(current, data, task_key, week, task)
+            return {'key': task_key, 'task': item, 'bug': detail,
+                    'message': f'已绑定到任务「{item["name"]}」。'}
+        if name == 'bug-resolve-hours':
+            key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
+            comment = clean(body.get('comment', ''), 6000, '处理记录过长。')
+            if not comment.strip():
+                raise ValueError('请填写处理记录（根因、改动或验证）后再回写禅道。')
+            row = {'resolution': body.get('resolution') or 'fixed',
+                   'resolvedBuild': clean(body.get('resolvedBuild', ''), 100, '解决版本过长。') or 'trunk',
+                   'assignedTo': clean(body.get('assignedTo', ''), 64, '指派人过长。'),
+                   'comment': comment}
+            hours_raw = body.get('hours', '')
+            hours = 0
+            if str(hours_raw).strip() != '' and hours_raw not in (None, 0, '0'):
+                try:
+                    hours = int(hours_raw)
+                except (TypeError, ValueError) as error:
+                    raise ValueError('请填写整数工时。') from error
+                if hours < 1 or hours > 24:
+                    raise ValueError('Bug 工时需在 1–24 小时之间。')
+            day = str(body.get('date') or now().date().isoformat())[:10]
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
+                raise ValueError('请检查工作日期。')
+            if day > now().date().isoformat():
+                raise ValueError('工作日期不能晚于今天。')
+            try:
+                api = connections.ZenTao(self.root)
+                # Record the effort first: if the resolve itself is rejected the hour row is still a
+                # valid Bug effort, and when hours are omitted nothing is written before resolving.
+                form = None
+                if hours:
+                    form = api.bug_worklog_form(key)
+                api.bug_resolve(key, row)
+                message = f'已回写禅道 Bug #{key} 并标记为已解决。'
+                if hours:
+                    api.bug_record(form, key, day, hours, clean(body.get('work', ''), 600, '工作内容过长。')
+                                   or f'修复 Bug #{key}：{comment.splitlines()[0][:120]}')
+                    message += f' 已记工时 {hours} 小时。'
+                    self._queue_bug_hours(key, day, hours)
+            except BugRejected as error:
+                raise ValueError(str(error)) from error
+            except ZenTaoError as error:
+                raise ValueError(str(error)) from error
+            return {'message': message}
+
+    def _queue_bug_hours(self, key, day, hours):
+        """Record a Bug's written hours in this week's log so the today work-hour dialog shows them."""
+        monday_text = monday(date.fromisoformat(day)).isoformat()
+        with self.store.lock():
+            data = self.store.read()
+            week = data.get(monday_text) or {'tasks': {}, 'days': {}, 'logs': {}}
+            week.setdefault('logs', {})
+            ident = f'bug-{key}-{day}'
+            if ident in week['logs']:
+                return
+            week['logs'][ident] = {'id': ident, 'task_id': f'bug-{key}', 'date': day,
+                                   'hours': hours, 'remaining': 0, 'work': f'修复禅道 Bug #{key}'}
+            data[monday_text] = week
+            self.store.write(data)
+
     def action(self, name, body, *, staged=None):
         setup = self.setup()
         if not setup['ready'] and name not in SETUP_ACTIONS:
@@ -1042,10 +1247,17 @@ class Workspace:
             if not self.read()['role'] or body.get('role') != self.read()['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             return connections.action(self.root, name, body)
-        if name in ('agents-state', 'agent-toggle'):
+        if name in ('agents-state', 'agent-toggle', 'agents-check'):
             if name == 'agents-state':
                 return agents.state(self.root)
+            if name == 'agents-check':
+                return agents.check_updates(self.root)
             return agents.toggle(self.root, body.get('id'), body.get('enabled'))
+        if name in ('accounts-state', 'account-save', 'account-usage', 'account-delete', 'account-use',
+                    'accounts-autoswitch'):
+            return accounts.action(self.root, name, body)
+        if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-hours'):
+            return self.bug_action(name, body)
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))
         if name.startswith(('skill-', 'skills-')):

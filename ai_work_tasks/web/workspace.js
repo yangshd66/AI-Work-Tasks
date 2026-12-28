@@ -36,11 +36,11 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
-/* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。 */
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', profiles:'项目', defaults:'个人配置', skills:'Skills 仓库', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+/* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
-  ['terracotta', '赤陶', '中性灰阶与赤陶色'],
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
+  ['terracotta', '赤陶', '中性灰阶与赤陶色'],
   ['nord', '极夜', '极地蓝灰与霜色'],
   ['paper', '宣纸', '暖纸色与古铜'],
   ['catppuccin', '猫爪', 'Latte 与 Mocha，淡紫'],
@@ -73,6 +73,9 @@ const icons = {
   file:'m17 8-8 8a2 2 0 0 1-3-3l9-9a4 4 0 0 1 6 6L11 20a6 6 0 0 1-9-8l9-9',
   copy:'M9 8h11v13H9ZM5 16H3V3h11v2', box:'M3 7l9-5 9 5v10l-9 5-9-5Zm0 0 9 5 9-5m-9 5v10',
   home:'M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10',
+  bug:'M8 7a4 4 0 0 1 8 0M7 10h10M7 14h10M8 18a4 4 0 0 1 8 0M4 8h3m10 0h3M4 12h3m10 0h3M5 16l2.5-1.5M19 16l-2.5-1.5',
+  terminal:'m5 8 4 4-4 4m6 0h6', account:'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20a8 8 0 0 1 16 0',
+  key:'M15 9a5 5 0 1 0-4.7 5L12 16l2 2h3v-3l-2-2-2-2',
 };
 const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
   <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -237,7 +240,15 @@ const search = placeholder => `<label class="search">${icon('search')}<input typ
 
 let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open';
 /* 设置中心当前子页与外部智能体探测结果（进入「外部智能体」时按需读取）。 */
-let settingsSection = 'appearance', agentsState = null;
+let settingsSection = 'appearance', agentsState = null, accountsState = null;
+let expandedAgents = new Set();
+/* Bug 二级页面：读取指派给当前账号的禅道 Bug，绑定到任务 → 解决 → 记工时一条路。 */
+let bugsState = null, bugsError = '', bugsLoading = false, bugsQuery = '', bugsScope = 'active';
+const bugScopeSet = {
+  active: b => !['closed', 'resolved'].includes(b.raw_status || '') && !b.resolution,
+  resolved: b => (b.raw_status || '') === 'resolved' || (b.resolution && !['closed'].includes(b.raw_status || '')),
+  closed: b => (b.raw_status || '') === 'closed',
+};
 /* Week being viewed (a Monday). Defaults to the current week; the picker / arrows change it. */
 let viewWeek = '';
 let generation=0, dirty=false, busy=false, syncing=false, pollTimer, noticeTimer, modalDirty=false;
@@ -710,6 +721,60 @@ async function saveSetup(b) {
     b.disabled = false;
   }
 }
+/* ---- 底部状态栏：更新提示、今日/本周/本月工时、当前账号用量与快捷入口（结构取自 Antumi）。 ---- */
+const fmtHours = value => {
+  const n = Number(value) || 0;
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+};
+function workdaysSoFar(today) {
+  // 当月已经过去的工作日（周一至周五），用来把本月工时折算成占比参考值。
+  const day = new Date(today + 'T00:00:00');
+  if (isNaN(day)) return 1;
+  let count = 0;
+  for (let d = 1; d <= day.getDate(); d++) {
+    const wd = new Date(day.getFullYear(), day.getMonth(), d).getDay();
+    if (wd !== 0 && wd !== 6) count++;
+  }
+  return Math.max(1, count);
+}
+function monthPercent(today) {
+  const month = Number(state.usage?.month) || 0;
+  return Math.max(0, Math.min(100, Math.round(month / (workdaysSoFar(today) * 8) * 100)));
+}
+function statusAccount() {
+  const accounts = state.accounts?.accounts || [];
+  const activeMap = state.accounts?.active || {};
+  const active = accounts.filter(a => activeMap[a.agent] === a.id);
+  return active[0] || null;
+}
+function statusbar() {
+  const usage = state.usage || {today: 0, week: 0, month: 0};
+  const brief = state.agents_brief || {updates: 0};
+  const updates = Number(brief.updates) || 0;
+  const account = statusAccount();
+  const accountLabel = account ? (account.label || account.email || account.id.slice(0, 8)) : '未绑定账号';
+  const accountPct = account && typeof account.usage?.percent === 'number' ? account.usage.percent : null;
+  const monthPct = monthPercent(state.today);
+  return `<footer class="statusbar" role="status" aria-label="状态栏">
+    <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" title="外部智能体与更新">${art('mark')}<span>${updates ? `有 ${updates} 项更新` : '已是最新'}</span></button>
+    <span class="sb-sep" aria-hidden="true"></span>
+    <div class="sb-items">
+      <button type="button" class="sb-item" data-action="day-open" data-id="${h(state.today)}" title="今日工时"><i class="sb-dot"></i>今日 <b>${h(fmtHours(usage.today))}h</b></button>
+      <button type="button" class="sb-item" data-action="nav" data-id="tasks" title="本周工时">本周 <b>${h(fmtHours(usage.week))}h</b></button>
+      <span class="sb-item" title="本月工时占 8h × 当月已过工作日的比例"><span class="sb-meter" aria-hidden="true"><i style="width:${monthPct}%"></i></span>本月 <b>${monthPct}%</b><small>（${h(fmtHours(usage.month))}h）</small></span>
+      <span class="sb-sep" aria-hidden="true"></span>
+      <button type="button" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" title="当前账号本月用量（手动统计）">
+        ${icon('account')}账号 <b>${h(accountLabel)}</b> 本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b></button>
+    </div>
+    <span class="sb-spacer"></span>
+    <div class="sb-actions">
+      ${mini('day-open','今日工时','clock',data(state.today))}
+      ${mini('new','新建任务','plus')}
+      ${mini('sync',syncing?'同步中…':'同步禅道','sync',syncing?'disabled':'')}
+      ${mini('nav','设置','settings',data('settings'))}
+    </div>
+  </footer>`;
+}
 function shell() {
   const role = currentRole();
   if (!role || page === 'roles') return rolePicker();
@@ -724,6 +789,7 @@ function shell() {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
     archive:button('nav','我的任务','back','',data('tasks')),
+    bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
     profiles:button('profile',isAdmin()?'绑定产品':'新建产品','plus','primary'),
     defaults:button('defaults-save','保存个人配置','check','primary'),
     skills:button('directory','仓库目录','folder') + button('skill','新建 Skill','plus','primary'),
@@ -745,6 +811,7 @@ function shell() {
       <small>工作台</small>
       ${nav('home','home')}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
+      ${nav('bugs','bug')}
       ${nav('profiles','folder')}
       ${nav('archive','archive')}
       <small>工作空间</small>
@@ -757,7 +824,8 @@ function shell() {
     </div>
   </aside>
   <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
-  <div id="content" class="${list ? 'split' : 'scroll'}"></div></main></div>`;
+  <div id="content" class="${list ? 'split' : 'scroll'}"></div></main>
+  ${statusbar()}</div>`;
 }
 function resetFilters(keepWeek=false) {
   query = project = '';
@@ -825,11 +893,12 @@ async function navigate(next, key='', creating=false) {
     }
     return showScore();
   }
+  if (page === 'bugs') return showBugs();
   if (page === 'defaults') return showDefaults();
   if (page === 'profiles') return key && projectById(key) ? showProject(key) : showProfiles();
   if (page === 'settings') return showSettings();
   if (page === 'skills') {
-    $('#content').innerHTML = '<div class="blank">正在读取规范…</div>';
+    $('#content').innerHTML = loading('正在读取规范…');
     await readLibrary();
     if (page === 'skills') showSkills();
   }
@@ -1391,6 +1460,8 @@ function applyFilters() {
     }
   },180);
 }
+/* 统一的「读取中」占位：旋转指示器 + 文案，替代纯文字提示。 */
+const loading = (text = '加载中…', small = false) => `<div class="blank loading${small ? ' small' : ''}"><div class="loading-line"><span class="spinner"></span><span>${h(text)}</span></div></div>`;
 function blank(title, sub, buttons='', role=currentRole()) {
   return `<div class="blank ${role}">${art(role)}<h2>${h(title)}</h2><p>${h(sub)}</p><div class="actions">${buttons}</div></div>`;
 }
@@ -1426,7 +1497,7 @@ async function openTask(key,profile_id='',story_id='') {
   task = null;
   tab = '';
   if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
-  $('#detail').innerHTML = '<div class="blank">正在读取任务…</div>';
+  $('#detail').innerHTML = loading('正在读取任务…');
   const result = key ? await post('detail',{key}) : {task:{
     key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
   }};
@@ -1585,6 +1656,11 @@ function resolveForm(t) {
       '根因、改动文件、验证步骤。留空则只写提交记录。', 5, 6000)}
     <div class="grid">${input('bug_build','解决版本','trunk','如 trunk / 2.3.1','maxlength="100"')}
       ${select('bug_resolution','解决方案',{fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'},'fixed')}</div>
+    <fieldset class="fieldset plain"><legend>同时记工时（可留空，只回写不记工时）</legend>
+      <div class="grid">${input('bug_hours','工时（小时）','','留空不记工时，1–24','type="number" min="1" max="24" step="1"')}
+        ${input('bug_date','工作日期',state.today,'',`type="date" max="${h(state.today)}"`)}</div>
+      ${input('bug_work','工作内容（写入禅道工时）','','默认使用处理记录第一行','maxlength="600"')}
+    </fieldset>
     ${commits.length ? `<p class="hint">将附带提交记录：${commits.map(h).join('、')}</p>` : ''}</div>`;
 }
 function recordCard(r) {
@@ -1661,7 +1737,7 @@ function renderTask(keepPosition=false) {
   detail.innerHTML = `${hero}<div class="form-scroll" id="task-form-wrap" ${editing ? '' : 'hidden'}>${taskFormHTML(t)}</div>
     <section class="task-week" id="task-week" ${editing ? 'hidden' : ''}>
       <div class="between"><h3>工时记录 <small class="week-caption">${h(weekLabel(task.week || state.week))}</small></h3><span class="basis" id="week-hours-hint"></span></div>
-      <div id="task-week-rows" class="stack small-gap"><div class="blank small">正在读取工时…</div></div>
+      <div id="task-week-rows" class="stack small-gap">${loading('正在读取工时…', true)}</div>
       <div class="inline week-actions">
         ${button('week-add','＋ 记一笔工时','','quiet')}
         ${button('week-save','保存草稿','','', 'hidden')}
@@ -1912,7 +1988,7 @@ async function loadDay(date = state.today) {
 }
 async function openDay(date = state.today) {
   dayTab = 'draft';
-  pop('今日工时', '<div id="day-body"><div class="blank small">正在读取工时…</div></div>',
+  pop('今日工时', `<div id="day-body">${loading('正在读取工时…', true)}</div>`,
     button('day-generate', '按 Git 记录生成草稿', 'sync') + button('day-save', '保存草稿', 'check') +
     button('day-submit', '确认写入禅道', 'arrow-up', 'primary'), 'day', true);
   try { await loadDay(date); } catch (error) { $('#day-body').innerHTML = `<p class="warning">${h(error.message)}</p>`; return; }
@@ -2084,6 +2160,186 @@ function transition(back) {
     button('close','取消')+button('transition',back?'确认退回':'确认通过','check','primary',data(back?'':target)),'transition');
 }
 
+/* ---- Bug 二级页面：读取禅道「指派给我」的 Bug → 绑定任务 → 解决并记工时，一条路完成。 ---- */
+function bugLabel(row) {
+  const st = row.raw_status || '';
+  if (st === 'closed') return ['已关闭', 'closed'];
+  if (st === 'resolved' || row.resolution) return ['已解决', 'done'];
+  return [row.status || '未解决', 'doing'];
+}
+function bugScopeCounts(rows) {
+  const counts = {active: 0, resolved: 0, closed: 0};
+  for (const row of rows) {
+    for (const [key, test] of Object.entries(bugScopeSet)) if (test(row)) counts[key]++;
+  }
+  return counts;
+}
+function bugFiltered() {
+  const rows = (bugsState?.bugs || []).filter(bugScopeSet[bugsScope] || bugScopeSet.active);
+  const needle = bugsQuery.trim().toLowerCase();
+  if (!needle) return rows;
+  return rows.filter(b => [b.id, b.title, b.severity, b.pri, b.status, b.product, b.module, b.bound?.name || '']
+    .join(' ').toLowerCase().includes(needle));
+}
+function bugsListHTML() {
+  const all = bugsState?.bugs || [];
+  const rows = bugFiltered();
+  const counts = bugScopeCounts(all);
+  const scopes = [['active', '待处理'], ['resolved', '已解决'], ['closed', '已关闭']];
+  return `${bugsError ? `<div class="blank"><p class="warning">${h(bugsError)}</p>${button('bugs-refresh', '重试', 'sync', 'primary')}</div>` : ''}
+    ${!bugsState && !bugsError ? `<div class="bug-list-skeleton">${Array.from({length: 4}).map(() => `<div class="bug-skel"><span class="bone w40"></span><span class="bone"></span><span class="bone w70"></span></div>`).join('')}</div>` : ''}
+    ${bugsState ? `<div class="filters"><label class="search">${icon('search')}<input type="search" id="bug-search" value="${h(bugsQuery)}" placeholder="搜索 Bug 编号、标题或已绑定任务" aria-label="搜索 Bug"></label>
+      <div class="scopes">${scopes.map(([id, text]) => button('bug-scope', `${text} ${counts[id] || 0}`, '', id === bugsScope ? 'current' : '', data(id))).join('')}</div></div>
+      <div class="bug-list" id="bug-rows">${rows.map(bugRowHTML).join('') || `<div class="nothing">${all.length ? '没有符合条件的 Bug。' : '禅道里没有指派给你的 Bug。'}</div>`}</div>` : ''}`;
+}
+function bugRowHTML(b) {
+  const [label, cls] = bugLabel(b);
+  const bound = b.bound || {};
+  return `<article class="bug-row" data-bug="${h(b.id)}">
+    <div class="between"><div class="bug-row-head"><span class="bug-id">#${h(b.id)}</span><h3>${h(b.title || '（无标题）')}</h3></div>
+      <span class="row-status ${h(cls)}">${h(label)}</span></div>
+    <div class="bug-row-meta">${b.severity ? `<span>严重程度 ${h(b.severity)}</span>` : ''}${b.pri ? `<span>优先级 ${h(b.pri)}</span>` : ''}${b.opened_at ? `<span>${h(b.opened_at)}</span>` : ''}${b.deadline ? `<span>截止 ${h(b.deadline)}</span>` : ''}${b.bound?.step && b.bound.step !== 'done' ? `<span>修复进度：${h({triage:'已定位', fix:'已修复', commit:'已提交'}[b.bound.step] || b.bound.step)}</span>` : ''}</div>
+    ${bound.key ? `<p class="bug-row-bind">${icon('link')}已绑定任务 <button type="button" class="link" data-action="bug-open-task" data-key="${h(bound.key)}">${h(bound.name || bound.key)}</button></p>` : ''}
+    <div class="bug-row-actions">
+      ${button('bug-detail-open', '查看详情', 'notes', 'quiet', data(b.id))}
+      ${bound.key
+        ? button('bug-open-task', '打开任务', 'arrow', 'quiet', `data-key="${h(bound.key)}"`)
+        : button('bug-bind-open', '绑定到任务', 'link', 'quiet', data(b.id))}
+      ${['closed'].includes(b.raw_status || '') ? '' : button('bug-resolve-open', '解决并记工时', 'check', 'primary', data(b.id))}
+      ${b.url ? `<a class="button text" href="${h(b.url)}" target="_blank" rel="noopener">${icon('external')}禅道</a>` : ''}
+    </div>
+  </article>`;
+}
+function refreshBugRows() {
+  const host = $('#bug-rows');
+  if (!host) return;
+  const rows = bugFiltered();
+  host.innerHTML = rows.map(bugRowHTML).join('') || `<div class="nothing">${(bugsState?.bugs || []).length ? '没有符合条件的 Bug。' : '禅道里没有指派给你的 Bug。'}</div>`;
+}
+function showBugs() {
+  if (!state.connections.zentao_ready) {
+    $('#content').innerHTML = blank('先把禅道连接配置好', 'Bug 页面会读取指派给你的禅道 Bug，并支持绑定任务、解决和记工时。',
+      button('nav', '去配置连接', 'link', 'primary', data('settings') + ' data-section="connections"'));
+    return;
+  }
+  $('#content').innerHTML = `<div class="page bug-page"><div class="between"><div><h2>指派给我的 Bug</h2>
+      <p class="hint" id="bug-sub" style="margin:2px 0 0">${bugSubtitleHTML()}</p></div></div>
+    <div id="bug-list-wrap">${bugsListHTML()}</div></div>`;
+  loadBugs();
+}
+function bugSubtitleHTML() {
+  if (!bugsState) return '读取禅道里指派给你的 Bug，可绑定到任务，或直接解决并记录工时。';
+  if (bugsError) return '读取失败，可稍后点右上角「刷新 Bug」重试。';
+  const total = (bugsState.bugs || []).length;
+  return `${bugsState.account ? `禅道账号 ${h(bugsState.account)} · ` : ''}共 ${total} 个。读取 Bug 后可绑定到任务，或直接解决并记录工时。`;
+}
+async function loadBugs(force = true) {
+  if (bugsLoading) return;
+  if (bugsState && !force) { $('#bug-list-wrap').innerHTML = bugsListHTML(); return; }
+  bugsLoading = true;
+  bugsError = '';
+  const wrap = $('#bug-list-wrap');
+  if (wrap) wrap.innerHTML = bugsListHTML();
+  const headerButton = $('.page-head [data-action=bugs-refresh]');
+  if (headerButton) { headerButton.disabled = true; headerButton.innerHTML = `${icon('sync')}读取中…`; }
+  try {
+    bugsState = await post('bugs-state');
+    bugsError = '';
+  } catch (error) {
+    bugsState = null;
+    bugsError = error.message || '读取禅道 Bug 失败。';
+  } finally {
+    bugsLoading = false;
+    if (headerButton && headerButton.isConnected) { headerButton.disabled = false; headerButton.innerHTML = `${icon('sync')}刷新 Bug`; }
+  }
+  if (page === 'bugs' && $('#bug-list-wrap')) $('#bug-list-wrap').innerHTML = bugsListHTML();
+  const sub = $('#bug-sub');
+  if (sub) sub.innerHTML = bugSubtitleHTML();
+}
+async function openBugDetail(id) {
+  const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {};
+  pop(`Bug #${id} 详情`, `<div class="bug-detail"><div class="score-loading"><span class="spinner"></span><span>正在读取禅道 Bug 详情…</span></div></div>`,
+    button('close', '关闭', '', 'quiet') + (row.url ? `<a class="button" href="${h(row.url)}" target="_blank" rel="noopener">${icon('external')}在禅道打开</a>` : '') + button('bug-resolve-open', '解决并记工时', 'check', 'primary', data(id)), 'bug-detail', true);
+  try {
+    const detail = (await post('bug-open', {id})).bug;
+    const facts = [['严重程度', detail.severity], ['优先级', detail.pri], ['状态', detail.status], ['产品', detail.product],
+      ['模块', detail.module], ['创建人', detail.opened_by], ['创建日期', detail.opened_at], ['负责人', detail.assigned_to]].filter(([, v]) => v);
+    const host = $('.bug-detail');
+    if (!host) return;
+    host.innerHTML = `<div class="stack small-gap"><h3><span class="bug-id">Bug #${h(detail.id)}</span> ${h(detail.title || '')}</h3>
+      <div class="task-facts bug-facts">${facts.map(([k, v]) => `<span class="fact"><small>${h(k)}</small>${h(v)}</span>`).join('')}</div>
+      ${detail.steps ? `<details class="source" open><summary>复现步骤</summary><p>${h(detail.steps)}</p></details>` : '<p class="hint">这个 Bug 没有填写复现步骤。</p>'}
+      ${(detail.upstream_links || []).length ? `<p class="hint">相关链接：${detail.upstream_links.map(l => `<a href="${h(l)}" target="_blank" rel="noopener">${h(l.replace(/^https?:\/\//, '').slice(0, 56))}</a>`).join(' · ')}</p>` : ''}
+      ${(detail.history || []).length ? `<details class="source"><summary>禅道处理动态 · ${detail.history.length}</summary>${detail.history.map(e => `<p><small>${h(e.when)} ${h(e.who)} ${h(e.action)}</small>${e.note ? `<br>${h(e.note)}` : ''}</p>`).join('')}</details>` : ''}
+    </div>`;
+  } catch (error) {
+    const host = $('.bug-detail');
+    if (host) host.innerHTML = `<p class="warning">${h(error.message)}</p>`;
+  }
+}
+function bugBindDialog(id) {
+  const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {id};
+  const tasks = (state.tasks || []).filter(t => !t.archived && (t.labels || []).includes('bug'));
+  const bound = row.bound?.key;
+  pop(`绑定 Bug #${h(id)} 到任务`, `<div class="stack small-gap">
+      <p>将 Bug <strong>#${h(id)}</strong> ${h(row.title || '')} 绑定到「修 Bug」任务；绑定后可在任务页按步骤修复并回写禅道。</p>
+      ${tasks.length ? select('key', '选择已有任务（修 Bug 标签）', Object.fromEntries(tasks.map(t => [t.key, `${t.name}${t.id ? ' · #' + t.id : ''}`])), bound || '') : '<p class="hint">还没有「修 Bug」任务，可以直接新建一个。</p>'}
+      <label class="tick"><input type="checkbox" name="create_new" value="1" ${tasks.length ? '' : 'checked'}> 新建「修 Bug」任务并绑定</label>
+    </div>`,
+    button('close', '取消', '', 'quiet') + button('bug-bind-submit', '绑定并打开任务', 'check', 'primary', data(id)), 'bug-bind');
+}
+async function bugBindSubmit(id) {
+  const form = $('#dialog-body');
+  const values = formData(form);
+  const createNew = !!values.create_new || !values.key;
+  if (!createNew && !values.key) throw new Error('请选择一个任务，或勾选新建任务。');
+  const result = await post('bug-bind-task', createNew ? {id} : {id, key: values.key});
+  closeModal(true);
+  notice(result.message || '已绑定到任务。');
+  state = await load();
+  await navigate('tasks', result.key);
+  if (task) { tab = 'bugfix'; renderTask(true); }
+}
+function bugResolveDialog(id) {
+  const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {id};
+  const today = state.today;
+  pop(`解决 Bug #${h(id)} 并记工时`, `<div class="stack small-gap">
+      <p><strong>#${h(id)}</strong> ${h(row.title || '')}</p>
+      ${area('comment', '处理记录（写入禅道备注）', '', '根因、改动文件、验证步骤', 4, 6000)}
+      <div class="grid">${input('resolvedBuild', '解决版本', 'trunk', '如 trunk / 2.3.1', 'maxlength="100"')}
+        ${select('resolution', '解决方案', {fixed:'已解决', notrepro:'无法重现', duplicate:'重复 Bug', external:'外部原因'}, 'fixed')}</div>
+      <fieldset class="fieldset plain"><legend>同步记工时（可留空，只解决不记工时）</legend>
+        <div class="grid">${input('hours', '工时（小时）', '', '留空不记工时，1–24', 'type="number" min="1" max="24" step="1"')}
+          ${input('date', '工作日期', today, '', `type="date" max="${h(today)}"`)}</div>
+        ${input('work', '工作内容（写入禅道工时）', '', '如：修复 Bug #' + h(id) + '，完成验证', 'maxlength="600"')}
+      </fieldset>
+      <p class="hint">解决会直接回写禅道；填写工时则同时写入 Bug 的工时并在本周工时里显示。</p>
+    </div>`,
+    button('close', '取消', '', 'quiet') + button('bug-resolve-submit', '回写禅道', 'external', 'primary', data(id)), 'bug-resolve');
+}
+async function bugResolveSubmit(id) {
+  const values = formData($('#dialog-body'));
+  const hours = String(values.hours || '').trim();
+  if (!String(values.comment || '').trim()) throw new Error('请填写处理记录（根因、改动文件或验证步骤）后再回写禅道。');
+  if (hours && (!/^\d+$/.test(hours) || Number(hours) < 1 || Number(hours) > 24)) throw new Error('工时需为 1–24 的整数小时。');
+  const result = await post('bug-resolve-hours', {
+    id,
+    comment: values.comment,
+    resolvedBuild: values.resolvedBuild,
+    resolution: values.resolution,
+    hours: hours || '',
+    date: values.date || state.today,
+    work: values.work || '',
+  });
+  closeModal(true);
+  notice(result.message || `已回写禅道 Bug #${id}。`);
+  state = await load();
+  if (page === 'bugs') { bugsState = null; await loadBugs(); }
+}
+function bugOpenTask(key) {
+  if (!leave()) return;
+  navigate('tasks', key);
+}
 function showSkills() {
   const role = currentRole();
   $('#content').innerHTML = `<div class="page">
@@ -2109,10 +2365,10 @@ function cards() {
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
 /* ========== 设置中心：左侧分组导航 + 右侧分段内容（结构取自 Antumi） ========== */
-const settingsTitle = {appearance:'外观', agents:'外部智能体', connections:'连接配置', about:'关于'};
+const settingsTitle = {appearance:'外观', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
 const settingsGroups = [
   ['个性化', [['appearance', '外观', 'pen']]],
-  ['扩展', [['agents', '外部智能体', 'ai']]],
+  ['扩展', [['agents', '外部智能体', 'ai'], ['accounts', '账号', 'account']]],
   ['连接与设备', [['connections', '连接配置', 'link']]],
   ['其他', [['about', '关于', 'notes']]],
 ];
@@ -2129,7 +2385,7 @@ function settingsHeader(title, sub) {
   return `<header class="settings-section-header"><h2>${h(title)}</h2><p>${h(sub)}</p></header>`;
 }
 function paletteOptions() {
-  const current = document.documentElement.dataset.palette || 'terracotta';
+  const current = document.documentElement.dataset.palette || 'indigo';
   return `<div class="palette-options" role="radiogroup" aria-label="配色">${palettes.map(([id, name, note]) => `
     <button type="button" class="palette-option" role="radio" data-palette-set="${id}" data-palette-pick="${id}"
       aria-checked="${current === id}" title="${h(name + ' · ' + note)}">
@@ -2154,7 +2410,7 @@ function appearanceSection() {
     <section class="settings-subsection"><h3 class="settings-subsection-title">配色</h3>
       <div class="settings-card"><div class="settings-row">
         <div class="settings-row-text"><div class="settings-row-label">主题配色</div>
-          <p class="settings-row-description">当前：${h(paletteName(document.documentElement.dataset.palette || 'terracotta'))}。五套配色各自定义浅色与深色两面的颜色。</p></div>
+          <p class="settings-row-description">当前：${h(paletteName(document.documentElement.dataset.palette || 'indigo'))}。五套配色各自定义浅色与深色两面的颜色。</p></div>
         <div class="settings-row-control">${paletteOptions()}</div></div></div></section>
     <section class="settings-subsection"><h3 class="settings-subsection-title">实时预览</h3>
       <div class="appearance-preview">
@@ -2165,7 +2421,7 @@ function appearanceSection() {
           <div class="preview-swatches" aria-hidden="true"><i class="t1"></i><i class="t2"></i><i class="t3"></i><i class="t4"></i><i class="t5"></i></div>
         </div>
         <div class="preview-card">
-          <div class="preview-head"><span class="preview-pill" style="margin-left:0">${h(schemeName(document.documentElement.dataset.scheme || 'system'))} · ${h(paletteName(document.documentElement.dataset.palette || 'terracotta'))}</span></div>
+          <div class="preview-head"><span class="preview-pill" style="margin-left:0">${h(schemeName(document.documentElement.dataset.scheme || 'system'))} · ${h(paletteName(document.documentElement.dataset.palette || 'indigo'))}</span></div>
           <div class="preview-line"></div><div class="preview-line short"></div>
           <p class="settings-row-description">正文文本、弱化文本与状态色都取自当前配色。</p>
         </div>
@@ -2174,36 +2430,185 @@ function appearanceSection() {
 function agentIcon(id) {
   return {codex:'ai', claude:'ai', cursor:'code', dsh:'ai', codebuddy:'ai', workbuddy:'laptop'}[id] || 'ai';
 }
+async function copyPlain(text) {
+  if (navigator.clipboard?.writeText && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return; } catch (error) { /* fall through to execCommand */ }
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed'; area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  if (!ok) throw new Error('浏览器不允许自动复制，请手动选中命令复制。');
+}
+const codeLine = text => `<div class="agent-code"><pre>${h(text)}</pre>${button('agent-copy', '复制', 'copy', 'quiet', `data-copy="${h(text)}"`)}</div>`;
+function agentLoginText(row) {
+  return row.login === 'in' ? ('已登录' + (row.login_account ? ' · ' + row.login_account : ''))
+    : row.login === 'out' ? '未登录' : '无法确认登录状态';
+}
+function agentPanel(row) {
+  const ready = row.state === 'ready';
+  const line = !row.installed ? '未安装：按下面的步骤安装后再回来启用。'
+    : row.state === 'login' ? '已安装但未登录：请先在本机完成登录，启用后启动仍会被拦截。'
+    : row.state === 'off' ? '已安装，默认停用：确认已安装并登录后，打开右侧开关启用。'
+    : '环境已就绪：已安装、已登录并已启用，任务里可以选择这个工具。';
+  const install = row.install ? codeLine(row.install)
+    : `<p>这个工具通过桌面应用分发，请从${row.docs ? `<a href="${h(row.docs)}" target="_blank" rel="noopener">官网</a>` : '官网'}下载安装并登录。</p>`;
+  const login = row.login_cmd ? codeLine(row.login_cmd) : (row.login_hint ? `<p>${h(row.login_hint)}</p>` : '');
+  return `<div class="agent-panel">
+    <p class="agent-ready ${ready ? 'ok' : ''}">${icon(ready ? 'check' : 'ai')}<span>${h(line)}</span></p>
+    <dl class="agent-detail">
+      <div><dt>最新版本</dt><dd>${row.version ? h(row.version) : '未检测到'}${row.latest ? (row.outdated ? ` → <b class="agent-new">${h(row.latest)}（可升级）</b>` : `（npm 最新 ${h(row.latest)}）`) : ' · 点「检查更新」查询 npm 最新版本'}</dd></div>
+      <div><dt>登录状态</dt><dd>${h(agentLoginText(row))}</dd></div>
+      ${row.path || row.app_path ? `<div><dt>可执行文件</dt><dd class="path">${h(row.path || row.app_path)}</dd></div>` : ''}
+      <div><dt>说明</dt><dd>${h(row.hint || '')}${row.docs ? ` · <a href="${h(row.docs)}" target="_blank" rel="noopener">官方文档</a>` : ''}</dd></div>
+    </dl>
+    <div class="agent-step"><h4>${row.installed ? '升级 / 重装' : '安装'}</h4>${install}
+      <p class="hint">本产品不会自动执行安装命令，请复制后在终端运行。</p></div>
+    ${login ? `<div class="agent-step"><h4>登录</h4>${login}
+      <p class="hint">登录由工具自身完成；本产品只检查是否已登录，不保存登录凭据。</p></div>` : ''}
+    <div class="agent-step-actions">${button('agents-check', '检查更新', 'sync', 'quiet')}</div>
+  </div>`;
+}
 function agentsSection() {
-  if (!agentsState) return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具，并决定是否在任务中使用。')}
-    <div class="settings-card"><div class="settings-row"><div class="settings-row-text">
-      <p class="settings-row-description">正在检测本机的命令行与桌面应用…</p></div></div></div>`;
+  if (!agentsState) return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具。外部智能体默认全部停用，需要你确认后才启用。')}
+    <div class="settings-card pad"><div class="agent-loading"><span class="spinner"></span><span>正在检测本机的命令行与桌面应用…</span></div></div>`;
+  if (agentsState.error && !(agentsState.agents || []).length) return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具。')}
+    <div class="settings-card pad"><p class="warning">${h(agentsState.error)}</p>${button('agents-refresh','重新检测','sync','primary')}</div>`;
   const rows = agentsState.agents || [];
-  return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具。关闭开关后，该工具不会出现在任务的 AI 工具选项里（复制提示词始终可用）。')}
+  const updates = rows.filter(r => r.outdated).length;
+  const checking = agentsState.checking;
+  return `${settingsHeader('外部智能体', '检测本机已安装的 AI 编程工具。外部智能体默认全部停用；确认已安装并登录后，再逐个启用，启用后才会出现在任务的 AI 工具选项里（复制提示词始终可用）。')}
     <section class="settings-subsection">
-      <div class="between"><h3 class="settings-subsection-title">本机已检测到 ${agentsState.installed} 个 · 已启用 ${agentsState.enabled} 个</h3>
-        ${button('agents-refresh','重新检测','sync','quiet')}</div>
-      <div class="settings-card agent-card"><div class="agent-list">${rows.map(row => `
-        <div class="agent-item" data-off="${!row.ready}">
+      <div class="between"><h3 class="settings-subsection-title">本机已检测到 ${agentsState.installed} 个 · 已启用 ${agentsState.enabled} 个 · 可更新 ${updates} 个</h3>
+        <span class="actions">${button('agents-refresh','重新检测','sync','quiet')}${button('agents-check', checking ? '正在检查更新…' : '检查更新', 'arrow-up', 'quiet', checking ? 'disabled' : '')}</span></div>
+      <div class="settings-card agent-card"><div class="agent-list">${rows.map(row => {
+        const open = expandedAgents.has(row.id);
+        const stateText = !row.installed ? '未安装' : row.state === 'login' ? '未登录' : row.enabled ? '已启用' : '未启用';
+        return `<div class="agent-item${open ? ' open' : ''}" data-off="${!row.ready}">
           <div class="agent-item-main">
-            <span class="agent-row-icon">${icon(agentIcon(row.id))}</span>
-            <div class="agent-item-text">
-              <div class="agent-row-head">
-                <span class="settings-row-label">${h(row.name)}</span>
-                ${row.version ? `<span class="agent-row-pill">${h(row.version)}</span>` : ''}
-                ${row.tools && row.tools.length ? `<span class="agent-row-tool">任务工具</span>` : ''}
+            <button type="button" class="agent-expand" data-action="agent-expand" ${data(row.id)} aria-expanded="${open ? 'true' : 'false'}" title="查看安装与登录步骤">
+              <span class="agent-row-icon">${icon(agentIcon(row.id))}</span>
+              <div class="agent-item-text">
+                <div class="agent-row-head">
+                  <span class="settings-row-label">${h(row.name)}</span>
+                  ${row.version ? `<span class="agent-row-pill">${h(row.version)}</span>` : ''}
+                  ${row.outdated ? `<span class="agent-row-pill warn">有更新 ${h(row.latest)}</span>` : ''}
+                  ${row.tools && row.tools.length ? `<span class="agent-row-tool">任务工具</span>` : ''}
+                </div>
+                <p class="agent-row-version"><span class="agent-login ${h(row.login || 'unknown')}">${h(agentLoginText(row))}</span> · ${h(row.hint || '')}</p>
               </div>
-              <p class="agent-row-version">${h(row.hint || '')}${row.path ? ' · ' + h(row.path) : (row.app ? ' · ' + h(row.app) : '')}</p>
-            </div>
+              <span class="agent-chevron" aria-hidden="true">${icon('chevron')}</span>
+            </button>
             <div class="agent-item-actions">
-              <span class="agent-status ${row.ready ? 'ready' : (row.installed ? 'off' : '')}"><i></i>${row.installed ? (row.enabled ? '已启用' : '已停用') : '未安装'}</span>
+              <span class="agent-status ${row.ready ? 'ready' : (row.installed ? 'off' : '')}"><i></i>${stateText}</span>
               <button type="button" class="switch" role="switch" aria-checked="${row.enabled ? 'true' : 'false'}"
-                aria-label="${h(row.name)} 开关" data-action="agent-toggle" ${data(row.id)} ${row.installed ? '' : 'disabled'}>
+                aria-label="${h(row.name)} 启用开关" data-action="agent-toggle" ${data(row.id)} ${row.installed ? '' : 'disabled'}>
                 <span class="switch-track"></span></button>
             </div>
           </div>
-        </div>`).join('')}</div></div>
-      <p class="settings-note">启用状态只影响任务里的 AI 工具选择；工具优先级仍在「个人配置」中调整。未安装的工具会显示为灰色。</p></section>`;
+          ${open ? agentPanel(row) : ''}
+        </div>`; }).join('')}</div></div>
+      <p class="settings-note">默认停用是为了避免未经确认就调用本机工具：未安装、未登录或未启用的工具，任务启动时都会被拦截。启用状态只影响任务里的 AI 工具选择；工具优先级仍在「个人配置」中调整。</p></section>`;
+}
+/* ---- 账号：把不同模型的账号绑定到对应智能体，记录额度用量，并在当前账号用完时切换。 ---- */
+const loginText = value => value === 'in' ? '已登录' : value === 'out' ? '未登录' : '无法确认登录状态';
+function accountRow(a) {
+  const pct = typeof a.usage?.percent === 'number' ? a.usage.percent : null;
+  return `<div class="account-row${a.active ? ' active' : ''}" data-account="${h(a.id)}">
+    <div class="account-main">
+      <div class="account-title">
+        <strong>${h(a.label || a.agent_name)}</strong>
+        ${a.active ? '<span class="account-badge active">当前</span>' : ''}
+        ${a.agent === 'custom' ? '<span class="account-badge">自定义模型</span>' : ''}
+        <span class="account-login ${h(a.login)}"><i></i>${h(loginText(a.login))}${a.login_account ? ' · ' + h(a.login_account) : ''}</span>
+      </div>
+      <p class="account-meta">${a.email ? h(a.email) : ''}${a.plan ? ' · ' + h(a.plan) : ''}${a.model ? ' · 模型 ' + h(a.model) : ''}${a.base_url ? ' · ' + h(a.base_url) : ''}${a.has_key ? ' · API Key 已保存在系统凭据库' : ''}${a.note ? ' · ' + h(a.note) : ''}</p>
+      ${a.usage?.percent !== null && a.usage?.percent !== undefined || a.usage?.reset_at ? `<p class="account-usage"><span class="sb-meter" aria-hidden="true"><i style="width:${pct ?? 0}%"></i></span> 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>` : ''}
+    </div>
+    <div class="account-actions">
+      ${a.active ? '' : button('account-use', '设为当前', 'check', 'quiet', data(a.id))}
+      ${button('account-usage-open', '记录用量', 'chart', 'quiet', data(a.id))}
+      ${mini('account-edit', '编辑账号', 'edit', data(a.id) + ` data-agent="${h(a.agent)}"`)}
+      ${mini('account-delete', '删除账号', 'trash', data(a.id))}
+    </div>
+  </div>`;
+}
+function accountsSection() {
+  if (!accountsState) return `${settingsHeader('账号', '先在本机工具里登录，再把账号绑定到这里。')}
+    <div class="settings-card pad"><div class="agent-loading"><span class="spinner"></span><span>正在读取已绑定的账号…</span></div></div>`;
+  if (accountsState.error && !(accountsState.groups || []).length) return `${settingsHeader('账号', '先在本机工具里登录，再把账号绑定到这里。')}
+    <div class="settings-card pad"><p class="warning">${h(accountsState.error)}</p>${button('accounts-refresh','重新读取','sync','primary')}</div>`;
+  const all = accountsState.accounts || [];
+  const groups = accountsState.groups || [];
+  const bound = all.length;
+  const names = accountsState.agent_names || {};
+  const groupCard = group => {
+    const mine = all.filter(a => a.agent === group.id);
+    const hint = group.login_cmd ? `<p class="account-login-cmd">登录命令：<code>${h(group.login_cmd)}</code>${button('agent-copy', '复制', 'copy', 'quiet', `data-copy="${h(group.login_cmd)}"`)}</p>`
+      : group.login_hint ? `<p class="account-login-cmd">${h(group.login_hint)}</p>` : '';
+    return `<section class="settings-card pad account-group">
+      <div class="between"><div>
+        <h2><span class="agent-row-icon">${icon(group.id === 'custom' ? 'key' : agentIcon(group.id))}</span>${h(group.name)}
+          ${group.id === 'custom' ? '' : `<span class="account-login ${h(group.login || 'unknown')}"><i></i>${h(loginText(group.login || 'unknown'))}${group.login_account ? ' · ' + h(group.login_account) : ''}</span>`}</h2>
+        <p class="settings-row-description">${group.id === 'custom' ? '自定义 OpenAI 兼容接口：登记地址、模型与 API Key，Key 只保存到系统凭据库，不会回显。' : '在本机工具里登录后，可在这里记录是哪个账号；同一个工具可添加多个账号，用于切换。'}</p>
+      </div>
+      <span class="actions">${group.docs ? `<a class="button text" href="${h(group.docs)}" target="_blank" rel="noopener">${icon('external')}官方文档</a>` : ''}
+        ${button('account-add', '添加账号', 'plus', '', `data-agent="${h(group.id)}"`)}</span></div>
+      ${hint}
+      ${mine.length ? `<div class="account-list">${mine.map(accountRow).join('')}</div>`
+        : `<p class="hint" style="margin:0">还没有绑定账号。${group.id === 'custom' ? '点击「添加账号」登记模型接口。' : '点击「添加账号」登记已登录的账号。'}</p>`}
+    </section>`;
+  };
+  const builtin = groups.filter(g => g.id !== 'custom');
+  const custom = groups.find(g => g.id === 'custom');
+  return `${settingsHeader('账号', '把不同模型的账号绑定到对应工具，记录每月额度用量；当前账号额度用完时可自动切到下一个账号。账号的登录由各工具自身完成，本产品不代替登录，也不保存密码。')}
+    <section class="settings-subsection"><div class="settings-card">
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">自动切换账号</div>
+        <p class="settings-row-description">当前账号的已用额度达到 100% 时，自动切到同一工具下的下一个账号（需要至少两个账号，且用量是手动记录或已统计的）。</p></div>
+        <div class="settings-row-control"><button type="button" class="switch" role="switch" aria-checked="${accountsState.autoSwitch ? 'true' : 'false'}"
+          aria-label="自动切换账号" data-action="accounts-autoswitch"><span class="switch-track"></span></button></div></div>
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">已绑定账号</div>
+        <p class="settings-row-description">共 ${bound} 个，分布在 ${groups.filter(g => (g.accounts || []).length).length} 个工具下。绑定后可在任务里选用对应工具；底部状态栏显示当前账号的本月用量。</p></div>
+        <div class="settings-row-control">${button('accounts-refresh','重新读取','sync','quiet')}</div></div>
+    </div></section>
+    <section class="settings-subsection"><h3 class="settings-subsection-title">内置智能体账号</h3>
+      <div class="stack">${builtin.map(groupCard).join('')}</div></section>
+    ${custom ? `<section class="settings-subsection"><h3 class="settings-subsection-title">自定义模型</h3>${groupCard(custom)}</section>` : ''}
+    <p class="settings-note">用量百分比需手动「记录用量」，或保持未统计——本产品不伪造真实额度。当前账号显示在底部状态栏与这里的「当前」标记。模型名称可在编辑账号时修改。</p>`;
+}
+function accountDialog(agent, id = '') {
+  const existing = (accountsState?.accounts || []).find(a => a.id === id) || {};
+  const names = accountsState?.agent_names || {};
+  const custom = agent === 'custom';
+  const body = `<div class="stack small-gap">
+      ${id ? `<p>账号类型：<strong>${h(names[agent] || agent)}</strong></p>` : `<p>绑定到：<strong>${h(names[agent] || agent)}</strong></p>`}
+      ${input('label', '账号名称', existing.label || (custom ? '' : names[agent] || ''), custom ? '如：公司网关 / DeepSeek' : '如：个人账号 / 工作账号', 'maxlength="80"')}
+      ${custom ? input('base_url', 'API 地址（Base URL）', existing.base_url || '', 'https://api.example.com/v1', 'maxlength="300"')
+        + input('model', '模型名称', existing.model || '', '如：deepseek-chat', 'maxlength="120"')
+        + input('api_key', 'API Key', '', existing.has_key ? '已保存，留空保留' : 'sk-…（保存在系统凭据库，不会回显）', 'type="password" autocomplete="new-password" maxlength="4000"')
+        : input('email', '邮箱 / 登录标识', existing.email || '', '用来区分同一工具的多个账号', 'maxlength="160"')
+        + input('plan', '套餐 / 说明', existing.plan || '', '如：Pro / Plus / 团队版', 'maxlength="60"')
+        + input('model', '使用的模型（备注）', existing.model || '', '如：gpt-5 / claude-sonnet（可留空）', 'maxlength="120"')}
+      <p class="hint" style="margin:0">${custom ? 'API Key 保存在本机系统凭据库；接口地址不要包含账号密码。' : '这里只登记账号信息用于区分和显示；登录本身请在对应工具里完成。'}</p>
+    </div>`;
+  pop(id ? '编辑账号' : '添加账号', body,
+    button('close', '取消', '', 'quiet') + button('account-save', id ? '保存账号' : '添加账号', 'check', 'primary',
+      `data-id="${h(id)}" data-agent="${h(agent)}"`), 'account');
+}
+function accountUsageDialog(id) {
+  const existing = (accountsState?.accounts || []).find(a => a.id === id) || {};
+  const current = existing.usage?.percent;
+  pop('记录本月用量', `<div class="stack small-gap">
+      <p>账号：<strong>${h(existing.label || existing.agent_name || '')}</strong></p>
+      ${input('percent', '已用额度（0–100%）', current === null || current === undefined ? '' : String(current), '如：42；留空表示未统计', 'type="number" min="0" max="100" step="1"')}
+      ${input('reset_at', '额度重置日期', existing.usage?.reset_at || '', '', 'type="date"')}
+      <p class="hint" style="margin:0">本产品不读取外部工具的真实额度，请按工具里显示的用量填写。</p>
+    </div>`,
+    button('close', '取消', '', 'quiet') + button('account-usage-save', '保存用量', 'check', 'primary', data(id)), 'account-usage');
 }
 function connectionsSection() {
   const c = state.connections;
@@ -2250,6 +2655,7 @@ function aboutSection() {
 }
 function settingsBody() {
   if (settingsSection === 'agents') return agentsSection();
+  if (settingsSection === 'accounts') return accountsSection();
   if (settingsSection === 'connections') return connectionsSection();
   if (settingsSection === 'about') return aboutSection();
   return appearanceSection();
@@ -2265,11 +2671,33 @@ async function loadAgents() {
   try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
   if (page === 'settings' && settingsSection === 'agents') renderSettingsBody();
 }
+async function loadAccounts() {
+  try { accountsState = await post('accounts-state'); } catch (error) { accountsState = {accounts: [], groups: [], autoSwitch: false, error: error.message}; }
+  if (page === 'settings' && settingsSection === 'accounts') renderSettingsBody();
+}
+async function checkAgentUpdates(b) {
+  if (agentsState?.checking) return;
+  if (agentsState) agentsState = {...agentsState, checking: true};
+  if (page === 'settings' && settingsSection === 'agents') renderSettingsBody();
+  try {
+    agentsState = await post('agents-check');
+    agentsState = {...agentsState, checking: false};
+    state = await load();
+    const updates = (agentsState.agents || []).filter(r => r.outdated).length;
+    notice(updates ? `检查完成：${updates} 个工具可更新。` : '检查完成：已安装的 npm 工具均为最新。');
+  } catch (error) {
+    if (agentsState) agentsState = {...agentsState, checking: false};
+    notice(error.message, true);
+  }
+  if (page === 'settings' && settingsSection === 'agents') renderSettingsBody();
+  if (page === 'settings') shell();
+}
 function showSettings() {
   if (!settingsTitle[settingsSection]) settingsSection = 'appearance';
   $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
     <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
   if (settingsSection === 'agents' && !agentsState) loadAgents();
+  if (settingsSection === 'accounts' && !accountsState) loadAccounts();
 }
 function editSkill(id) {
   const s = library.skills.find(s=>s.id===id) || {};
@@ -2638,10 +3066,15 @@ async function taskAction(action,id,b) {
     }
     case 'bug-resolve': {
       const panel = $('[data-panel=bugfix]');
+      const hours = String($('[name=bug_hours]', panel)?.value || '').trim();
+      if (hours && (!/^\d+$/.test(hours) || Number(hours) < 1 || Number(hours) > 24)) throw new Error('工时需为 1–24 的整数小时。');
       await mutate('bug-resolve', {
         comment: $('[name=bug_comment]', panel)?.value || '',
         resolvedBuild: $('[name=bug_build]', panel)?.value || '',
         resolution: $('[name=bug_resolution]', panel)?.value || 'fixed',
+        hours: hours,
+        date: $('[name=bug_date]', panel)?.value || state.today,
+        work: $('[name=bug_work]', panel)?.value || '',
       });
       tab = 'bugfix';
       renderTask(true);
@@ -2735,11 +3168,104 @@ async function dispatch(b) {
     case 'choose-role': await chooseRole(selectedRole); break;
     case 'setup-save': await saveSetup(b); break;
     case 'nav': if (leave()) await navigate(id, b.dataset.section || ''); break;
+    case 'bugs-refresh': await loadBugs(); break;
+    case 'bug-scope':
+      bugsScope = ['active', 'resolved', 'closed'].includes(id) ? id : 'active';
+      if (page === 'bugs' && $('#bug-list-wrap')) $('#bug-list-wrap').innerHTML = bugsListHTML();
+      break;
+    case 'bug-detail-open': await openBugDetail(id); break;
+    case 'bug-bind-open': bugBindDialog(id); break;
+    case 'bug-bind-submit': await bugBindSubmit(id); break;
+    case 'bug-resolve-open':
+      if (!id) break;
+      if (modal.open) closeModal(true);
+      bugResolveDialog(id);
+      break;
+    case 'bug-resolve-submit': await bugResolveSubmit(id); break;
+    case 'bug-open-task': bugOpenTask(b.dataset.key || id); break;
     case 'agent-toggle': {
       const enabled = b.getAttribute('aria-checked') !== 'true';
+      if (enabled) {
+        const row = (agentsState?.agents || []).find(r => r.id === id);
+        if (!row?.installed) throw new Error('该工具尚未安装，请先展开查看安装步骤。');
+        const name = row?.name || id;
+        const warn = row?.login === 'out' ? `\n\n注意：尚未检测到 ${name} 的登录状态，请先完成登录，否则任务启动时会被拦截。` : '';
+        if (!confirm(`确认启用 ${name}？\n\n启用后，任务里的 AI 工具选项可以选择 ${name} 并启动本机工具。请确认已安装并登录。${warn}`)) break;
+      }
       agentsState = await post('agent-toggle', {id, enabled});
+      state = await load();
       renderSettingsBody();
-      notice(`已${enabled ? '启用' : '停用'}该智能体。`);
+      shell();
+      notice(enabled ? '已启用（请确认已登录并可正常使用）。' : '已停用该外部智能体。');
+      break;
+    }
+    case 'agent-expand': {
+      if (!id) break;
+      if (expandedAgents.has(id)) expandedAgents.delete(id); else expandedAgents.add(id);
+      renderSettingsBody();
+      break;
+    }
+    case 'agent-copy': {
+      const text = b.dataset.copy || '';
+      await copyPlain(text);
+      notice('已复制到剪贴板。');
+      break;
+    }
+    case 'agents-check': await checkAgentUpdates(b); break;
+    case 'accounts-refresh':
+      accountsState = null;
+      renderSettingsBody();
+      await loadAccounts();
+      break;
+    case 'accounts-autoswitch': {
+      const enabled = b.getAttribute('aria-checked') !== 'true';
+      accountsState = await post('accounts-autoswitch', {enabled});
+      state = await load();
+      renderSettingsBody();
+      notice(enabled ? '已开启自动切换账号。' : '已关闭自动切换账号。');
+      break;
+    }
+    case 'account-add': accountDialog(b.dataset.agent || 'custom'); break;
+    case 'account-edit': accountDialog(b.dataset.agent || 'custom', id); break;
+    case 'account-save': {
+      const values = formData($('#dialog-body'));
+      const target = b.dataset.id || id || '';
+      if (!target && values.key) delete values.key;
+      accountsState = await post('account-save', {...values, id: target, agent: b.dataset.agent});
+      state = await load();
+      closeModal(true);
+      renderSettingsBody();
+      shell();
+      notice(target ? '账号已更新。' : '账号已添加。');
+      break;
+    }
+    case 'account-use': {
+      accountsState = await post('account-use', {id});
+      state = await load();
+      renderSettingsBody();
+      shell();
+      notice('已设为当前账号。');
+      break;
+    }
+    case 'account-delete': {
+      const target = (accountsState?.accounts || []).find(a => a.id === id);
+      if (!confirm(`删除账号「${target?.label || id}」？${target?.has_key ? '保存在系统凭据库里的 API Key 也会一并移除。' : ''}`)) break;
+      accountsState = await post('account-delete', {id});
+      state = await load();
+      renderSettingsBody();
+      shell();
+      notice('账号已删除。');
+      break;
+    }
+    case 'account-usage-open': accountUsageDialog(id); break;
+    case 'account-usage-save': {
+      const values = formData($('#dialog-body'));
+      accountsState = await post('account-usage', {id, percent: values.percent ?? '', reset_at: values.reset_at || ''});
+      state = await load();
+      closeModal(true);
+      renderSettingsBody();
+      shell();
+      notice('已记录本月用量。');
       break;
     }
     case 'settings-section':
@@ -3016,7 +3542,7 @@ async function guarded(fn, b) {
   if (busy) return;
   busy=true;
   const disabled=b?.disabled;
-  if (b && !b.dataset.role) b.disabled=true;
+  if (b && !b.dataset.role) { b.disabled=true; b.classList.add('is-loading'); b.setAttribute('aria-busy','true'); }
   const form = modal.open ? $('#dialog-body') : $('#task-form') || $('#settings') || $('#defaults');
   try {
     if (modal.open) $('.warning',modal).textContent='';
@@ -3029,7 +3555,7 @@ async function guarded(fn, b) {
     notice(error.message,true);
   } finally {
     if (form) form.inert=false;
-    if (b) b.disabled=disabled;
+    if (b) { b.disabled=disabled; b.classList.remove('is-loading'); b.removeAttribute('aria-busy'); }
     busy=false;
   }
 }
@@ -3094,6 +3620,11 @@ document.addEventListener('input',event=>{
       if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
     }
     else cards();
+    return;
+  }
+  if (el.id==='bug-search') {
+    bugsQuery = el.value;
+    refreshBugRows();
     return;
   }
   if (el.id==='project') {

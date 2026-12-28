@@ -36,6 +36,10 @@ def serving(server):
             thread.join(2)
 
 
+def state_today():
+    return now().date().isoformat()
+
+
 class ZenTaoFixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -59,6 +63,9 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         if self.path.startswith('/bug-resolve-'):
             self.server.resolved.append({k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()})
             return self.reply({'result': 'success', 'locate': '/bug-view-77.html'})
+        if self.path.startswith('/effort-createForObject-bug-'):
+            self.server.bug_efforts.append({k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()})
+            return self.reply({'result': 'success'})
         self.reply({'result': 'fail'})
 
     def do_GET(self):
@@ -74,7 +81,20 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         if self.path == '/bug-resolve-77.html?onlybody=yes':
             return self.reply("<form id='dataform' method='post'><select name='resolution'></select>"
                               "<textarea name='comment'></textarea></form>")
-        if self.path == '/bug-view-77.json':
+        if self.path == '/effort-createForObject-bug-77.html?onlybody=yes':
+            return self.reply("<form method='post' action='/effort-createForObject-bug-77.html?onlybody=yes'>"
+                              "<input name='id[1]' value='1'><input name='dates[1]' value=''>"
+                              "<input name='consumed[1]'><input name='work[1]'></form>"
+                              "<input name='dates[1]'><input name='consumed[1]'><input name='work[1]'>")
+        elif self.path.startswith('/my-bug-assignedTo-'):
+            data = dict(bugs=[dict(id=77, title='登录后白屏', severity=2, pri=1, status='active', openedBy='bob',
+                                assignedTo='alice', openedDate='2026-12-20 10:00:00', module=3525, product=3,
+                                lastEditedDate='2026-12-21 09:00:00', assignedDate='2026-12-20 10:00:00',
+                                deleted='0'),
+                           dict(id=78, title='别人的 Bug', severity=3, pri=2, status='active', openedBy='bob',
+                                assignedTo='bob', openedDate='2026-12-20 10:00:00', deleted='0')],
+                     users=dict(bob='鲍勃', alice='爱丽丝'), pager={'pageTotal': 1, 'pageID': 1})
+        elif self.path == '/bug-view-77.json':
             data = dict(bug=dict(id=77, title='登录后白屏', steps='<p>输入账号密码后<br/>页面一片空白</p>'
                                                       '<a href="https://zentao.test/file/77.png">截图</a>',
                                  severity=2, pri=1, status='active', openedBy='bob', assignedTo='alice',
@@ -140,6 +160,8 @@ class WorkspaceTests(unittest.TestCase):
         (root / 'token.txt').write_text('mock-token\n', encoding='utf-8')
         cfg = {'zentao_url': zentao, 'zentao_account': 'alice', 'zentao_login_file': 'login.md',
                'gitlab_url': gitlab, 'gitlab_account': 'alice', 'gitlab_token_file': 'token.txt'}
+        # External AI tools are off unless the user enables them; tests that launch a tool opt in.
+        cfg['agents'] = {'codex': True, 'cursor': True}
         atomic(root / 'local.json', json_text(cfg))
 
     def call(self, action, task=None, **params):
@@ -803,7 +825,8 @@ class WorkspaceTests(unittest.TestCase):
             return
         (self.root / 'token.txt').write_text('mock-token\n', encoding='utf-8')
         cfg = json.loads((self.root / 'local.json').read_text(encoding='utf-8')) if (self.root / 'local.json').exists() else {}
-        cfg.update(gitlab_url='http://gitlab.example.test:6883', gitlab_account='alice', gitlab_token_file='token.txt')
+        cfg.update(gitlab_url='http://gitlab.example.test:6883', gitlab_account='alice', gitlab_token_file='token.txt',
+                   agents={'codex': True, 'cursor': True})
         atomic(self.root / 'local.json', json_text(cfg))
 
     def test_project_finish_archive_and_task_delete(self):
@@ -1186,32 +1209,128 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
             client.return_value.competence.assert_called_with(period='month', trend=0, project='695', current_only=True)
 
     def test_external_agents_detect_and_toggle_locally(self):
-        """The settings center lists installed agents; the switch is a local preference in local.json."""
+        """External agents are detected but stay OFF until the user explicitly enables them."""
         def which(name):
             return {'codex': '/usr/local/bin/codex', 'claude': '/usr/local/bin/claude'}.get(name)
         versions = {'/usr/local/bin/codex': 'codex-cli 0.180.0\n', '/usr/local/bin/claude': '2.1.158 (Claude Code)\n'}
         with patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
              patch('ai_work_tasks.integrations.workspace_agents._run_version', side_effect=lambda path: versions.get(path, '').strip()), \
-             patch('ai_work_tasks.integrations.workspace_agents._app_path', return_value=''):
+             patch('ai_work_tasks.integrations.workspace_agents._app_path', return_value=''), \
+             patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('unknown', '')):
+            # configure() enabled both for launch tests; a fresh install has no preference stored.
+            from ai_work_tasks.runtime import atomic, json_text, configuration
+            cfg = configuration(self.root)
+            cfg.pop('agents', None)
+            atomic(self.root / 'local.json', json_text(cfg))
             state = self.call('agents-state')
             rows = {row['id']: row for row in state['agents']}
-            self.assertEqual((state['installed'], state['enabled']), (2, 2))
-            self.assertTrue(rows['codex']['installed'] and rows['codex']['enabled'])
+            self.assertEqual((state['installed'], state['enabled']), (2, 0))
+            self.assertTrue(rows['codex']['installed'] and not rows['codex']['enabled'])
             self.assertEqual(rows['codex']['version'], 'codex-cli 0.180.0')
+            self.assertIn('npm install -g @openai/codex@latest', rows['codex']['install'])
             self.assertFalse(rows['cursor']['installed'])
-            # An installed agent defaults on; turning it off is remembered in local.json.
-            off = self.call('agent-toggle', id='codex', enabled=False)
-            self.assertEqual(next(r for r in off['agents'] if r['id'] == 'codex')['enabled'], False)
-            self.assertEqual((off['installed'], off['enabled']), (2, 1))
+            # Nothing can start an agent that the user has not explicitly enabled.
+            from ai_work_tasks.integrations import workspace_agents
+            with self.assertRaisesRegex(ValueError, '默认停用'):
+                workspace_agents.require_ready(self.root, 'codex')
+            with self.assertRaisesRegex(ValueError, '未知的外部智能体'):
+                self.call('agent-toggle', id='nonsense', enabled=True)
+            on = self.call('agent-toggle', id='codex', enabled=True)
+            self.assertEqual((on['installed'], on['enabled']), (2, 1))
+            self.assertEqual(next(r for r in on['agents'] if r['id'] == 'codex')['enabled'], True)
             stored = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
-            self.assertEqual(stored['agents'], {'codex': False})
-            again = self.call('agents-state')
-            self.assertEqual(next(r for r in again['agents'] if r['id'] == 'codex')['ready'], False)
-            self.assertEqual(next(r for r in again['agents'] if r['id'] == 'claude')['enabled'], True)
-        with self.assertRaisesRegex(ValueError, '未知的外部智能体'):
-            self.call('agent-toggle', id='nonsense', enabled=False)
-        with self.assertRaisesRegex(ValueError, '开关状态'):
-            self.call('agent-toggle', id='codex', enabled='no')
+            self.assertEqual(stored['agents'], {'codex': True})
+            with self.assertRaisesRegex(ValueError, '开关状态'):
+                self.call('agent-toggle', id='codex', enabled='no')
+        # Update check uses the injected lookup and caches the result.
+        with patch('ai_work_tasks.integrations.workspace_agents._npm_latest', return_value='0.181.0'), \
+             patch('ai_work_tasks.integrations.workspace_agents.detect',
+                   return_value=[dict(id='codex', name='Codex', installed=True, package='@openai/codex',
+                                      version='0.180.0', enabled=True, login='in', login_account='',
+                                      tools=[], hint='', command='', path='', app='', app_path='',
+                                      install='', upgrade='', login_cmd='', login_hint='', docs='',
+                                      latest='', outdated=False)]):
+            checked = self.call('agents-check')
+        self.assertTrue(checked['agents'][0]['outdated'])
+        later = self.call('agents-state')
+        self.assertEqual(later['agents'][0]['latest'], '0.181.0')
+
+    def test_accounts_bind_models_and_never_return_secrets(self):
+        state = self.call('accounts-state')
+        self.assertEqual(state['accounts'], [])
+        state = self.call('account-save', agent='codex', label='工作账号', email='me@example.test')
+        codex = next(a for a in state['accounts'] if a['agent'] == 'codex')
+        self.assertTrue(codex['active'])
+        state = self.call('account-save', agent='claude', label='备用 Claude')
+        self.assertEqual(sum(1 for a in state['accounts'] if a['agent'] == 'claude'), 1)
+        # A manual usage percent is stored and clamped; out-of-range input is rejected.
+        state = self.call('account-usage', id=codex['id'], percent=42, reset_at='2026-12-31')
+        codex = next(a for a in state['accounts'] if a['id'] == codex['id'])
+        self.assertEqual(codex['usage']['percent'], 42)
+        with self.assertRaisesRegex(ValueError, '0–100'):
+            self.call('account-usage', id=codex['id'], percent=120)
+        # Auto-switch toggle is remembered.
+        state = self.call('accounts-autoswitch', enabled=True)
+        self.assertTrue(state['autoSwitch'])
+        # Custom provider requires a base URL and model; API key is never echoed back.
+        with self.assertRaisesRegex(ValueError, 'API 地址'):
+            self.call('account-save', agent='custom', label='私有网关', model='glm-5.4')
+        with self.assertRaisesRegex(ValueError, '模型'):
+            self.call('account-save', agent='custom', label='私有网关', base_url='https://api.example.test/v1')
+        with patch('ai_work_tasks.integrations.workspace_accounts._set_secret') as set_secret:
+            state = self.call('account-save', agent='custom', label='私有网关',
+                              base_url='https://api.example.test/v1', model='glm-5.4', api_key='sk-secret')
+            set_secret.assert_called_once()
+        custom = next(a for a in state['accounts'] if a['agent'] == 'custom')
+        self.assertTrue(custom['has_key'])
+        self.assertNotIn('sk-secret', json.dumps(state, ensure_ascii=False))
+        # Deleting the active account moves the active pointer or clears it.
+        state = self.call('account-delete', id=custom['id'])
+        self.assertNotIn(custom['id'], [a['id'] for a in state['accounts']])
+
+    def test_bug_page_reads_binds_and_resolves_with_hours(self):
+        """Bug page: list assigned Bugs, bind to a 修 Bug task, resolve and log hours in one path."""
+        from ai_work_tasks.runtime import atomic, json_text
+        task = self.create(labels=['bug'], tool='cli')
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.posts, fixture.title, fixture.created, fixture.resolved, fixture.bug_efforts = [], '上游标题', [], [], []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.unconfigured()
+            self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+            self.reopen_gate()
+            listing = self.call('bugs-state')
+            self.assertEqual([b['id'] for b in listing['bugs']], ['77'])
+            self.assertEqual(listing['bugs'][0]['opened_by'], '鲍勃')
+            opened = self.call('bug-open', id='77')['bug']
+            self.assertEqual(opened['title'], '登录后白屏')
+            # Bind to the existing 修 Bug task.
+            bound = self.call('bug-bind-task', id='77', key=task['key'])
+            self.assertEqual(bound['task']['bugfix']['bug'], '77')
+            self.assertTrue(bound['task']['name'].startswith('修复 Bug #77'))
+            # Creating a new task from the Bug page makes a 修 Bug task bound to it.
+            created = self.call('bug-bind-task', id='77')
+            self.assertIn('bug', created['task']['labels'])
+            self.assertEqual(created['task']['bugfix']['bug'], '77')
+            # Resolve with hours: resolve posted, Bug effort posted without any left field, log queued.
+            result = self.call('bug-resolve-hours', id='77', comment='根因：token 过期未跳转。\n验证：已复测。',
+                               resolvedBuild='2.3.1', hours=2, date=state_today(), work='修复登录后白屏')
+            self.assertIn('已记工时 2 小时', result['message'])
+            sent = fixture.resolved[-1]
+            self.assertEqual((sent['resolution'], sent['resolvedBuild']), ('fixed', '2.3.1'))
+            effort = fixture.bug_efforts[-1]
+            self.assertEqual(effort.get('objectType[1]'), 'bug')
+            self.assertEqual(effort.get('objectID[1]'), '77')
+            self.assertEqual(effort.get('consumed[1]'), '2')
+            self.assertNotIn('left[1]', effort)
+            self.assertIn('修复登录后白屏', effort.get('work[1]', ''))
+            # Rejected inputs: missing comment, out-of-range hours, future date.
+            with self.assertRaisesRegex(ValueError, '处理记录'):
+                self.call('bug-resolve-hours', id='77', comment=' ')
+            with self.assertRaisesRegex(ValueError, '1–24'):
+                self.call('bug-resolve-hours', id='77', comment='x', hours=99)
+            with self.assertRaisesRegex(ValueError, '不能晚于今天'):
+                self.call('bug-resolve-hours', id='77', comment='x', date='2999-01-01')
 
     def test_admin_workflow_reads_zentao_product_tree(self):
         """The admin console walks ZenTao's own hierarchy: product → executions → task lanes."""
