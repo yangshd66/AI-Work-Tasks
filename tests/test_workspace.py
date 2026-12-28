@@ -800,6 +800,27 @@ class WorkspaceTests(unittest.TestCase):
             vault.return_value.set_password.assert_called_once()
             vault.return_value.delete_password.assert_not_called()
 
+    def test_keyring_secret_is_read_once_per_process_and_refreshed_after_save(self):
+        """Repeated syncs reuse the cached secret so macOS Keychain does not prompt on every read."""
+        from ai_work_tasks.core import workspace_connections as connections
+        connections.forget_secret('zentao')
+        cfg = {'zentao_keyring': 'k1', 'zentao_account': 'alice', 'zentao_url': 'http://zentao.example.test'}
+        with patch('ai_work_tasks.core.workspace_connections.vault') as vault:
+            vault.return_value.get_password.return_value = 'first'
+            self.assertEqual(connections.stored_secret(cfg, 'zentao'), 'first')
+            self.assertEqual(connections.stored_secret(cfg, 'zentao'), 'first')
+            vault.return_value.get_password.assert_called_once()
+            # Saving a new credential drops the cached value so the next read sees the new secret.
+            self.unconfigured()
+            self.call('connections-save', zentao_url='http://work.example.test', zentao_account='alice',
+                      zentao_password='second', gitlab_url='http://gitlab.example.test:6883', gitlab_account='alice')
+            vault.return_value.get_password.return_value = 'second'
+            cfg = {'zentao_keyring': 'k2', 'zentao_account': 'alice', 'zentao_url': 'http://work.example.test'}
+            self.assertEqual(connections.stored_secret(cfg, 'zentao'), 'second')
+            self.assertEqual(connections.stored_secret(cfg, 'zentao'), 'second')
+            self.assertEqual(vault.return_value.get_password.call_count, 2)
+        connections.forget_secret('zentao')
+
     def test_invalid_address_identifies_service_without_saving(self):
         self.unconfigured()
         for field, value, name in (

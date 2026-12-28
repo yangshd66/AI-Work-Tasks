@@ -57,6 +57,13 @@ def build(output, product='tasks'):
         subprocess.run([*args, str(HERE / 'launch.py')], cwd=temp, check=True)
         if mac:
             app = output / (name + '.app')
+            # Ad-hoc signatures default to a designated requirement pinned to the binary's cdhash,
+            # which changes on every rebuild — macOS Keychain then treats the rebuilt app as a
+            # stranger and asks for the keychain password again. Pin the requirement to the bundle
+            # identifier instead so an app rebuilt in place keeps its Keychain authorisation.
+            subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', spec['bundle'],
+                            '--requirements', f'=designated => identifier "{spec["bundle"]}"',
+                            str(app)], check=True)
             subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
             pack = temp / 'volume'
             pack.mkdir()

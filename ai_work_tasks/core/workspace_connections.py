@@ -47,14 +47,30 @@ def credential(cfg, service):
             cfg[service + '_account'] + '@' + cfg[service + '_url'])
 
 
+# One Keychain read per process per credential: every sync opens a fresh ZenTao/GitLab client, and
+# each read that the Keychain has to confirm would otherwise pop the system prompt again.
+_secret_cache = {}
+
+
 def stored_secret(cfg, service):
+    pair = credential(cfg, service)
+    if pair in _secret_cache:
+        return _secret_cache[pair]
     try:
-        secret = vault().get_password(*credential(cfg, service))
+        secret = vault().get_password(*pair)
     except Exception as error:
         raise ValueError('无法读取系统凭据，请检查授权或重新保存连接。') from error
     if not secret:
         raise ValueError('系统凭据已失效，请重新保存连接。')
+    _secret_cache[pair] = secret
     return secret
+
+
+def forget_secret(service):
+    """Drop the cached copy after a credential is added, replaced or removed."""
+    prefix = f'AI Work Tasks/{service}/'
+    for value in [key for key in _secret_cache if key[0].startswith(prefix)]:
+        _secret_cache.pop(value, None)
 
 
 def external(cfg, service):
@@ -162,6 +178,8 @@ def save_settings(root, body):
                     pass
             raise
         message = '连接设置已保存在本机。'
+        for service in SERVICES:
+            forget_secret(service)
         for pair in retired:
             try:
                 vault().delete_password(*pair)

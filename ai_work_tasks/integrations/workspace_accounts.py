@@ -15,6 +15,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
+from ai_work_tasks.core.workspace_connections import forget_secret
 from ai_work_tasks.integrations import workspace_agents as agents
 
 # Built-in agents (their login lives in the tool's own config) plus one custom provider type.
@@ -46,6 +47,7 @@ def _set_secret(ident, secret, label):
     try:
         from ai_work_tasks.core.workspace_connections import vault
         vault().set_password(_keyring_name(ident), label or ident, secret)
+        forget_secret('account')
     except Exception as error:
         raise ValueError('无法写入系统凭据库，请检查授权后重试（或先不填写 API Key）。') from error
 
@@ -54,6 +56,7 @@ def _drop_secret(ident):
     try:
         from ai_work_tasks.core.workspace_connections import vault
         vault().delete_password(_keyring_name(ident), '')
+        forget_secret('account')
     except Exception:
         pass
 
