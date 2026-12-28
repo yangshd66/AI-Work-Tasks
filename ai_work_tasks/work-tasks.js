@@ -484,35 +484,6 @@ function routeList(routes, className) {
   return list;
 }
 
-function mappingCell(task) {
-  const cell = el('td');
-  const control = button(task.mapping?.repo || '＋', () => openConfiguration(task, control, true));
-  control.className = task.mapping ? 'mapping-button' : 'mapping-add';
-  control.setAttribute('aria-label', '编辑 #' + task.id + ' 的仓库和版本');
-  if (task.mapping) control.append(el('small', task.mapping.version || '本人记录 · 全部分支'));
-  cell.append(control);
-  return cell;
-}
-
-function routeCell(task) {
-  const cell = el('td', '', 'routes-cell');
-  const routes = task.routes || [];
-  const control = button(routes.length ? '编辑' : '＋', () => openConfiguration(task, control, true));
-  control.setAttribute('aria-label', '编辑 #' + task.id + ' 的页面路由');
-  if (routes.length) cell.append(routeList(routes, 'route-list'));
-  // Sibling tasks that share every route cannot be told apart by route when a commit is assigned;
-  // the draft then falls back to task names and folders, which is less exact. Say so once per task.
-  const twins = (state.tasks || []).filter(other => other.id !== task.id && other.active &&
-    routes.length && [...(other.routes || [])].sort().join('\n') === [...routes].sort().join('\n') &&
-    (other.mapping?.repo || other.local_path) === (task.mapping?.repo || task.local_path));
-  if (twins.length) {
-    const note = el('p', '与 #' + twins.map(other => other.id).join('、#') + ' 的路由相同，提交按任务名和目录归属；如需更准确，请为各任务填写各自的页面路由。', 'hint route-twins');
-    cell.append(note);
-  }
-  cell.append(control);
-  return cell;
-}
-
 function updateDevelopment(result) {
   developmentThread = result.thread;
   developmentReference = result.reference_path;
@@ -747,7 +718,20 @@ function renderTasks() {
     const links = el('div', '', 'task-links');
     if (task.description || task.story) {
       const details = el('details', '', 'task-detail');
+      // One folded line holds what the task page already shows in full (route / repo / people / dates),
+      // so this page stays about hours instead of repeating the configuration table.
+      const meta = [task.creator ? '创建 ' + task.creator : '', task.assignee || task.assignee_account ? '指派 ' + (task.assignee || task.assignee_account) : '',
+        dateLabel(task.start) !== '—' ? '开始 ' + dateLabel(task.start) : '', dateLabel(task.deadline) !== '—' ? '截止 ' + dateLabel(task.deadline) : '',
+        task.routes ? '路由 ' + task.routes : '', task.mapping?.repo ? '仓库 ' + task.mapping.repo + (task.mapping.version ? ' · ' + task.mapping.version : '') : ''].filter(Boolean).join(' · ');
       details.append(el('summary', '任务简介'), el('p', [task.story, task.description].filter(Boolean).join(' · ')));
+      if (meta) details.append(el('small', meta));
+      // Sibling tasks that share every route cannot be told apart by route when a commit is assigned;
+      // the draft then falls back to task names and folders. Say so once per task.
+      const routes = task.routes || [];
+      const twins = (state.tasks || []).filter(other => other.id !== task.id && other.active && routes.length
+        && [...(other.routes || [])].sort().join('\n') === [...routes].sort().join('\n')
+        && (other.mapping?.repo || other.local_path) === (task.mapping?.repo || task.local_path));
+      if (twins.length) details.append(el('p', '与 #' + twins.map(other => other.id).join('、#') + ' 的路由相同，提交按任务名和目录归属；如需更准确，请为各任务填写各自的页面路由。', 'hint'));
       links.append(details);
     }
     const config = button('配置信息', () => openConfiguration(task, config));
@@ -757,10 +741,6 @@ function renderTasks() {
     config.setAttribute('aria-haspopup', 'dialog');
     links.append(config);
     title.append(links);
-    const people = el('td', task.creator || '—');
-    people.append(el('small', task.assignee || task.assignee_account || '—'));
-    const dates = el('td', dateLabel(task.start));
-    dates.append(el('small', dateLabel(task.deadline)));
     const action = el('td');
     const actions = el('div', '', 'task-actions');
     const development = button('开发', () => openDevelopment(task, development));
@@ -780,8 +760,6 @@ function renderTasks() {
       }
     }));
     action.append(actions);
-    const finish = el('td', dateLabel(task.finish_date));
-    if (task.finish_date) finish.append(el('small', '周六 19:00'));
     const hours = ['estimate', 'consumed', 'remaining'].map(key => {
       const value = task[key];
       const amount = Number(value);
@@ -789,8 +767,7 @@ function renderTasks() {
         : Number.isFinite(amount) ? hourFormat.format(amount) : value;
       return el('td', label, 'numeric');
     });
-    tr.append(id, title, routeCell(task), mappingCell(task), people, dates, finish, ...hours,
-      el('td', labels[task.status] || task.status || '—'), action);
+    tr.append(id, title, ...hours, el('td', labels[task.status] || task.status || '—'), action);
     byId('tasks-body').append(tr);
   }
   const removed = state.tasks.filter(task => !task.active);
