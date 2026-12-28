@@ -1,0 +1,1141 @@
+"""On-device chat sessions backed by the local coding agents (or a custom model endpoint).
+
+Sessions live in this device's data directory (``chats.json``); each turn starts the chosen
+local agent CLI in non-interactive streaming mode, keeps the conversation thread id so the next
+turn can resume it, and records the assistant reply. Only the chosen workspace directory is
+passed to the tool. No shell output is ever sent to the browser — only the assistant text.
+
+``login_*`` runs the agent's own login command the same way and streams its console output to a
+right-hand terminal panel; the product never receives or stores the credentials.
+"""
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+from urllib import request as urlrequest
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+
+from ai_work_tasks.runtime import atomic, disk_lock, json_text, now
+from ai_work_tasks.tasks.work_task_development import codex_command
+from ai_work_tasks.integrations import workspace_agents as agents, workspace_accounts as accounts
+
+MAX_SESSIONS = 80
+MAX_MESSAGES = 400
+MAX_TEXT = 20000
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+MAX_IMAGE_TOTAL = 8 * 1024 * 1024
+TURN_TIMEOUT = 900
+# Agents whose CLI can answer a single prompt non-interactively. WorkBuddy is desktop-only.
+CHAT_AGENTS = ('codex', 'cursor', 'claude', 'codebuddy', 'dsh')
+EMPTY = ''
+
+_lock = threading.RLock()
+_JOBS = {}          # session id -> running/just-finished job (in memory only)
+_LOGINS = {}        # agent id -> login job (in memory only)
+_MODELS_CACHE = {}  # agent id -> (timestamp, rows)
+_PROVIDER_CACHE = {}  # root -> (timestamp, rows) for the expensive detect step
+PROVIDER_TTL = 20
+
+
+def _store_path(root):
+    return Path(root) / 'chats.json'
+
+
+def _read(root):
+    path = _store_path(root)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        data = None
+    sessions = data.get('sessions') if isinstance(data, dict) else None
+    return [dict(s) for s in sessions if isinstance(s, dict) and s.get('id')] if isinstance(sessions, list) else []
+
+
+def _write(root, sessions):
+    sessions.sort(key=lambda s: s.get('updated') or s.get('created') or '', reverse=True)
+    atomic(_store_path(root), json_text({'version': 1, 'sessions': sessions[:MAX_SESSIONS]}))
+
+
+def _find(sessions, sid):
+    return next((s for s in sessions if s['id'] == sid), None)
+
+
+def _workspace(cwd):
+    if not cwd:
+        return '未指定工作区'
+    return Path(cwd).name or str(cwd)
+
+
+def _summary(session, job=None):
+    running = bool(job and job.get('state') == 'running')
+    view = dict(id=session['id'], title=session.get('title') or '新会话', agent=session.get('agent') or '',
+                agent_name=PROVIDER_NAMES.get(session.get('agent') or '', session.get('agent') or ''),
+                model=session.get('model') or '', account=session.get('account') or '',
+                cwd=session.get('cwd') or '', workspace=_workspace(session.get('cwd') or ''),
+                task_key=session.get('task_key') or '', task_name=session.get('task_name') or '',
+                mode=session.get('mode') or 'agent', thread=session.get('thread') or '',
+                created=session.get('created') or '', updated=session.get('updated') or '',
+                count=len(session.get('messages') or []), status='running' if running else 'idle')
+    if job:
+        view['pending'] = _public_job(job)
+    return view
+
+
+def _public_job(job):
+    return dict(state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
+                started=job.get('started') or '', agent=job.get('agent') or '', model=job.get('model') or '',
+                usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0)
+
+
+def brief(root):
+    """Cheap summary for the status/sidebar: total count and the most recent sessions."""
+    sessions = _read(root)
+    with _lock:
+        running = sum(1 for item in _JOBS.values() if item.get('state') == 'running')
+    recent = []
+    for s in sessions[:8]:
+        job = _JOBS.get(s['id'])
+        item = _summary(s, job if job else None)
+        item.pop('pending', None)
+        recent.append(item)
+    return dict(count=len(sessions), recent=recent, running=running)
+
+
+def _branch(cwd):
+    if not cwd or not Path(cwd).is_dir():
+        return ''
+    try:
+        result = subprocess.run(['git', '-C', cwd, 'branch', '--show-current'], capture_output=True,
+                                text=True, timeout=3, stdin=subprocess.DEVNULL)
+        return (result.stdout or '').strip()[:80] if result.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def _detail(root, sid):
+    sessions = _read(root)
+    session = _find(sessions, sid)
+    if not session:
+        raise ValueError('会话不存在，可能已被删除。')
+    job = _JOBS.get(sid)
+    # Nothing left running for this session: drop the finished job so a later open shows idle.
+    if job and job.get('state') != 'running':
+        _JOBS.pop(sid, None)
+        job = None
+    view = _summary(session, job)
+    view['messages'] = [dict(m) for m in session.get('messages') or []]
+    view['branch'] = _branch(session.get('cwd') or '')
+    return view
+
+
+# --------------------------------------------------------------------------------------------
+# Providers and models
+# --------------------------------------------------------------------------------------------
+STATIC_MODELS = {
+    'codebuddy': [('default-model', '默认模型'), ('deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+                  ('gpt-6-astra', 'GPT-6 Astra'), ('gpt-5.6-sol', 'GPT-5.6 Sol'),
+                  ('gpt-5.6-terra', 'GPT-5.6 Terra'), ('gpt-5.6-luna', 'GPT-5.6 Luna'),
+                  ('gpt-5.5', 'GPT-5.5'), ('gpt-5.4', 'GPT-5.4'), ('gemini-3.5-flash', 'Gemini 3.5 Flash'),
+                  ('glm-5.3', 'GLM-5.3'), ('kimi-k3', 'Kimi K3'), ('hy3', 'HY3')],
+    'claude': [('', 'Auto'), ('sonnet', 'Claude Sonnet'), ('opus', 'Claude Opus'), ('haiku', 'Claude Haiku')],
+    'dsh': [('', 'Auto')],
+}
+PROVIDER_NAMES = {'codex': 'Codex', 'cursor': 'Cursor', 'claude': 'Claude Code', 'codebuddy': 'CodeBuddy',
+                  'dsh': 'DeepSeek Harness', 'workbuddy': 'WorkBuddy', 'custom': '自定义模型'}
+
+
+def _codex_models(home=None):
+    path = Path(home or Path.home()) / '.codex' / 'models_cache.json'
+    rows = []
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        data = None
+    for item in (data or {}).get('models', []) if isinstance(data, dict) else []:
+        slug = str(item.get('slug') or '') if isinstance(item, dict) else ''
+        if slug and not slug.startswith('-'):
+            rows.append(dict(id=slug, name=str(item.get('display_name') or slug), note=''))
+    return rows[:60]
+
+
+def _cursor_models(exe):
+    cached = _MODELS_CACHE.get('cursor')
+    if cached and time.time() - cached[0] < 600:
+        return cached[1]
+    rows = []
+    try:
+        out = subprocess.run([exe, '--list-models'], capture_output=True, text=True, timeout=8,
+                             stdin=subprocess.DEVNULL).stdout or ''
+    except (OSError, subprocess.SubprocessError):
+        out = ''
+    for line in out.splitlines():
+        match = re.match(r'^\s*([A-Za-z0-9][\w.:/\-]*)\s+-\s+(.+?)\s*$', line)
+        if not match:
+            continue
+        ident, name = match.group(1), match.group(2)
+        note = '当前默认' if ('current' in name or 'default' in name) else ''
+        clean = re.sub(r'\s*\((?:current|default)[^)]*\)', '', name).strip()
+        rows.append(dict(id=ident, name=clean or ident, note=note))
+    rows.sort(key=lambda r: (0 if r['id'] == 'auto' else 1, r['name'].lower()))
+    rows = rows[:80]
+    _MODELS_CACHE['cursor'] = (time.time(), rows)
+    return rows
+
+
+def _claude_models(home=None):
+    base = Path(home or Path.home())
+    names = []
+    try:
+        settings = json.loads((base / '.claude' / 'settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        settings = None
+    if isinstance(settings, dict):
+        names = [str(x) for x in (settings.get('availableModels') or []) if isinstance(x, str) and x]
+    rows = [dict(id=x, name=x, note='') for x in names[:60] if not x.startswith('-')]
+    return rows
+
+
+def provider_rows(root):
+    """Usable chat providers with their model catalogs and bound accounts."""
+    cached = _PROVIDER_CACHE.get(str(root))
+    if cached and time.time() - cached[0] < PROVIDER_TTL:
+        return cached[1]
+    try:
+        detected = agents._enabled(root, agents.detect())
+    except Exception:  # noqa: BLE001 - a broken tool must not break the chat page
+        detected = []
+    by_id = {row['id']: row for row in detected}
+    state = accounts.state(root)
+    bound = {}
+    for item in state.get('accounts') or []:
+        bound.setdefault(item['agent'], []).append(item)
+    rows = []
+    for ident in (*CHAT_AGENTS, 'custom'):
+        if ident == 'custom':
+            custom = bound.get('custom') or []
+            models = [dict(id=item['model'], name=f"{item['label']} · {item['model']}", account=item['id'], note='自定义接口')
+                      for item in custom if item.get('model')]
+            rows.append(dict(id='custom', name=PROVIDER_NAMES['custom'], icon='key', usable=bool(custom),
+                             state='ready' if custom else 'off',
+                             reason='' if custom else '还没有自定义模型，请到「设置 → 账号」添加',
+                             models=models, accounts=[]))
+            continue
+        row = by_id.get(ident) or {}
+        installed, login = bool(row.get('installed')), row.get('login') or 'out'
+        enabled = bool(row.get('enabled'))
+        usable = installed and enabled and login != 'out'
+        if not installed:
+            pstate, reason = 'missing', '本机未安装，请到「设置 → 外部智能体」查看安装步骤'
+        elif not enabled:
+            pstate, reason = 'off', '默认停用，请到「设置 → 外部智能体」确认启用'
+        elif login == 'out':
+            pstate, reason = 'login', '未登录，请到「设置 → 外部智能体」登录'
+        else:
+            pstate, reason = 'ready', ''
+        exe = row.get('path') or ''
+        if ident == 'codex':
+            models = _codex_models()
+        elif ident == 'cursor':
+            models = _cursor_models(exe) if exe else []
+        elif ident == 'claude':
+            models = _claude_models() or [dict(id=x, name=y, note='') for x, y in STATIC_MODELS['claude'][1:]]
+        else:
+            models = [dict(id=x, name=y, note='') for x, y in STATIC_MODELS.get(ident, [('', 'Auto')])]
+        bound_rows = [dict(id=item['id'], label=item['label'] or item['agent_name'], email=item.get('email') or '',
+                           plan=item.get('plan') or '', model=item.get('model') or '', active=bool(item.get('active')),
+                           usage=dict(item.get('usage') or {}))
+                      for item in bound.get(ident) or []]
+        rows.append(dict(id=ident, name=PROVIDER_NAMES.get(ident, ident), icon='ai', usable=usable,
+                         state=pstate, reason=reason, usable_models=models, accounts=bound_rows,
+                         models=models))
+    # ``usable_models`` is an alias for older clients; keep the payload small.
+    for row in rows:
+        row.pop('usable_models', None)
+    _PROVIDER_CACHE[str(root)] = (time.time(), rows)
+    return rows
+
+
+def _forget_providers(root=None):
+    if root is None:
+        _PROVIDER_CACHE.clear()
+    else:
+        _PROVIDER_CACHE.pop(str(root), None)
+
+
+# --------------------------------------------------------------------------------------------
+# Chat turns
+# --------------------------------------------------------------------------------------------
+def _env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('WORK_TASK_', 'AI_WORK_TASKS_'))}
+    extra = [str(Path.home() / '.local' / 'bin'), '/usr/local/bin', '/opt/homebrew/bin']
+    env['PATH'] = os.pathsep.join([env.get('PATH', ''), *extra])
+    env.pop('BROWSER', None)
+    return env
+
+
+def _exe(ident):
+    spec = agents.BY_ID.get(ident)
+    exe = agents._command_for(spec) if spec else ''
+    if not exe and ident == 'codex':
+        try:
+            exe = codex_command()[0]
+        except (OSError, ValueError, IndexError):
+            exe = ''
+    return exe
+
+
+def _valid_model(model):
+    model = str(model or '').strip()
+    if not model:
+        return ''
+    if model.startswith('-') or not re.fullmatch(r'[A-Za-z0-9][\w.:/\-+]{0,99}', model):
+        raise ValueError('模型标识无效。')
+    return model
+
+
+def _valid_thread(thread):
+    thread = str(thread or '').strip()
+    return thread if re.fullmatch(r'[A-Za-z0-9][\w.:\-]{0,79}', thread) else ''
+
+
+def _image_dir(root, sid):
+    folder = (Path(root) / 'chats' / sid).resolve()
+    if not folder.is_relative_to(Path(root).resolve()):
+        raise ValueError('会话目录无效。')
+    return folder
+
+
+def image_path(root, sid, name):
+    if not re.fullmatch(r'[A-Za-z0-9_.\-]{1,80}', str(sid)) or not re.fullmatch(r'[A-Za-z0-9_.\-]{1,80}', str(name)):
+        raise ValueError('图片不存在。')
+    path = _image_dir(root, sid) / name
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('图片不存在。')
+    return path
+
+
+def _sniff(data):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'gif'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'webp'
+    return ''
+
+
+def _store_images(root, sid, raw):
+    """Save attached images under the session folder; returns [{'name','file'}] plus absolute paths."""
+    if raw in (None, ''):
+        return [], []
+    if not isinstance(raw, list) or len(raw) > MAX_IMAGES:
+        raise ValueError(f'每条消息最多附带 {MAX_IMAGES} 张图片。')
+    folder = _image_dir(root, sid)
+    saved, files, total = [], [], 0
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError('图片格式无效。')
+        data = str(item.get('data') or '')
+        if data.startswith('data:') and ',' in data:
+            data = data.split(',', 1)[1]
+        try:
+            blob = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError) as error:
+            raise ValueError('图片编码无效。') from error
+        total += len(blob)
+        if not blob or len(blob) > MAX_IMAGE_BYTES or total > MAX_IMAGE_TOTAL:
+            raise ValueError('图片过大（单张不超过 3MB，合计不超过 8MB）。')
+        ext = _sniff(blob)
+        if not ext:
+            raise ValueError('仅支持 PNG、JPG、GIF、WEBP 图片。')
+        folder.mkdir(parents=True, exist_ok=True)
+        name = f'{uuid.uuid4().hex[:10]}-{index}.{ext}'
+        target = folder / name
+        target.write_bytes(blob)
+        label = str(item.get('name') or name)[:80]
+        saved.append(dict(name=label, file=name))
+        files.append((label, str(target)))
+    return saved, files
+
+
+def _prompt_text(text, files):
+    if files:
+        lines = [text.strip()] if text.strip() else []
+        lines.append('附图（本机文件路径，请用工具读取）：' + '；'.join(f'{path}（{label}）' for label, path in files))
+        return '\n\n'.join(lines)
+    return text
+
+
+def _parse_line(job, parser, line):
+    line = line.strip()
+    if not line or not line.startswith('{'):
+        return
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return
+    if isinstance(event, dict):
+        parser(job, event)
+
+
+def _codex_event(job, ev):
+    kind = ev.get('type')
+    if kind == 'thread.started' and ev.get('thread_id'):
+        job['_thread'] = str(ev['thread_id'])
+    elif kind == 'item.completed':
+        item = ev.get('item') if isinstance(ev.get('item'), dict) else {}
+        if item.get('type') == 'agent_message':
+            job.setdefault('_parts', []).append(str(item.get('text') or ''))
+            job['text'] = '\n\n'.join(p for p in job['_parts'] if p).strip()
+    elif kind == 'turn.completed' and isinstance(ev.get('usage'), dict):
+        job['usage'] = ev['usage']
+    elif kind in ('turn.failed', 'error'):
+        err = ev.get('error', ev.get('message', ''))
+        if isinstance(err, dict):
+            err = err.get('message') or err.get('error') or ''
+        job['_err'] = job.get('_err') or str(err)[:2000]
+
+
+def _cursor_event(job, ev):
+    if ev.get('session_id'):
+        job['_thread'] = str(ev['session_id'])
+    kind = ev.get('type')
+    if kind == 'assistant':
+        msg = ev.get('message') if isinstance(ev.get('message'), dict) else {}
+        parts = [str(c.get('text') or '') for c in msg.get('content') or []
+                 if isinstance(c, dict) and c.get('type') == 'text']
+        if any(parts):
+            job['text'] = '\n'.join(p for p in parts if p)
+    elif kind == 'result':
+        if ev.get('is_error'):
+            job['_err'] = job.get('_err') or str(ev.get('result') or ev.get('error') or '运行失败')[:2000]
+        elif ev.get('result'):
+            job['text'] = str(ev['result'])
+        if isinstance(ev.get('usage'), dict):
+            job['usage'] = ev['usage']
+
+
+def _stream_event(job, ev):
+    """Claude Code / CodeBuddy stream-json event shape (they share the message protocol)."""
+    kind = ev.get('type')
+    if kind == 'system' and ev.get('subtype') == 'init' and ev.get('session_id'):
+        job['_thread'] = str(ev['session_id'])
+    elif kind == 'stream_event':
+        inner = ev.get('event') if isinstance(ev.get('event'), dict) else {}
+        if inner.get('type') == 'content_block_delta':
+            delta = inner.get('delta') if isinstance(inner.get('delta'), dict) else {}
+            if delta.get('type') == 'text_delta' and delta.get('text'):
+                job['_stream'] = job.get('_stream', '') + str(delta['text'])
+                job['text'] = job['_stream']
+    elif kind == 'assistant':
+        msg = ev.get('message') if isinstance(ev.get('message'), dict) else {}
+        parts = [str(c.get('text') or '') for c in msg.get('content') or []
+                 if isinstance(c, dict) and c.get('type') == 'text']
+        if any(parts):
+            job['_stream'] = '\n'.join(p for p in parts if p)
+            job['text'] = job['_stream']
+    elif kind == 'result':
+        if ev.get('session_id'):
+            job['_thread'] = str(ev['session_id'])
+        if ev.get('is_error'):
+            job['_err'] = job.get('_err') or str(ev.get('result') or ev.get('error') or '运行失败')[:2000]
+        elif ev.get('result') and not (job.get('_stream') or '').strip():
+            job['text'] = str(ev['result'])
+        if isinstance(ev.get('usage'), dict):
+            job['usage'] = ev['usage']
+
+
+def _dsh_event(job, ev):
+    if ev.get('sessionId'):
+        job['_thread'] = str(ev['sessionId'])
+    kind = str(ev.get('type') or '')
+    if kind in ('message', 'assistant', 'text', 'answer', 'final', 'result', 'output', 'assistant_message'):
+        txt = ev.get('text') or ev.get('content') or ev.get('result') or ev.get('output') or ''
+        if isinstance(txt, list):
+            txt = ''.join(str(x.get('text') or '') for x in txt if isinstance(x, dict))
+        if txt:
+            job['text'] = str(txt)
+    elif kind == 'error' or ev.get('error'):
+        job['_err'] = job.get('_err') or str(ev.get('error') or ev.get('message') or '运行失败')[:2000]
+
+
+PARSERS = {'codex': _codex_event, 'cursor': _cursor_event, 'claude': _stream_event,
+           'codebuddy': _stream_event, 'dsh': _dsh_event}
+
+
+def build_chat_command(ident, session, model, cwd, mode, first, exe=''):
+    """argv for one turn of a local agent CLI; the prompt is written to stdin afterwards."""
+    if not exe:
+        raise ValueError(f'未找到 {PROVIDER_NAMES.get(ident, ident)} 命令行，请到「设置 → 外部智能体」查看安装步骤。')
+    thread = _valid_thread(session.get('thread'))
+    args = []
+    if ident == 'codex':
+        if thread and not first:
+            args = [exe, 'exec', 'resume', '--json', '--skip-git-repo-check']
+            if model:
+                args += ['-m', model]
+            args += [thread, '-']
+        else:
+            args = [exe, 'exec', '--json', '--skip-git-repo-check', '--cd', cwd, '--sandbox', 'workspace-write']
+            if model:
+                args += ['-m', model]
+            args += ['-']
+    elif ident == 'cursor':
+        args = [exe, '--trust', '-p', '--output-format', 'stream-json', '--stream-partial-output', '--workspace', cwd]
+        if thread and not first:
+            args += ['--resume', thread]
+        if mode == 'plan':
+            args += ['--mode', 'plan']
+        if model:
+            args += ['--model', model]
+    elif ident == 'claude':
+        args = [exe, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+                '--permission-mode', 'plan' if mode == 'plan' else 'acceptEdits']
+        if thread and not first:
+            args += ['--resume', thread]
+        if model:
+            args += ['--model', model]
+    elif ident == 'codebuddy':
+        args = [exe, '-p', '--output-format', 'stream-json', '--include-partial-messages', '-y',
+                '--permission-mode', 'plan' if mode == 'plan' else 'acceptEdits']
+        if thread and not first:
+            args += ['-r', thread]
+        if model:
+            args += ['--model', model]
+    elif ident == 'dsh':
+        args = [exe, '--profile', 'headless', '--json', '--approval-policy', 'never']
+        if thread and not first:
+            args += ['--session-id', thread]
+        args += ['-']
+    else:
+        raise ValueError('这个智能体不支持在会话里直接对话。')
+    return args
+
+
+def _stop_process(process):
+    if process is None or process.poll() is not None:
+        return
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'], capture_output=True, timeout=5)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
+def _custom_config(root, account_id):
+    cfg = accounts.active_account(root, 'custom') if not account_id else None
+    # Look up by id among custom accounts (active_account only resolves the active one).
+    _cfg, block = accounts._store(root)
+    row = next((r for r in block['items'] if r['id'] == account_id and r.get('agent') == 'custom'), None) if account_id else None
+    if row is None:
+        row = cfg
+    if not row:
+        raise ValueError('自定义模型账号不存在，请到「设置 → 账号」核对。')
+    return dict(row)
+
+
+def _run_custom(root, job, session, text):
+    row = _custom_config(root, session.get('account') or '')
+    base = str(row.get('base_url') or '').rstrip('/')
+    if not re.match(r'^https?://', base):
+        raise ValueError('自定义模型的 API 地址无效，请到「设置 → 账号」修改。')
+    model = str(row.get('model') or '')
+    history = [m for m in session.get('messages') or [] if m.get('role') in ('user', 'assistant') and (m.get('text') or '').strip()]
+    payload = dict(model=model, stream=False,
+                   messages=[dict(role=m['role'], content=str(m['text'])) for m in history[-30:]])
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    key = accounts.secret(root, row['id'])
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    request = urlrequest.Request(base + '/chat/completions', data=json.dumps(payload).encode('utf-8'), headers=headers)
+    try:
+        with urlrequest.urlopen(request, timeout=240) as response:
+            body = json.loads(response.read(4_000_000).decode('utf-8', 'replace'))
+    except HTTPError as error:
+        detail = ''
+        try:
+            raw = error.read(4000).decode('utf-8', 'replace')
+            parsed = json.loads(raw)
+            detail = str((parsed.get('error') or {}).get('message') if isinstance(parsed.get('error'), dict) else parsed.get('error') or raw)
+        except Exception:  # noqa: BLE001
+            detail = ''
+        raise ValueError(f'模型接口返回 {error.code}：{detail[:300] or "请检查 API 地址、模型名与 API Key"}') from error
+    except (URLError, OSError, ValueError) as error:
+        raise ValueError(f'无法连接模型接口：{error}') from error
+    if not isinstance(body, dict):
+        raise ValueError('模型接口返回格式无法识别。')
+    if isinstance(body.get('error'), dict):
+        raise ValueError('模型接口报错：' + str(body['error'].get('message') or '')[:300])
+    choices = body.get('choices') if isinstance(body.get('choices'), list) else []
+    content = ''
+    if choices and isinstance(choices[0], dict):
+        message = choices[0].get('message') if isinstance(choices[0].get('message'), dict) else {}
+        raw = message.get('content')
+        if isinstance(raw, list):
+            content = ''.join(str(p.get('text') or '') for p in raw if isinstance(p, dict))
+        elif raw is not None:
+            content = str(raw)
+    if not content.strip():
+        raise ValueError('模型没有返回内容。')
+    job['text'] = content
+    job['usage'] = body.get('usage') if isinstance(body.get('usage'), dict) else {}
+
+
+def _run(root, sid, job, session):
+    state, error, usage = 'finished', '', {}
+    started = time.time()
+    try:
+        if job['agent'] == 'custom':
+            _run_custom(root, job, session, job.pop('_prompt'))
+        else:
+            exe = _exe(job['agent'])
+            cwd = session.get('cwd') or str(root)
+            args = build_chat_command(job['agent'], session, job.get('_model') or '', cwd,
+                                      session.get('mode') or 'agent', not job.get('_first_done'), exe=exe)
+            proc = subprocess.Popen(args, cwd=cwd if Path(cwd).is_dir() else str(root), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
+                                    start_new_session=os.name != 'nt', text=True, encoding='utf-8',
+                                    errors='replace', bufsize=1)
+            job['_process'] = proc
+            parser = PARSERS[job['agent']]
+            stderr_lines = []
+
+            def feed():
+                try:
+                    proc.stdin.write(job.pop('_prompt'))
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+            def drain_err():
+                for line in proc.stderr:
+                    if len(stderr_lines) < 60:
+                        stderr_lines.append(line.rstrip())
+                    elif stderr_lines:
+                        stderr_lines[-1] = line.rstrip()
+
+            def read_out():
+                for line in proc.stdout:
+                    _parse_line(job, parser, line)
+
+            threads = [threading.Thread(target=feed, daemon=True),
+                       threading.Thread(target=read_out, daemon=True),
+                       threading.Thread(target=drain_err, daemon=True)]
+            for thread in threads:
+                thread.start()
+            deadline = started + TURN_TIMEOUT
+            timed_out = False
+            while True:
+                if proc.poll() is not None:
+                    break
+                if job.get('_cancel'):
+                    _stop_process(proc)
+                    break
+                if time.time() > deadline:
+                    timed_out = True
+                    _stop_process(proc)
+                    break
+                time.sleep(0.15)
+            proc.wait()
+            for thread in threads[1:]:
+                thread.join(timeout=2)
+            code = proc.returncode or 0
+            if job.get('_cancel'):
+                state = 'stopped'
+                error = '已停止。'
+            elif timed_out:
+                state, error = 'error', '超过 15 分钟仍未结束，已停止。'
+            elif job.get('_err'):
+                state, error = 'error', job['_err']
+            elif code != 0 and not (job.get('_stream') or job.get('text') or '').strip():
+                tail = ' '.join(x for x in stderr_lines if x.strip())[-400:].strip()
+                state, error = 'error', tail or f'运行失败（退出码 {code}）。'
+            elif not (job.get('text') or '').strip():
+                state, error = 'error', '工具没有返回文本内容。'
+            usage = job.get('usage') or {}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+        state, error = 'error', str(exc) or '运行失败，请检查工具安装、登录状态与模型设置。'
+    except Exception as exc:  # noqa: BLE001 - one broken turn must not leave a silent empty reply
+        state, error = 'error', f'运行失败：{exc}' if str(exc) else '运行失败，请检查工具安装、登录状态与模型设置。'
+    finally:
+        job.pop('_process', None)
+        duration = int((time.time() - started) * 1000)
+        text = (job.get('text') or '').strip()
+        with _lock:
+            sessions = _read(root)
+            session = _find(sessions, sid)
+            if session is not None:
+                thread_id = _valid_thread(job.get('_thread'))
+                if thread_id:
+                    session['thread'] = thread_id
+                message = dict(id=uuid.uuid4().hex[:12], role='assistant', text=text if state != 'stopped' else (text or '已停止。'),
+                               time=now().isoformat(timespec='seconds'), duration_ms=duration, agent=job['agent'],
+                               model=job.get('_model') or '')
+                if state == 'error':
+                    message['error'] = error or '运行失败。'
+                if state == 'stopped':
+                    message['stopped'] = True
+                if usage:
+                    message['usage'] = usage
+                session.setdefault('messages', []).append(message)
+                del session['messages'][:-MAX_MESSAGES]
+                session['updated'] = now().isoformat(timespec='seconds')
+                _write(root, sessions)
+            job.update(state=state, error=error if state in ('error', 'stopped') else '', duration_ms=duration,
+                       usage=usage, text=text)
+            job.pop('_process', None)
+
+
+def _usable_agent(root, ident, account_id=''):
+    if ident == 'custom':
+        row = _custom_config(root, account_id)
+        return dict(id='custom', name=PROVIDER_NAMES['custom'], login='in', model=str(row.get('model') or ''))
+    if ident not in CHAT_AGENTS:
+        raise ValueError('请选择支持对话的智能体。')
+    row = agents.require_ready(root, ident)
+    return row
+
+
+def _resolve_cwd(root, cwd):
+    cwd = str(cwd or '').strip()
+    if not cwd:
+        return str(root)
+    path = Path(cwd).expanduser()
+    if not path.is_dir():
+        raise ValueError('工作目录不存在，请重新选择。')
+    return str(path.resolve())
+
+
+def _new_session(root, body):
+    ident = str(body.get('agent') or '').strip()
+    account_id = str(body.get('account') or '').strip()
+    ready = _usable_agent(root, ident, account_id)
+    cwd = _resolve_cwd(root, body.get('cwd'))
+    model = _valid_model(body.get('model'))
+    mode = body.get('mode') if body.get('mode') in ('agent', 'plan') else 'agent'
+    task_key = str(body.get('task_key') or '').strip()[:60]
+    task_name = str(body.get('task_name') or '').strip()[:120]
+    stamp = now().isoformat(timespec='seconds')
+    return dict(id=uuid.uuid4().hex[:12], title=task_name or '', agent=ident,
+                model=model or ((ready.get('model') or '') if ident == 'custom' else ''), account=account_id,
+                cwd=cwd, task_key=task_key, task_name=task_name, mode=mode, thread='',
+                created=stamp, updated=stamp, messages=[])
+
+
+def send(root, body):
+    text = str(body.get('text') or '').strip()
+    if len(text) > MAX_TEXT:
+        raise ValueError(f'消息过长，请控制在 {MAX_TEXT} 字以内。')
+    images = body.get('images')
+    if not text and not images:
+        raise ValueError('请输入消息内容。')
+    if body.get('id'):
+        sessions = _read(root)
+        session = _find(sessions, str(body['id']))
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        if _JOBS.get(session['id'], {}).get('state') == 'running':
+            raise ValueError('当前会话正在回复中，请等待结束或先停止。')
+        # A session may switch provider/model/account/workspace between turns.
+        if body.get('agent'):
+            account_id = str(body.get('account') if body.get('account') is not None else session.get('account') or '')
+            ready = _usable_agent(root, str(body['agent']), account_id)
+            if body['agent'] != session.get('agent') or (body.get('model') or '') != (session.get('model') or ''):
+                session['thread'] = ''
+            session['agent'] = str(body['agent'])
+            session['model'] = _valid_model(body.get('model')) or ((ready.get('model') or '') if body['agent'] == 'custom' else '')
+            session['account'] = account_id
+        if body.get('cwd'):
+            session['cwd'] = _resolve_cwd(root, body.get('cwd'))
+        if body.get('mode') in ('agent', 'plan'):
+            session['mode'] = body['mode']
+        if not session.get('agent'):
+            raise ValueError('请先选择智能体。')
+        _usable_agent(root, session['agent'], session.get('account') or '')
+    else:
+        session = _new_session(root, body)
+        sessions = _read(root)
+        sessions.append(session)
+    sid = session['id']
+    saved, files = _store_images(root, sid, images)
+    stamp = now().isoformat(timespec='seconds')
+    session.setdefault('messages', []).append(dict(id=uuid.uuid4().hex[:12], role='user', text=text,
+                                                   time=stamp, images=saved))
+    if not session.get('title'):
+        first = text.strip().splitlines()[0] if text.strip() else (saved[0]['name'] if saved else '新会话')
+        session['title'] = first[:28]
+    session['updated'] = stamp
+    with _lock:
+        stored = _read(root)
+        existing = _find(stored, sid)
+        if existing:
+            existing.update(session)
+        else:
+            stored.append(session)
+        _write(root, stored)
+        job = dict(id=uuid.uuid4().hex, state='running', text='', error='', started=stamp,
+                   agent=session['agent'], model=session.get('model') or '',
+                   _cancel=False, _first_done=bool(_valid_thread(session.get('thread'))),
+                   _prompt=_prompt_text(text, files), _model=session.get('model') or '')
+        _JOBS[sid] = job
+        for old in [key for key in _JOBS if key != sid and _JOBS[key].get('state') != 'running']:
+            _JOBS.pop(old, None)
+    threading.Thread(target=_run, args=(root, sid, job, dict(session)), daemon=True).start()
+    return dict(session=_detail(root, sid), brief=brief(root))
+
+
+def stop(root, sid):
+    job = _JOBS.get(str(sid or ''))
+    if job and job.get('state') == 'running':
+        job['_cancel'] = True
+        _stop_process(job.get('_process'))
+        # Give the runner a moment to persist the partial reply.
+        for _ in range(40):
+            if job.get('state') != 'running':
+                break
+            time.sleep(0.05)
+    sessions = _read(root)
+    session = _find(sessions, sid)
+    if not session:
+        raise ValueError('会话不存在，可能已被删除。')
+    return dict(session=_detail(root, sid), brief=brief(root))
+
+
+def poll(root, sid):
+    sid = str(sid or '')
+    job = _JOBS.get(sid)
+    if job and job.get('state') == 'running':
+        return dict(id=sid, pending=_public_job(job))
+    sessions = _read(root)
+    session = _find(sessions, sid)
+    if not session:
+        raise ValueError('会话不存在，可能已被删除。')
+    return dict(id=sid, pending=None, session=_detail(root, sid), brief=brief(root))
+
+
+def rename(root, sid, title):
+    title = str(title or '').strip()[:60]
+    if not title:
+        raise ValueError('请填写会话名称。')
+    with _lock:
+        sessions = _read(root)
+        session = _find(sessions, sid)
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        session['title'] = title
+        session['updated'] = now().isoformat(timespec='seconds')
+        _write(root, sessions)
+    return dict(session=_detail(root, sid), brief=brief(root))
+
+
+def remove(root, sid):
+    with _lock:
+        job = _JOBS.get(str(sid or ''))
+        if job and job.get('state') == 'running':
+            job['_cancel'] = True
+            _stop_process(job.get('_process'))
+        sessions = _read(root)
+        session = _find(sessions, sid)
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        sessions = [s for s in sessions if s['id'] != sid]
+        _write(root, sessions)
+        _JOBS.pop(str(sid), None)
+    folder = Path(root) / 'chats' / str(sid)
+    if folder.is_dir() and folder.resolve().is_relative_to(Path(root).resolve()):
+        shutil.rmtree(folder, ignore_errors=True)
+    return dict(brief=brief(root))
+
+
+def files(root, cwd):
+    """Shallow file picker for the composer's ``@`` mention: relative paths in the workspace."""
+    base = Path(_resolve_cwd(root, cwd))
+    skip = {'.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next', 'target',
+            '.idea', '.vscode', 'coverage', '.local', '.local-manage', 'chats', '开发资料'}
+    rows = []
+
+    def walk(folder, depth, prefix):
+        if len(rows) >= 200 or depth > 2:
+            return
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            if len(rows) >= 200:
+                return
+            if entry.name.startswith('.') or entry.name in skip:
+                continue
+            relative = prefix + entry.name
+            if entry.is_dir() and not entry.is_symlink():
+                rows.append(dict(path=relative + '/', dir=True))
+                walk(entry, depth + 1, relative + '/')
+            elif entry.is_file():
+                rows.append(dict(path=relative, dir=False))
+
+    walk(base, 0, '')
+    return dict(cwd=str(base), items=rows[:200])
+
+
+# --------------------------------------------------------------------------------------------
+# Login console: run the agent's own login command and stream its output to the right panel
+# --------------------------------------------------------------------------------------------
+LOGIN_COMMANDS = {
+    'codex': ['codex', 'login'],
+    'claude': ['claude', 'auth', 'login'],
+    'cursor': ['cursor-agent', 'login'],
+}
+LOGIN_HINTS = {
+    'codex': '命令会启动本机回调服务并打开浏览器。完成授权后会自动关闭登录流程。',
+    'claude': '命令会在浏览器打开授权页；把浏览器里显示的授权码粘贴到下方输入框提交即可。',
+    'cursor': '命令会在浏览器打开 Cursor 登录页；完成登录后下面的输出会显示结果。',
+    'codebuddy': 'CodeBuddy 需要在交互式终端里登录：在终端运行 codebuddy，输入 /login 后按提示完成。',
+    'dsh': 'DeepSeek Harness 没有独立登录命令：运行 dsh web 后在 Models 页填写 API Key，或设置环境变量 DEEPSEEK_API_KEY。',
+    'workbuddy': 'WorkBuddy 通过桌面应用登录，打开应用完成登录即可。',
+}
+_URL_RE = re.compile(r'https?://[^\s"\'<>）)）]+')
+
+
+def _openable_url(url):
+    """Only external login pages are opened; loopback callback servers are just printed."""
+    host = urlparse(url).hostname or ''
+    return not (host in ('localhost', '127.0.0.1', '::1', '0.0.0.0') or host.endswith('.localhost'))
+
+
+def _login_job(agent):
+    spec = agents.BY_ID.get(str(agent))
+    if not spec:
+        raise ValueError('未知的外部智能体。')
+    job = _LOGINS.get(spec['id'])
+
+    def public():
+        if not job:
+            login, account = agents._login(spec)
+            return dict(agent=spec['id'], name=spec['name'], state='idle', output=[], url='', command='',
+                        needs_input=False, hint=LOGIN_HINTS.get(spec['id'], ''), login=login, login_account=account,
+                        supported=spec['id'] in LOGIN_COMMANDS, login_cmd=spec['login_cmd'],
+                        login_hint=spec['login_hint'])
+        out = dict(agent=spec['id'], name=spec['name'], state=job['state'], output=job['output'][-300:],
+                   url=job.get('url') or '', command=job.get('command') or '', needs_input=bool(job.get('needs_input')),
+                   hint=LOGIN_HINTS.get(spec['id'], ''), login=job.get('login') or 'unknown',
+                   login_account=job.get('login_account') or '', supported=spec['id'] in LOGIN_COMMANDS,
+                   login_cmd=spec['login_cmd'], login_hint=spec['login_hint'], error=job.get('error') or '')
+        return out
+    return job, public
+
+
+def _auth_file(agent):
+    return Path.home() / '.codex' / 'auth.json' if agent == 'codex' else None
+
+
+def login_start(root, agent):
+    global _LOGINS
+    spec = agents.BY_ID.get(str(agent))
+    if not spec:
+        raise ValueError('未知的外部智能体。')
+    ident = spec['id']
+    if ident not in LOGIN_COMMANDS:
+        return _login_job(ident)[1]()
+    exe = _exe(ident)
+    if not exe:
+        raise ValueError(f'本机未安装 {spec["name"]}，请先安装后再登录。')
+    with _lock:
+        old = _LOGINS.get(ident)
+        if old and old.get('state') == 'running':
+            old['_cancel'] = True
+            _stop_process(old.get('_proc'))
+    argv = [exe, *LOGIN_COMMANDS[ident][1:]]
+    env = _env()
+    # Let this program open the printed URL itself, so headless / packaged runs never get stuck.
+    if ident == 'codex':
+        env['BROWSER'] = 'true'
+    elif ident == 'claude':
+        env['BROWSER'] = 'true'
+    elif ident == 'cursor':
+        env['NO_OPEN_BROWSER'] = '1'
+    backup = None
+    path = _auth_file(ident)
+    if path is not None and path.is_file():
+        try:
+            backup = path.read_bytes()
+            (path.parent / 'auth.json.aiwork-backup').write_bytes(backup)
+        except OSError:
+            backup = None
+    job = dict(agent=ident, name=spec['name'], state='running', output=[f'$ {spec["login_cmd"]}'],
+               url='', command=spec['login_cmd'], needs_input=False, started=now().isoformat(timespec='seconds'),
+               _cancel=False, _backup=backup, _opened=set(), _proc=None, error='',
+               login='unknown', login_account='')
+    with _lock:
+        _LOGINS[ident] = job
+
+    def pump():
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    env=env, text=True, encoding='utf-8', errors='replace', bufsize=1,
+                                    start_new_session=os.name != 'nt')
+            job['_proc'] = proc
+            if job.get('_cancel'):
+                _stop_process(proc)
+            for line in proc.stdout:
+                text = line.rstrip('\r\n')
+                if not text.strip():
+                    continue
+                job['output'].append(text[:600])
+                # A login command waiting for a pasted authorization code gets an input box.
+                if re.search(r'paste code', text, re.I) and not re.search(r'https?://\S+$', text):
+                    job['needs_input'] = True
+                for match in _URL_RE.findall(text):
+                    url = match.rstrip('.,;')
+                    if url.startswith('http') and url not in job['_opened']:
+                        job['_opened'].add(url)
+                        if _openable_url(url):
+                            job['url'] = url
+                            try:
+                                webbrowser.open(url)
+                            except Exception:  # noqa: BLE001 - browser opening is best effort
+                                pass
+            code = proc.wait()
+            del code
+            login, account = agents._login(spec)
+            job['login'], job['login_account'] = login, account
+            if job.get('_cancel'):
+                job['state'] = 'stopped'
+                job['error'] = '已取消登录。'
+            elif login == 'in':
+                job['state'] = 'done'
+                job['error'] = ''
+            elif login == 'unknown' and proc.returncode == 0:
+                job['state'] = 'done'
+                job['error'] = ''
+            else:
+                job['state'] = 'error'
+                job['error'] = '登录流程已结束，但仍未检测到登录状态。' + (f' {LOGIN_HINTS.get(ident, "")}' if ident in ('claude', 'cursor') else '')
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            job['state'], job['error'] = 'error', str(exc) or '无法启动登录命令。'
+        finally:
+            job.pop('_proc', None)
+            # Starting ``codex login`` removes the old auth record; if the flow did not finish,
+            # put the previous one back so an accidental click never signs the user out.
+            path = _auth_file(ident)
+            backup = job.pop('_backup', None)
+            if path is not None and job['state'] != 'done' and login_state_is_out(spec):
+                try:
+                    if backup is not None:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(backup)
+                        job['output'].append('[本机] 已恢复此前的登录记录。')
+                except OSError:
+                    pass
+            _forget_providers(root)
+
+    threading.Thread(target=pump, daemon=True).start()
+    return _login_job(ident)[1]()
+
+
+def login_state_is_out(spec):
+    try:
+        return agents._login(spec)[0] == 'out'
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def login_state(agent):
+    _job, public = _login_job(agent)
+    return public()
+
+
+def login_stop(agent):
+    job, public = _login_job(agent)
+    if job and job.get('state') == 'running':
+        job['_cancel'] = True
+        proc = job.get('_proc')
+        _stop_process(proc)
+        if proc is not None:
+            try:
+                proc.wait(timeout=3)
+            except subprocess.SubprocessError:
+                pass
+    return public()
+
+
+def login_input(agent, text):
+    job, public = _login_job(agent)
+    if not job or job.get('state') != 'running' or job.get('_proc') is None:
+        raise ValueError('登录流程未在运行。')
+    text = str(text or '').strip()
+    if not text:
+        raise ValueError('请输入授权码。')
+    try:
+        job['_proc'].stdin.write(text + '\n')
+        job['_proc'].stdin.flush()
+    except (OSError, ValueError) as error:
+        raise ValueError('无法写入登录命令，请重新开始登录。') from error
+    job['needs_input'] = False
+    job['output'].append('[已提交授权码]')
+    return public()
+
+
+def image_file(root, sid, name):
+    """Serve one stored chat image; returns (path, mime)."""
+    path = image_path(root, sid, name)
+    mime = {'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp'}.get(path.suffix.lstrip('.'), 'application/octet-stream')
+    return path, mime
+
+
+def action(root, name, body):
+    if name == 'chat-state':
+        _forget_providers(root)
+        return dict(sessions=[_summary(s, _JOBS.get(s['id'])) for s in _read(root)[:MAX_SESSIONS]],
+                    providers=provider_rows(root), brief=brief(root))
+    if name == 'chat-brief':
+        return brief(root)
+    if name == 'chat-open':
+        return dict(session=_detail(root, str(body.get('id') or '')))
+    if name == 'chat-send':
+        return send(root, body)
+    if name == 'chat-poll':
+        return poll(root, body.get('id'))
+    if name == 'chat-stop':
+        return stop(root, body.get('id'))
+    if name == 'chat-rename':
+        return rename(root, str(body.get('id') or ''), body.get('title'))
+    if name == 'chat-delete':
+        return remove(root, str(body.get('id') or ''))
+    if name == 'chat-files':
+        return files(root, body.get('cwd'))
+    if name == 'agent-login-start':
+        return login_start(root, body.get('id'))
+    if name == 'agent-login-state':
+        return login_state(body.get('id'))
+    if name == 'agent-login-stop':
+        return login_stop(body.get('id'))
+    if name == 'agent-login-input':
+        return login_input(body.get('id'), body.get('text'))
+    if name == 'agent-login-open':
+        job, public = _login_job(body.get('id'))
+        url = (job or {}).get('url') or ''
+        if url:
+            try:
+                webbrowser.open(url)
+            except Exception as error:  # noqa: BLE001
+                raise ValueError('无法打开浏览器，请复制链接后手动打开。') from error
+        return public
+    raise ValueError('会话操作不存在。')

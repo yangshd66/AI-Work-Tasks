@@ -4,7 +4,7 @@ import re
 import shutil
 from urllib.parse import urlsplit
 
-from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills, workspace_accounts as accounts
+from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills, workspace_accounts as accounts, workspace_chat as chat
 from ai_work_tasks.core import workspace_connections as connections
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
 from pathlib import Path
@@ -364,19 +364,28 @@ class Workspace:
                 library = skills.skills_state(self.root, role)
             except (ValueError, OSError) as error:
                 library = dict(role=role, directory='', shared=True, skills=[], deleted=[], error=str(error))
-        return dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
-                    tasks=tasks, role=role, defaults=local.get('defaults', {}),
-                    profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
-                    library=library, connections=connections.settings(self.root), directory=str(self.root),
-                    runs=self.runs.state(summary), setup=self.setup(local), app=self.app,
-                    accounts=accounts.state(self.root), agents_brief=agents.brief(self.root),
-                    usage=usage_summary(data, now().date().isoformat()))
+        result = dict(today=now().date().isoformat(), week=monday(now().date()).isoformat(),
+                      tasks=tasks, role=role, defaults=local.get('defaults', {}),
+                      profiles=[dict(p, missing=profile_missing(p, local)) for p in local['profiles'].values()],
+                      library=library, connections=connections.settings(self.root), directory=str(self.root),
+                      runs=self.runs.state(summary), setup=self.setup(local), app=self.app,
+                      accounts=accounts.state(self.root), agents_brief=agents.brief(self.root),
+                      usage=usage_summary(data, now().date().isoformat()))
+        try:
+            result['chats'] = chat.brief(self.root)
+        except (ValueError, OSError):
+            result['chats'] = dict(count=0, recent=[], running=0)
+        return result
 
     def record(self, local, data, key):
         record = self.records(local, data).get(key)
         if not record:
             raise ValueError('任务已移出工作台，请刷新。')
         return record
+
+    def chat_image(self, sid, name):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        return chat.image_file(self.root, sid, name)
 
     def attachment(self, key, ident):
         data = self.store.read()
@@ -1256,6 +1265,8 @@ class Workspace:
         if name in ('accounts-state', 'account-save', 'account-usage', 'account-delete', 'account-use',
                     'accounts-autoswitch'):
             return accounts.action(self.root, name, body)
+        if name.startswith('chat-') or name.startswith('agent-login-'):
+            return chat.action(self.root, name, body)
         if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-hours'):
             return self.bug_action(name, body)
         if name == 'skills':

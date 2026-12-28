@@ -97,21 +97,40 @@ def state(root):
             meta[row['agent']] = agents.account_meta(row['agent'])
     items = [_public(row, block, meta) for row in rows]
     groups = []
+    standalone = []
     for agent in AGENT_IDS:
         mine = [item for item in items if item['agent'] == agent]
-        if agent == 'custom' or mine or (meta.get(agent, {}).get('login') in ('in', 'out')):
-            info = meta.get(agent, {})
-            groups.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
-                               login=str(info.get('login') or 'unknown'),
-                               login_account=str(info.get('login_account') or ''),
-                               login_cmd=str(info.get('login_cmd') or ''),
-                               login_hint=str(info.get('login_hint') or ''),
-                               docs=str(info.get('docs') or ''),
-                               active=str(block['active'].get(agent) or ''),
-                               accounts=[item['id'] for item in mine]))
-    return dict(accounts=items, groups=groups, active=block['active'],
+        info = meta.get(agent, {})
+        login = str(info.get('login') or 'unknown')
+        login_account = str(info.get('login_account') or '')
+        if agent != 'custom' and not mine:
+            # An agent that is already signed in on this machine works without binding anything:
+            # it needs no "add account" card or login status here. Only show it as a quiet
+            # "signed in, usable directly" row; agents that are not signed in are left out.
+            if login == 'in':
+                standalone.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
+                                       login_account=login_account))
+            continue
+        groups.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
+                           login=login, login_account=login_account,
+                           login_cmd=str(info.get('login_cmd') or ''),
+                           login_hint=str(info.get('login_hint') or ''),
+                           login_exec=agent in ('codex', 'claude', 'cursor'),
+                           docs=str(info.get('docs') or ''),
+                           active=str(block['active'].get(agent) or ''),
+                           accounts=[item['id'] for item in mine]))
+    return dict(accounts=items, groups=groups, standalone=standalone, active=block['active'],
                 autoSwitch=block['autoSwitch'], agent_ids=list(AGENT_IDS),
                 agent_names=AGENT_NAMES)
+
+
+def secret(root, ident):
+    """Read a stored custom-model API key for an internal caller. Never sent to the browser."""
+    try:
+        from ai_work_tasks.core.workspace_connections import vault
+        return vault().get_password(_keyring_name(ident), '') or ''
+    except Exception:  # noqa: BLE001 - a missing key is a normal state
+        return ''
 
 
 def active_account(root, agent):

@@ -145,6 +145,11 @@ class WorkspaceTests(unittest.TestCase):
         self.ws = Workspace(self.root, Runs())
         self.addCleanup(self.ws.runs.cancel)
         self.role = 'dev'
+        # The tests must not depend on which agents happen to be signed in on the machine running
+        # them: default the login probe to "signed in"; tests about login state patch it themselves.
+        probe = patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('in', ''))
+        probe.start()
+        self.addCleanup(probe.stop)
         self.ws.action('role', {'role': self.role})
         # Most tests exercise the workbench behind the first-run gate. Mark both services as
         # configured through external credential files (no keyring in tests); individual tests that
@@ -1308,6 +1313,214 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         # Deleting the active account moves the active pointer or clears it.
         state = self.call('account-delete', id=custom['id'])
         self.assertNotIn(custom['id'], [a['id'] for a in state['accounts']])
+
+    def test_chat_sessions_run_local_agent_and_resume_the_thread(self):
+        """A chat session runs the signed-in local CLI, stores the reply, and resumes the thread next turn."""
+        from ai_work_tasks.integrations import workspace_chat as chat
+        script = self.root / 'fake-agent.py'
+        script.write_text("""import json, sys
+thread = 'thread-abc-123'
+args = sys.argv[1:]
+assert args[0] == 'exec' and '--json' in args and '--skip-git-repo-check' in args
+first = 'resume' not in args
+if first:
+    assert '--cd' in args and '-m' in args and args[args.index('-m') + 1] == 'gpt-test'
+else:
+    assert 'resume' in args and args[-2] == thread
+prompt = sys.stdin.read()
+assert ('你好' in prompt) if first else ('继续' in prompt)
+print(json.dumps({'type': 'thread.started', 'thread_id': thread}), flush=True)
+print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '收到' if first else '继续'}}), flush=True)
+print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flush=True)
+""", encoding='utf-8')
+        with patch.object(chat, '_exe', return_value=sys.executable), \
+             patch.object(chat, '_codex_models', return_value=[dict(id='gpt-test', name='GPT Test', note='')]), \
+             patch.object(chat, 'build_chat_command', side_effect=lambda ident, session, model, cwd, mode, first, exe='':
+                          [sys.executable, str(script), 'exec', '--json', '--skip-git-repo-check',
+                           *( ['--cd', cwd, '-m', model] if first else ['resume', session.get('thread') or '', '-'] )]):
+            providers = self.call('chat-state')['providers']
+            codex = next(p for p in providers if p['id'] == 'codex')
+            self.assertTrue(codex['usable'])
+            self.assertTrue(any(m['id'] == 'gpt-test' for m in codex['models']))
+            sent = self.call('chat-send', text='你好', agent='codex', model='gpt-test', cwd=str(self.root))
+            sid = sent['session']['id']
+            for _ in range(200):
+                polled = self.call('chat-poll', id=sid)
+                if not polled['pending']:
+                    break
+                time.sleep(0.03)
+            self.assertIsNone(polled['pending'])
+            session = polled['session']
+            self.assertEqual([m['role'] for m in session['messages']], ['user', 'assistant'])
+            self.assertEqual(session['messages'][1]['text'], '收到')
+            self.assertEqual(session['thread'], 'thread-abc-123')
+            self.assertEqual(session['title'], '你好')
+            again = self.call('chat-send', id=sid, text='继续', agent='codex', model='gpt-test')
+            for _ in range(200):
+                polled = self.call('chat-poll', id=sid)
+                if not polled['pending']:
+                    break
+                time.sleep(0.03)
+            self.assertEqual(polled['session']['messages'][-1]['text'], '继续')
+            self.assertEqual(self.call('chat-brief')['count'], 1)
+            # Deleting removes the session and its stored messages.
+            self.call('chat-delete', id=sid)
+            self.assertEqual(self.call('chat-brief')['count'], 0)
+
+    def test_chat_refuses_agents_that_are_not_enabled_or_unknown(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        with self.assertRaisesRegex(ValueError, '支持对话'):
+            self.call('chat-send', text='hi', agent='workbuddy')
+        with self.assertRaisesRegex(ValueError, '请输入消息'):
+            self.call('chat-send', agent='codex')
+        with patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('out', '')):
+            providers = self.call('chat-state')['providers']
+            codex = next(p for p in providers if p['id'] == 'codex')
+            self.assertFalse(codex['usable'])
+            self.assertEqual(codex['state'], 'login')
+            with self.assertRaisesRegex(ValueError, '尚未检测到'):
+                self.call('chat-send', text='hi', agent='codex')
+        # A custom provider with a bound model is usable and passed to the OpenAI-compatible call.
+        with patch('ai_work_tasks.integrations.workspace_accounts._set_secret'):
+            self.call('account-save', agent='custom', label='私有网关', base_url='https://api.example.test/v1',
+                      model='glm-5.4', api_key='sk-secret')
+        providers = self.call('chat-state')['providers']
+        custom = next(p for p in providers if p['id'] == 'custom')
+        self.assertTrue(custom['usable'])
+        self.assertEqual([m['id'] for m in custom['models']], ['glm-5.4'])
+        captured = {}
+
+        class Reply:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n): return json.dumps({'choices': [{'message': {'content': '来自自定义模型'}}]}).encode()
+
+        def fake_urlopen(request, timeout=0):
+            captured['url'] = request.full_url
+            captured['auth'] = request.headers.get('Authorization')
+            captured['body'] = json.loads(request.data.decode())
+            return Reply()
+        with patch('ai_work_tasks.integrations.workspace_chat.urlrequest.urlopen', side_effect=fake_urlopen), \
+             patch('ai_work_tasks.integrations.workspace_chat.accounts.secret', return_value='sk-secret'):
+            sent = self.call('chat-send', text='自定义你好', agent='custom', cwd=str(self.root))
+            sid = sent['session']['id']
+            for _ in range(200):
+                polled = self.call('chat-poll', id=sid)
+                if not polled['pending']:
+                    break
+                time.sleep(0.03)
+        self.assertEqual(polled['session']['messages'][-1]['text'], '来自自定义模型')
+        self.assertEqual(captured['url'], 'https://api.example.test/v1/chat/completions')
+        self.assertEqual(captured['auth'], 'Bearer sk-secret')
+        self.assertEqual(captured['body']['model'], 'glm-5.4')
+        self.assertEqual(captured['body']['messages'][-1], {'role': 'user', 'content': '自定义你好'})
+
+    def test_accounts_page_hides_signed_in_agents_without_binding(self):
+        """A signed-in agent works without binding: no add-account card, shown as a quiet row instead."""
+        state = self.call('accounts-state')
+        self.assertEqual(state['accounts'], [])
+        self.assertEqual([g['id'] for g in state['groups']], ['custom'])
+        self.assertEqual({s['id'] for s in state['standalone']}, {'codex', 'claude', 'cursor', 'dsh', 'codebuddy', 'workbuddy'})
+        self.assertNotIn('codex', {g['id'] for g in state['groups']})
+        # Binding one account moves that agent into the grouped list; others stay unbound and hidden.
+        state = self.call('account-save', agent='codex', label='工作账号', email='me@example.test')
+        self.assertEqual([g['id'] for g in state['groups']], ['codex', 'custom'])
+        self.assertEqual(state['groups'][0]['accounts'], [state['accounts'][0]['id']])
+        self.assertNotIn('codex', {s['id'] for s in state['standalone']})
+        # Signed-out agents are never shown as groups or rows.
+        with patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('out', '')):
+            state = self.call('accounts-state')
+        self.assertEqual([g['id'] for g in state['groups']], ['codex', 'custom'])
+        self.assertEqual(state['standalone'], [])
+
+    def test_agent_login_runs_command_and_streams_output(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        script = self.root / 'fake-login.py'
+        script.write_text("""import sys, time
+print('Starting local login server on http://localhost:1455.', flush=True)
+print('If your browser did not open, navigate to this URL to authenticate:', flush=True)
+print('https://auth.example.test/oauth/authorize?state=abc', flush=True)
+time.sleep(0.05)
+""", encoding='utf-8')
+        opened = []
+        with patch.object(chat, 'LOGIN_COMMANDS', {'codex': ['codex', str(script)]}), \
+             patch.object(chat, '_exe', return_value=sys.executable), \
+             patch('ai_work_tasks.integrations.workspace_chat.webbrowser.open', side_effect=lambda url: opened.append(url)), \
+             patch('ai_work_tasks.integrations.workspace_chat.agents._login', return_value=('in', 'me@example.test')):
+            started = self.call('agent-login-start', id='codex')
+            self.assertTrue(started['supported'])
+            self.assertEqual(started['state'], 'running')
+            for _ in range(200):
+                current = self.call('agent-login-state', id='codex')
+                if current['state'] != 'running':
+                    break
+                time.sleep(0.03)
+            self.assertEqual(current['state'], 'done')
+            self.assertEqual(current['url'], 'https://auth.example.test/oauth/authorize?state=abc')
+            self.assertEqual(opened, ['https://auth.example.test/oauth/authorize?state=abc'])
+            self.assertIn('Starting local login server on http://localhost:1455.', '\n'.join(current['output']))
+            self.assertEqual(current['login'], 'in')
+        # Agents without a CLI login command are explained, not executed.
+        state = self.call('agent-login-state', id='dsh')
+        self.assertFalse(state['supported'])
+        self.assertIn('DEEPSEEK_API_KEY', state['hint'])
+        with self.assertRaisesRegex(ValueError, '未知的外部智能体'):
+            self.call('agent-login-start', id='nope')
+
+    def test_agent_login_accepts_pasted_code_and_cancels(self):
+        """Login console: a waiting prompt asks for the code, pasting it reaches the process, cancel stops it."""
+        from ai_work_tasks.integrations import workspace_chat as chat
+        script = self.root / 'fake-code-login.py'
+        script.write_text("""import sys, time
+print('Paste code here if prompted >', flush=True)
+line = sys.stdin.readline().strip()
+if line == 'auth-code-123':
+    print('Successfully logged in as demo@example.com', flush=True)
+    sys.exit(0)
+time.sleep(5)
+sys.exit(1)
+""", encoding='utf-8')
+        with patch.object(chat, 'LOGIN_COMMANDS', {'codex': ['codex', str(script)]}), \
+             patch.object(chat, '_exe', return_value=sys.executable), \
+             patch('ai_work_tasks.integrations.workspace_chat.agents._login', return_value=('in', 'demo@example.com')):
+            started = self.call('agent-login-start', id='codex')
+            self.assertEqual(started['state'], 'running')
+            for _ in range(200):
+                current = self.call('agent-login-state', id='codex')
+                if current['needs_input']:
+                    break
+                time.sleep(0.03)
+            self.assertTrue(current['needs_input'])
+            with self.assertRaisesRegex(ValueError, '请输入授权码'):
+                self.call('agent-login-input', id='codex', text='  ')
+            after = self.call('agent-login-input', id='codex', text='auth-code-123')
+            self.assertFalse(after['needs_input'])
+            self.assertIn('[已提交授权码]', after['output'])
+            for _ in range(200):
+                current = self.call('agent-login-state', id='codex')
+                if current['state'] != 'running':
+                    break
+                time.sleep(0.03)
+            self.assertEqual(current['state'], 'done')
+            self.assertIn('Successfully logged in as demo@example.com', '\n'.join(current['output']))
+        # Cancelling a running login command ends it as stopped instead of done.
+        sleeper = self.root / 'fake-slow-login.py'
+        sleeper.write_text("import time\nprint('waiting', flush=True)\ntime.sleep(30)\n", encoding='utf-8')
+        with patch.object(chat, 'LOGIN_COMMANDS', {'codex': ['codex', str(sleeper)]}), \
+             patch.object(chat, '_exe', return_value=sys.executable), \
+             patch('ai_work_tasks.integrations.workspace_chat.agents._login', return_value=('out', '')):
+            self.call('agent-login-start', id='codex')
+            time.sleep(0.2)
+            stopped = self.call('agent-login-stop', id='codex')
+            for _ in range(200):
+                current = self.call('agent-login-state', id='codex')
+                if current['state'] != 'running':
+                    break
+                time.sleep(0.03)
+            self.assertEqual(current['state'], 'stopped')
+            self.assertTrue(stopped['supported'])
+            with self.assertRaisesRegex(ValueError, '登录流程未在运行'):
+                self.call('agent-login-input', id='codex', text='late')
 
     def test_bug_page_reads_binds_and_resolves_with_hours(self):
         """Bug page: list assigned Bugs, bind to a 修 Bug task, resolve and log hours in one path."""

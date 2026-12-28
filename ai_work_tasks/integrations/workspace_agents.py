@@ -31,8 +31,8 @@ AGENTS = (
     dict(id='claude', name='Claude Code', commands=('claude',), apps=(), tools=(),
          hint='Anthropic 的命令行编程助手', package='@anthropic-ai/claude-code',
          install='npm install -g @anthropic-ai/claude-code@latest',
-         login_cmd='claude',
-         login_hint='在终端运行 claude，输入 /login 后按提示登录 Anthropic 账号。',
+         login_cmd='claude auth login',
+         login_hint='在终端运行 claude auth login，或在 claude 里输入 /login 后按提示登录 Anthropic 账号。',
          docs='https://docs.anthropic.com/en/docs/claude-code'),
     dict(id='cursor', name='Cursor', commands=('cursor-agent', 'agent', 'cursor'), apps=('Cursor',),
          tools=('cursor',), hint='Cursor 编辑器与 cursor-agent', package='',
@@ -273,6 +273,14 @@ def brief(root):
         if on and isinstance(cached, dict) and cached.get('outdated'):
             count += 1
     return {'installed': installed, 'enabled': enabled, 'updates': count}
+
+
+def refresh_login(ident):
+    """Re-read one agent's login state (and account label) after a login flow finishes."""
+    spec = BY_ID.get(str(ident))
+    if not spec:
+        return 'unknown', ''
+    return _login(spec)
 
 
 def account_meta(ident, home=None):

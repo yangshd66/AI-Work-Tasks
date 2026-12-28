@@ -101,6 +101,10 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
                 return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))
+            if url.path == '/api/workspace/chat-image':
+                query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
+                path, mime = self.server.workspace.chat_image(query.get('sid', ''), query.get('name', ''))
+                return self.send(200, path.read_bytes(), mime)
             if url.path == '/api/workspace/attachment':
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path = self.server.workspace.attachment(query.get('key', ''), query.get('id', ''))
@@ -139,7 +143,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, result)
             if url.path == '/api/work-tasks/attachment-upload' and 0 < length <= MAX_UPLOAD:
                 return work_tasks.handle_upload(self, self.server.root, parse_qs(url.query), length)
-            if not 0 < length <= 2_000_000 or url.path == '/api/work-tasks/attachment-upload':
+            cap = 12_000_000 if url.path == '/api/workspace/chat-send' else 2_000_000
+            if not 0 < length <= cap or url.path == '/api/work-tasks/attachment-upload':
                 raise ValueError('内容过长或为空。')
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
