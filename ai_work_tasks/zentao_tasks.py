@@ -235,9 +235,124 @@ class ZenTao:
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
             project_id=str(project.get('id') or ''),
+            # Raw type (devel / test / design ...) so the admin flow can place the task in a lane.
+            type=str(task.get('type') or ''),
             description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
         )
         return result
+
+    # ---- product tree -------------------------------------------------------------
+    # The hierarchy the admin console walks: product → execution (ZenTao calls a project iteration an
+    # "execution"; the browse page lists them under ``projects`` on older builds) → task. Each list is
+    # read through the same .json views the task reader uses, so one login covers everything.
+    PRODUCT_STATES = {'normal': '正常', 'closed': '已关闭'}
+
+    @staticmethod
+    def _rows(block):
+        """ZenTao lists are dicts keyed by id on most builds and plain lists on a few; accept both."""
+        if isinstance(block, dict):
+            return [v for v in block.values() if isinstance(v, dict)]
+        return [v for v in (block or []) if isinstance(v, dict)]
+
+    def products(self):
+        """Every product the account can see: id, name, status and the executions under it."""
+        data = self.view('/product-all.json')
+        found = []
+        for row in self._rows(data.get('products') or data.get('productStats')):
+            ident = str(row.get('id') or '')
+            name = row.get('name') or ''
+            if not ident.isdigit() or not name or str(row.get('deleted')) == '1':
+                continue
+            found.append({'id': ident, 'name': plain_text(name)[:200],
+                          'status': self.PRODUCT_STATES.get(str(row.get('status')), str(row.get('status') or '')),
+                          'raw_status': str(row.get('status') or ''),
+                          'url': f'{self.base}/product-browse-{ident}.html'})
+        if not found and not (data.get('products') or data.get('productStats')):
+            raise ZenTaoError('禅道产品列表格式已变化。')
+        found.sort(key=lambda p: (p['raw_status'] == 'closed', p['name']))
+        return found
+
+    def executions(self, product):
+        """Executions (iterations / projects) of one product, with task and hour counters."""
+        data = self.view(f'/product-browse-{product}.json')
+        product_block = data.get('product') if isinstance(data.get('product'), dict) else {}
+        returned = str(data.get('productID') or product_block.get('id') or '')
+        if returned and returned != str(product):
+            raise ZenTaoError(f'禅道没有返回产品 #{product} 的项目列表。')
+        blocks = data.get('executions')
+        modern = blocks is not None
+        blocks = blocks or data.get('projects') or {}
+        found = []
+        for row in self._rows(blocks):
+            ident = str(row.get('id') or '')
+            if not ident.isdigit() or str(row.get('deleted')) == '1':
+                continue
+            # Counters live either on the row (projectStats style) or in a sibling stats block.
+            stats = (data.get('projectStats') or data.get('executionStats') or {})
+            stat = stats.get(ident, {}) if isinstance(stats, dict) else {}
+            found.append({
+                'id': ident, 'name': plain_text(row.get('name') or '')[:200],
+                'status': str(row.get('status') or ''), 'begin': str(row.get('begin') or '')[:10],
+                'end': str(row.get('end') or '')[:10],
+                'tasks': self._number(stat.get('taskCount') if stat else row.get('taskCount')) or 0,
+                'done': self._number(stat.get('doneTaskCount') if stat else row.get('doneTaskCount')) or 0,
+                'hours': self._number(stat.get('totalConsumed') if stat else row.get('consumed')) or 0,
+                'url': (f'{self.base}/execution-task-{ident}.html' if modern
+                        else f'{self.base}/project-task-{ident}.html'),
+                'project_style': not modern,
+            })
+        found.sort(key=lambda e: (e['end'] or '9999', e['name']))
+        return found
+
+    def execution_tasks(self, execution, *, project_style=None):
+        """Open + closed tasks of one execution, reduced to the fields the flow view paints.
+
+        ZenTao 15+ lists them under /execution-task-…; older builds under /project-task-…. The
+        first page decides which one the site serves unless ``project_style`` says so.
+        """
+        found = []
+        style = project_style
+        for page in range(1, 21):
+            path = (f'/project-task-{execution}' if style else f'/execution-task-{execution}') + f'-0-100-{page}.json'
+            try:
+                data = self.view(path)
+            except ZenTaoError:
+                if style is None and page == 1:
+                    style, path = True, f'/project-task-{execution}-0-100-{page}.json'
+                    data = self.view(path)
+                else:
+                    raise
+            style = bool(style)
+            rows = data.get('tasks')
+            if not isinstance(rows, (dict, list)):
+                # Older builds expose the list under projectTask / executionTask.
+                rows = data.get('projectTask') or data.get('executionTask') or {}
+            users = data.get('users') or {}
+            project = data.get('project') or data.get('execution') or {'id': execution}
+            for task in self._rows(rows):
+                if str(task.get('deleted')) == '1':
+                    continue
+                found.append(self.task_fields(task, users, project))
+            pager = data.get('pager') or {}
+            try:
+                pages = int(pager.get('pageTotal') or 1)
+            except (TypeError, ValueError):
+                pages = 1
+            if page >= pages:
+                break
+        return found
+
+    def stories(self, product):
+        """Stories of a product: id, title, status. Used to bind a task to its requirement."""
+        data = self.view(f'/product-story-{product}.json')
+        found = []
+        for row in self._rows(data.get('stories') or data.get('productStories')):
+            ident = str(row.get('id') or '')
+            if not ident.isdigit() or str(row.get('deleted')) == '1':
+                continue
+            found.append({'id': ident, 'title': plain_text(row.get('title') or '')[:200],
+                          'status': str(row.get('status') or ''), 'url': f'{self.base}/story-view-{ident}.html'})
+        return found
 
     def details(self, key):
         data = self.view(f'/task-view-{key}.json')

@@ -1068,7 +1068,7 @@ class TaskStore:
             # ``hours_gap`` stays relative to the 8h reference for the page's hint; supplementing itself
             # may continue up to the ceiling (see daily_gap's default).
             gap = daily_gap(day, logs, self.draft(week, day)['rows'], target=DAILY_TARGET) / 100
-            warnings = [] if tasks else ['本周还没有任务，请先导入禅道任务。']
+            warnings = [] if tasks else ['本周还没有可记工时的任务，请先在「我的任务」里同步禅道任务。']
             return dict(self.state(day_id, data), warnings=warnings, supplemented=extra, hours_gap=gap,
                         ceiling=ceiling)
 

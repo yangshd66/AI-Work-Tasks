@@ -319,7 +319,7 @@ def latest_delivery(api, project, version, day, *, gitlab, author, suffixes=('de
 def generation_blockers(tasks):
     active = [task for task in tasks if task['active']]
     if not active:
-        return ['本周还没有任务，请先导入禅道任务。']
+        return ['本周还没有可记工时的任务，请先在「我的任务」里同步禅道任务。']
     missing = [f'#{task["id"]}' for task in active
                if task.get('status', '') not in ('done', 'closed', 'cancel') and not has_code_source(task)]
     return ['读取代码前，请为以下任务设置本地项目目录，或关联 GitLab 仓库：' + '、'.join(missing)] if missing else []
