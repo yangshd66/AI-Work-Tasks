@@ -47,6 +47,10 @@ export interface AccountRow {
   live: LiveUsage | null
   note: string
   virtual?: boolean
+  /** Which account the tool itself is signed in as ('' when signed out / unknown). */
+  identity?: string
+  /** Whether this row is the account the tool is signed in as: true / false / null = cannot verify. */
+  identity_match?: boolean | null
   [key: string]: unknown
 }
 

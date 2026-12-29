@@ -11,8 +11,10 @@ Usage percentages come from two places: a **live reading** from the vendor's usa
 number the user entered by hand for tools that publish nothing. This module never invents a quota.
 """
 import re
+import threading
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
@@ -24,6 +26,7 @@ from ai_work_tasks.integrations import workspace_usage
 AGENT_IDS = tuple(item['id'] for item in agents.AGENTS) + ('custom',)
 AGENT_NAMES = {**{item['id']: item['name'] for item in agents.AGENTS}, 'custom': '自定义模型'}
 CUSTOM_FIELDS = ('base_url', 'api_key', 'model')
+_PRIMED = False  # whether the startup usage refresh has been scheduled in this process
 
 
 def _store(root):
@@ -77,6 +80,26 @@ def _live_for(agent, row_email, current):
     return workspace_usage.cached(agent, current)
 
 
+# Accounts of these tools are switched by the tool's own ``login`` command (it rewrites the
+# credential file); nothing here can sign a different account in on its behalf.
+CLI_LOGIN_AGENTS = ('codex', 'claude', 'cursor')
+
+
+def identity_match(agent, row_email, current):
+    """Whether a bound row names the account the tool is signed in as right now.
+
+    ``True`` only when both sides are known and equal. ``False`` when the row names another
+    account. ``None`` when it cannot be verified: the tool is signed out, the row carries no
+    e-mail, or the tool publishes no stable identity (DeepSeek Harness, CodeBuddy).
+    """
+    if agent == 'custom':
+        return True
+    row_email = str(row_email or '').strip().lower()
+    if not row_email or not current:
+        return None
+    return row_email == str(current).strip().lower()
+
+
 def _public(row, block, meta):
     ident = row['id']
     agent = row.get('agent', 'custom')
@@ -87,7 +110,10 @@ def _public(row, block, meta):
         percent = None
     else:
         percent = max(0, min(100, int(round(percent))))
-    live = _live_for(agent, str(row.get('email') or '').strip().lower(), meta.get('_identity', {}).get(agent, ''))
+    current = meta.get('_identity', {}).get(agent, '')
+    email = str(row.get('email') or '').strip().lower()
+    live = _live_for(agent, email, current)
+    matched = identity_match(agent, email, current)
     return dict(id=ident, agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
                 label=str(row.get('label') or ''),
                 email=str(row.get('email') or ''), plan=str(row.get('plan') or ''),
@@ -99,6 +125,8 @@ def _public(row, block, meta):
                 usage=dict(percent=percent, reset_at=str(usage.get('reset_at') or ''),
                            updated_at=str(usage.get('updated_at') or '')),
                 live=live,
+                # Which account the tool itself is signed in as, and whether this row is it.
+                identity=str(current or ''), identity_match=matched,
                 note=('本机工具登录' if agent != 'custom' else 'API Key 存于系统凭据库'))
 
 
@@ -322,10 +350,30 @@ def remove(root, ident):
 
 
 def use(root, ident):
+    """Make a bound row the account the workbench uses for its tool.
+
+    For a tool whose sign-in lives in its own credential file (Codex, Claude Code, Cursor),
+    「设为当前」only records a preference: the CLI keeps answering as whoever is signed in
+    on this machine. To avoid a pretend switch, the row must be the account the tool is
+    actually signed in as; anything else is refused with the way to really change accounts
+    (the tool's own login command), and custom providers switch freely.
+    """
     cfg, block = _store(root)
     row = next((r for r in block['items'] if r['id'] == ident), None)
     if not row:
         raise ValueError('账号不存在，请刷新。')
+    agent = row.get('agent', 'custom')
+    if agent != 'custom':
+        info = agents.account_meta(agent)
+        current = workspace_usage.identity(agent) if info.get('login') == 'in' else ''
+        matched = identity_match(agent, row.get('email'), current)
+        if matched is not True:
+            name = AGENT_NAMES.get(agent, agent)
+            if matched is None:
+                raise ValueError(f'无法确认 {name} 当前登录的是哪个账号，不能切换。请先用「重新登录」登录要使用的账号，'
+                                 '并在此账号里填写与之一致的邮箱。')
+            raise ValueError(f'{name} 当前登录的是「{current}」，本程序不能代替工具切换登录身份。'
+                             f'请先用「重新登录」登录「{row.get("email")}」，再设为当前。')
     block['active'][row['agent']] = ident
     _save(root, cfg, block)
 
@@ -338,8 +386,41 @@ def set_auto_switch(root, value):
     _save(root, cfg, block)
 
 
+def prime(root):
+    """Refresh the usage of every tool that is signed in right now (application start).
+
+    Reads the vendor once per tool for the account actually signed in; signed-out tools are
+    skipped, not probed. Never raises: the next page load shows whatever was cached.
+    """
+    for agent in workspace_usage.READERS:
+        try:
+            if agents.account_meta(agent).get('login') != 'in':
+                continue
+            workspace_usage.reading(agent, workspace_usage.identity(agent), force=True)
+        except Exception:  # noqa: BLE001 - a startup probe must never break the app
+            continue
+
+
+def start_prime(root):
+    """Run ``prime`` in the background once per process; repeated calls are cheap no-ops."""
+    global _PRIMED
+    if _PRIMED:
+        return
+    _PRIMED = True
+
+    def run():
+        prime(Path(root))
+
+    threading.Thread(target=run, name='accounts-prime', daemon=True).start()
+
+
 def action(root, name, body):
     if name == 'accounts-state':
+        return state(root)
+    if name == 'accounts-prime':
+        # The front end asks for this once after the page loads; the vendor readings then
+        # fill in without waiting for a visit to Settings → 账号.
+        start_prime(root)
         return state(root)
     if name == 'account-save':
         save(root, body)

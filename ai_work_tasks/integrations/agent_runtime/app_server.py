@@ -160,6 +160,20 @@ class AppServerClient:
                     raise self._error
             return None
 
+    def alive(self):
+        """Whether the transport is still usable (process running, no protocol failure)."""
+        with self._lock:
+            if self._error:
+                return False
+        return self.proc.poll() is None
+
+    def respond(self, ident, result):
+        """Answer a server-initiated request (approval / question) by its raw id."""
+        if result is None:
+            self.notify('serverRequest/cancelled', {'requestId': ident})
+            return
+        self._send({'id': ident, 'result': result})
+
     def close(self):
         self._fail(AppServerError('智能体服务已关闭。'))
         try:

@@ -26,13 +26,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 from ai_work_tasks.runtime import atomic, disk_lock, json_text, now
-from ai_work_tasks.integrations import workspace_agents as agents, workspace_accounts as accounts
+from ai_work_tasks.integrations import workspace_agents as agents, workspace_accounts as accounts, workspace_usage as usage_readings
 from ai_work_tasks.integrations.agent_runtime.commands import build_chat_command
 from ai_work_tasks.integrations.agent_runtime.protocols import PROVIDER_NAMES, valid_thread as _valid_thread
 from ai_work_tasks.integrations.agent_runtime.events import (
     PARSERS, parse_line as _parse_line, codex_event as _codex_event,
     cursor_event as _cursor_event, stream_event as _stream_event, dsh_event as _dsh_event,
 )
+from ai_work_tasks.integrations.agent_runtime import session as app_server_session
+from ai_work_tasks.integrations.agent_runtime.app_server import AppServerError
 
 MAX_SESSIONS = 80
 MAX_MESSAGES = 400
@@ -65,6 +67,76 @@ _WARMED = {}        # agent id -> timestamp of the last warm-up run (in memory o
 COLD_START_HINT = {'cursor': 'Cursor 命令行每次都要重新启动（约半分钟），模型本身的回答只需数秒；'
                             'Cursor 编辑器不慢是因为它是常驻进程。'}
 WARM_TTL = 600
+# Codex turns run on a resident ``codex app-server`` process (thread reuse, streamed deltas)
+# when this is on; any failure before the turn is handed over falls back to one-shot
+# ``codex exec``. Off → always the CLI path. Tests set this explicitly.
+APP_SERVER_ENABLED = True
+
+
+def _run_app_server(root, job, session, cwd, exe):
+    """Run one Codex turn on the resident app-server. Returns (state, error, usage, timing).
+
+    Raises ``TurnNotStarted`` when the turn never reached the server (process failed to
+    start, initialize, open a thread or accept turn/start) so the caller can fall back to
+    ``codex exec`` without running the prompt twice. Once ``turn/start`` was accepted the
+    outcome is final: a dropped connection is reported, never re-run.
+    """
+    ident = 'codex'
+    # Isolation key: the account the CLI is really signed in as (not the row the user bound)
+    # plus the bound row id and the working directory. A different identity or workspace
+    # gets a different process, so a thread is never resumed under the wrong account.
+    try:
+        identity = usage_readings.identity(ident) or ''
+    except Exception:  # noqa: BLE001 - identity is a hint for isolation, never a hard failure
+        identity = ''
+    key_identity = f'{identity}|{session.get("account") or ""}'
+    timing = dict(startup_ms=0, first_token_ms=0, turn_ms=0)
+    began = time.monotonic()
+    try:
+        client, fresh_process = app_server_session.POOL.acquire(exe, cwd, _env(), key_identity)
+    except (AppServerError, OSError, subprocess.SubprocessError) as error:
+        raise app_server_session.TurnNotStarted(str(error) or '智能体常驻进程启动失败。') from error
+    sess = app_server_session.AppServerSession(
+        client, identity=key_identity, cwd=cwd, thread=session.get('thread') or '',
+        model=job.get('_model') or '', mode=session.get('mode') or 'agent',
+        fresh=not job.get('_first_done'))
+    try:
+        sess.open_thread()
+        timing['startup_ms'] = int((time.monotonic() - began) * 1000)
+        job['_phase'] = 'thinking'
+        job['_phase_hint'] = ''
+        sess.start(job.pop('_prompt'))
+    except (AppServerError, OSError, subprocess.SubprocessError, ValueError) as error:
+        # Nothing has been handed to the model yet: safe to fall back.
+        app_server_session.POOL.invalidate(key_identity, cwd)
+        raise app_server_session.TurnNotStarted(str(error) or '智能体未能开始回合。') from error
+    job['_runtime'] = 'app-server'
+    job['_session'] = sess
+    job['_thread'] = sess.thread_id
+
+    def mirror(text, phase_error):
+        if text is not None:
+            job['text'] = text
+        if phase_error:
+            job['_err'] = job.get('_err') or phase_error[:2000]
+
+    try:
+        state = sess.pump(mirror, TURN_TIMEOUT, is_cancelled=lambda: bool(job.get('_cancel')))
+    except AppServerError as error:
+        app_server_session.POOL.invalidate(key_identity, cwd)
+        return 'error', str(error) or '智能体连接中断。', {}, dict(sess.timing)
+    finally:
+        job.pop('_session', None)
+    text = sess.text
+    if text:
+        job['text'] = text
+    if sess.thread_id:
+        job['_thread'] = sess.thread_id
+    if state == 'stopped':
+        return 'stopped', '已停止。', sess.usage, dict(sess.timing)
+    if state == 'error':
+        return 'error', sess.error or job.get('_err') or '智能体回合执行失败。', sess.usage, dict(sess.timing)
+    return 'finished', '', sess.usage, dict(sess.timing)
 
 
 def _store_path(root):
@@ -115,7 +187,8 @@ def _public_job(job):
     return dict(id=job.get('id') or '', state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
                 started=job.get('started') or '', agent=job.get('agent') or '', model=job.get('model') or '',
                 usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0,
-                phase=job.get('_phase') or '', phase_hint=job.get('_phase_hint') or '')
+                phase=job.get('_phase') or '', phase_hint=job.get('_phase_hint') or '',
+                runtime=job.get('_runtime') or '', fallback=job.get('_fallback') or '')
 
 
 def _warm(ident):
@@ -519,6 +592,7 @@ def _run_custom(root, job, session, text):
 
 def _run(root, sid, job, session):
     state, error, usage = 'finished', '', {}
+    timing = {}
     started = time.monotonic()
     proc, threads = None, []
     early_terminal = False
@@ -529,88 +603,103 @@ def _run(root, sid, job, session):
         else:
             exe = _exe(job['agent'])
             cwd = session.get('cwd') or str(root)
-            args = build_chat_command(job['agent'], session, job.get('_model') or '', cwd,
-                                      session.get('mode') or 'agent', not job.get('_first_done'), exe=exe)
-            # Phase 1: the CLI itself is still starting (slow for Node launchers like cursor-agent).
-            job['_phase'] = 'starting'
-            job['_phase_hint'] = COLD_START_HINT.get(job['agent'], '')
-            job['_phase_at'] = started
-            proc = subprocess.Popen(args, cwd=cwd if Path(cwd).is_dir() else str(root), stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
-                                    start_new_session=os.name != 'nt', text=True, encoding='utf-8',
-                                    errors='replace', bufsize=1)
-            job['_process'] = proc
-            parser = PARSERS[job['agent']]
-            stderr_lines = []
-
-            def feed():
+            cwd = cwd if Path(cwd).is_dir() else str(root)
+            runtime = 'cli'
+            if job['agent'] == 'codex' and APP_SERVER_ENABLED:
+                # Resident app-server first. Only a failure *before* the turn was handed over
+                # falls back to the one-shot CLI, so the same prompt never runs twice.
+                job['_phase'] = 'starting'
+                job['_phase_hint'] = ''
+                job['_phase_at'] = started
                 try:
-                    proc.stdin.write(job.pop('_prompt'))
-                    proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
+                    state, error, usage, timing = _run_app_server(root, job, session, cwd, exe)
+                    runtime = 'app-server'
+                except app_server_session.TurnNotStarted as fallback:
+                    job['_fallback'] = str(fallback)[:200]
+                    runtime = 'cli'
+            if runtime == 'cli':
+                args = build_chat_command(job['agent'], session, job.get('_model') or '', cwd,
+                                          session.get('mode') or 'agent', not job.get('_first_done'), exe=exe)
+                # Phase 1: the CLI itself is still starting (slow for Node launchers like cursor-agent).
+                job['_phase'] = 'starting'
+                job['_phase_hint'] = COLD_START_HINT.get(job['agent'], '')
+                job['_phase_at'] = started
+                proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
+                                        start_new_session=os.name != 'nt', text=True, encoding='utf-8',
+                                        errors='replace', bufsize=1)
+                job['_process'] = proc
+                parser = PARSERS[job['agent']]
+                stderr_lines = []
 
-            def drain_err():
-                for line in proc.stderr:
-                    if len(stderr_lines) < 60:
-                        stderr_lines.append(line.rstrip())
-                    elif stderr_lines:
-                        stderr_lines[-1] = line.rstrip()
+                def feed():
+                    try:
+                        proc.stdin.write(job.pop('_prompt'))
+                        proc.stdin.close()
+                    except (OSError, ValueError):
+                        pass
 
-            terminal_event = threading.Event()
+                def drain_err():
+                    for line in proc.stderr:
+                        if len(stderr_lines) < 60:
+                            stderr_lines.append(line.rstrip())
+                        elif stderr_lines:
+                            stderr_lines[-1] = line.rstrip()
 
-            def read_out():
-                for line in proc.stdout:
-                    _parse_line(job, parser, line)
+                terminal_event = threading.Event()
+
+                def read_out():
+                    for line in proc.stdout:
+                        _parse_line(job, parser, line)
+                        if job.get('_terminal'):
+                            terminal_event.set()
+
+                threads = [threading.Thread(target=feed, daemon=True),
+                           threading.Thread(target=read_out, daemon=True),
+                           threading.Thread(target=drain_err, daemon=True)]
+                for thread in threads:
+                    thread.start()
+                deadline = started + TURN_TIMEOUT
+                timed_out = False
+                while True:
+                    if job.get('_cancel'):
+                        _stop_process(proc)
+                        break
                     if job.get('_terminal'):
-                        terminal_event.set()
-
-            threads = [threading.Thread(target=feed, daemon=True),
-                       threading.Thread(target=read_out, daemon=True),
-                       threading.Thread(target=drain_err, daemon=True)]
-            for thread in threads:
-                thread.start()
-            deadline = started + TURN_TIMEOUT
-            timed_out = False
-            while True:
+                        # A Codex turn has finished even if its process is still
+                        # shutting down MCP servers. Persist now, reap afterwards.
+                        early_terminal = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        _stop_process(proc)
+                        break
+                    # Phase 2: the CLI is up (init / session / first delta seen) but no text yet.
+                    if job.get('_phase') == 'starting' and (job.get('_thread') or job.get('_stream')
+                                                            or (job.get('text') or '').strip()):
+                        job['_phase'] = 'thinking'
+                        job['_phase_hint'] = ''
+                    terminal_event.wait(timeout=0.15)
+                if not early_terminal:
+                    proc.wait()
+                    for thread in threads[1:]:
+                        thread.join(timeout=2)
+                code = proc.returncode or 0
                 if job.get('_cancel'):
-                    _stop_process(proc)
-                    break
-                if job.get('_terminal'):
-                    # A Codex turn has finished even if its process is still
-                    # shutting down MCP servers. Persist now, reap afterwards.
-                    early_terminal = True
-                    break
-                if proc.poll() is not None:
-                    break
-                if time.monotonic() > deadline:
-                    timed_out = True
-                    _stop_process(proc)
-                    break
-                # Phase 2: the CLI is up (init / session / first delta seen) but no text yet.
-                if job.get('_phase') == 'starting' and (job.get('_thread') or job.get('_stream')
-                                                        or (job.get('text') or '').strip()):
-                    job['_phase'] = 'thinking'
-                    job['_phase_hint'] = ''
-                terminal_event.wait(timeout=0.15)
-            if not early_terminal:
-                proc.wait()
-                for thread in threads[1:]:
-                    thread.join(timeout=2)
-            code = proc.returncode or 0
-            if job.get('_cancel'):
-                state = 'stopped'
-                error = '已停止。'
-            elif timed_out:
-                state, error = 'error', '超过 15 分钟仍未结束，已停止。'
-            elif job.get('_err'):
-                state, error = 'error', job['_err']
-            elif code != 0 and not job.get('_terminal'):
-                tail = ' '.join(x for x in stderr_lines if x.strip())[-400:].strip()
-                state, error = 'error', tail or _exit_error(job['agent'], code)
-            elif not (job.get('text') or '').strip():
-                state, error = 'error', '工具没有返回文本内容。'
-            usage = job.get('usage') or {}
+                    state = 'stopped'
+                    error = '已停止。'
+                elif timed_out:
+                    state, error = 'error', '超过 15 分钟仍未结束，已停止。'
+                elif job.get('_err'):
+                    state, error = 'error', job['_err']
+                elif code != 0 and not job.get('_terminal'):
+                    tail = ' '.join(x for x in stderr_lines if x.strip())[-400:].strip()
+                    state, error = 'error', tail or _exit_error(job['agent'], code)
+                elif not (job.get('text') or '').strip():
+                    state, error = 'error', '工具没有返回文本内容。'
+                usage = job.get('usage') or {}
             _warm(job['agent'])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         state, error = 'error', str(exc) or '运行失败，请检查工具安装、登录状态与模型设置。'
@@ -638,6 +727,13 @@ def _run(root, sid, job, session):
                     message['stopped'] = True
                 if usage:
                     message['usage'] = usage
+                # How the turn ran: resident app-server (with its phase timings) or the CLI
+                # fallback, so the UI can show startup / first-token / turn cost and why.
+                message['runtime'] = job.get('_runtime') or ('cli' if proc is not None else '')
+                if timing:
+                    message['timing'] = dict(timing, total_ms=duration)
+                if job.get('_fallback'):
+                    message['fallback'] = job['_fallback']
                 session.setdefault('messages', []).append(message)
                 del session['messages'][:-MAX_MESSAGES]
                 session['updated'] = now().isoformat(timespec='seconds')
@@ -789,10 +885,15 @@ def stop(root, sid):
         if job and job.get('state') == 'running' and not job.get('_terminal'):
             job['_cancel'] = True
             process = job.get('_process')
+            live = job.get('_session')
         else:
-            process = None
+            process = live = None
     if job and job.get('state') == 'running':
-        if process is not None:
+        if live is not None:
+            # A resident app-server turn is interrupted in place; its process stays for the
+            # next turn and the pump returns once the server confirms the turn ended.
+            live.cancel()
+        elif process is not None:
             _stop_process(process)
         # Give the runner a moment to persist the partial reply.
         for _ in range(40):
@@ -838,6 +939,8 @@ def remove(root, sid):
         job = _JOBS.get(str(sid or ''))
         if job and job.get('state') == 'running':
             job['_cancel'] = True
+            if job.get('_session') is not None:
+                job['_session'].cancel()
             _stop_process(job.get('_process'))
         sessions = _read(root)
         session = _find(sessions, sid)

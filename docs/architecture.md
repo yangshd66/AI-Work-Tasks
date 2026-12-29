@@ -47,7 +47,8 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 - 新前端工程已接入旧工作台：类型契约、统一 API 客户端、基础组件（按钮 / 图标 / 加载态）与「工作归类」功能的 selectors / store 已就位，构建产物 `aiw-frontend.js` 随旧壳层加载并经桌面自检验证。原试点页「禅道工作」已移除，其归类能力改为通过 `project-sync` 整合进项目树（产品 → 主项目，项目 / 执行 → 节点），不再单独展示；旧壳层继续负责导航与渲染，后续页面按功能逐个迁入 Vue。
 - 工作归类拆成纯领域规则与应用用例：`domain/work_index.py` 负责归组与「镜像到项目树」的合并规则（按远端编号去重、不改写本地配置），`application/work_index.py` 负责只读读取与身份校验，`workbench/workspace.py` 的 `project-sync` 在锁内落盘。业务归属逻辑不与网络请求混写。
-- CLI 协议事件与命令构造独立为无副作用模块；新增 Codex app-server 常驻 JSON-RPC 传输和按 thread/turn 隔离的事件适配基础。协议初始化和流式事件已有测试，不会自动执行真实模型请求或自动批准外部请求。**尚未把正式会话切换到 app-server**，现有 CLI 回退和会话数据仍保留。
+- CLI 协议事件与命令构造独立为无副作用模块；Codex 会话默认走 **常驻 `codex app-server`**（`agent_runtime/session.py`）：按「CLI 真实登录身份 + 本地账号 + 工作目录」隔离常驻进程，同一键复用初始化与 thread（`thread/start` / `thread/resume`），`item/agentMessage/delta` 逐字输出，`turn/completed` 的 completed / interrupted / failed 分别对应完成、停止、失败；`turn/interrupt` 取消，进程中断时报错而不重跑。**只有 `turn/start` 之前的失败才回退到一次性的 `codex exec`**，同一提示词不会执行两次。服务器发起的审批 / 提问一律拒绝，不自动放行；权限与 CLI 路径一致（`workspace-write` 沙箱、`on-request` 审批）。消息记录 `runtime`、`timing`（启动 / 首字 / 回合耗时）和 `fallback` 原因。`APP_SERVER_ENABLED=False` 可整体回到 CLI。协议、复用、隔离、取消、断线和回退均有模拟服务测试，不消耗模型额度。
+- 账号：「设为当前」对 Codex / Claude Code / Cursor 只是记录偏好，工具仍以本机登录身份回答。`accounts-state` 返回每行的 `identity`（工具当前登录身份）与 `identity_match`；仅当该行就是当前登录账号时允许切换，否则明确提示先「重新登录」。应用启动后（`TaskServer` 与页面初始化各触发一次，进程内去重）后台读取已登录工具的额度，不依赖进入设置页。
 - Python 源码模式在尚未构建前端时可使用旧页面；桌面打包必须先通过 TS 类型检查、前端测试和构建，包内必须包含 Vue 资源及第三方许可。构建使用现有兼容 Node，不改变用户全局安装。
 
 ## 迁移顺序及验收门槛

@@ -2,6 +2,15 @@
 from ai_work_tasks.integrations.agent_runtime.protocols import PROVIDER_NAMES, valid_thread
 
 
+def build_app_server_command(ident, exe=''):
+    """argv of the resident JSON-RPC process (``codex app-server``); '' for agents without one."""
+    if ident != 'codex':
+        return []
+    if not exe:
+        raise ValueError(f'未找到 {PROVIDER_NAMES.get(ident, ident)} 命令行，请到「设置 → 外部智能体」查看安装步骤。')
+    return [exe, 'app-server']
+
+
 def build_chat_command(ident, session, model, cwd, mode, first, exe=''):
     """argv for one turn of a local agent CLI; the prompt is written to stdin afterwards."""
     if not exe:

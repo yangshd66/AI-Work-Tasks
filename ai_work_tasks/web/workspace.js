@@ -2937,6 +2937,12 @@ function chatMessageHTML(message, pending = false) {
   const foot = [];
   if (message.stopped) foot.push('已停止');
   if (message.duration_ms) foot.push(`耗时 ${(message.duration_ms / 1000).toFixed(message.duration_ms < 10000 ? 1 : 0)}s`);
+  // A resident app-server turn reports its own phases: process+thread startup, first streamed
+  // token, and the turn itself. Shown as a hover tip on the duration so the line stays short.
+  const timing = message.timing && typeof message.timing === 'object' ? message.timing : null;
+  const timingTip = timing ? `启动 ${Math.round((timing.startup_ms || 0) / 10) / 10}s · 首字 ${Math.round((timing.first_token_ms || 0) / 10) / 10}s · 回合 ${Math.round((timing.turn_ms || 0) / 10) / 10}s` : '';
+  const runtimeTip = message.runtime === 'app-server' ? '常驻连接' : (message.runtime === 'cli' ? '命令行' : '');
+  const tips = [timingTip, runtimeTip, message.fallback ? `回退：${message.fallback}` : ''].filter(Boolean).join(' · ');
   if (time) foot.push(time);
   const usage = message.usage && typeof message.usage === 'object' && Object.keys(message.usage).length ? message.usage : null;
   const usageLine = pending && usage
@@ -2954,7 +2960,7 @@ function chatMessageHTML(message, pending = false) {
     <div class="chat-msg-main">
       <div class="chat-msg-head"><strong>${h(agent ? (chatProvider(agent)?.name || agent) : 'Agent')}</strong>${model ? `<span>${h(chatModelLabel(agent, model))}</span>` : ''}</div>
       <div class="chat-bubble agent">${text || (pending ? '' : '<p class="chat-msg-note">（没有返回文本）</p>')}${phaseHTML}${pending && text ? '<span class="chat-caret" aria-hidden="true"></span>' : ''}${error}${stopped}</div>
-      ${usageLine || foot.length ? `<div class="chat-msg-foot">${usageLine}${foot.length ? `<small>${h(foot.join(' · '))}</small>` : ''}</div>` : ''}
+      ${usageLine || foot.length ? `<div class="chat-msg-foot"${tips ? ` title="${h(tips)}"` : ''}>${usageLine}${foot.length ? `<small>${h(foot.join(' · '))}</small>` : ''}</div>` : ''}
     </div>
   </div>`;
 }
@@ -3910,7 +3916,7 @@ function accountRow(a) {
           ${menuItem('account-rename', '改名', 'edit', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
           ${menuItem('account-usage-open', '记录用量', 'chart', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
           ${virtual ? '' : menuItem('account-edit', '编辑', 'settings', '', data(a.id) + ` data-agent="${h(a.agent)}"`)}
-          ${a.active || virtual ? '' : menuItem('account-use', '设为当前', 'check', '', data(a.id))}
+          ${!a.active && !virtual && (a.agent === 'custom' || a.identity_match === true) ? menuItem('account-use', '设为当前', 'check', '', data(a.id)) : ''}
           ${virtual ? '' : menuItem('account-delete', '删除', 'trash', 'danger', data(a.id))}
         </sl-menu>
       </sl-dropdown>
@@ -5623,6 +5629,9 @@ async function initialize() {
     if (state.runs.length) await updateRuns();
     // Opening an already configured workspace counts as a login too: refresh ZenTao in the background.
     autoSyncAfterLogin();
+    // Usage of the signed-in accounts is refreshed in the background on startup, not on the
+    // first visit to Settings → 账号. The server deduplicates; errors stay silent here.
+    if (!isAdmin()) { try { void post('accounts-prime', {}); } catch { /* background */ } }
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');
   }

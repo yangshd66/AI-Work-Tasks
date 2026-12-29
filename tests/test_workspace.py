@@ -1418,6 +1418,83 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
         state = self.call('account-delete', id=custom['id'])
         self.assertNotIn(custom['id'], [a['id'] for a in state['accounts']])
 
+    def test_account_switch_requires_the_real_cli_identity(self):
+        """「设为当前」for Codex / Claude / Cursor only records a preference; the CLI keeps
+        answering as whoever is signed in. A row that is the signed-in account switches, a row
+        naming another account is refused with the way to really switch (re-login), and a row
+        whose account cannot be verified is refused too — never a pretend switch."""
+        from ai_work_tasks.integrations import workspace_usage as usage
+        # The tool is signed in as me@example.test (identity read from its credential file).
+        with patch.object(usage, 'identity', return_value='me@example.test'):
+            state = self.call('account-save', agent='codex', label='我', email='me@example.test')
+            mine = next(a for a in state['accounts'] if a['agent'] == 'codex' and a['id'])
+            self.assertIs(mine['identity_match'], True)
+            self.assertEqual(mine['identity'], 'me@example.test')
+            other = self.call('account-save', agent='codex', label='别人', email='other@example.test')
+            theirs = next(a for a in other['accounts'] if a['agent'] == 'codex' and a['label'] == '别人')
+            self.assertIs(theirs['identity_match'], False)
+            # First bound row became active; make the other one current → refused.
+            self.call('account-use', id=mine['id'])
+            with self.assertRaisesRegex(ValueError, '不能代替工具切换登录身份'):
+                self.call('account-use', id=theirs['id'])
+            self.assertTrue(next(a for a in self.call('accounts-state')['accounts'] if a['id'] == mine['id'])['active'])
+            # A row without an e-mail cannot be verified → refused, with the fix spelled out.
+            blank = self.call('account-save', agent='codex', label='无邮箱')
+            row = next(a for a in blank['accounts'] if a['label'] == '无邮箱')
+            self.assertIsNone(row['identity_match'])
+            with self.assertRaisesRegex(ValueError, '无法确认'):
+                self.call('account-use', id=row['id'])
+            # The tool signed out: nothing can be verified, so no switch is allowed.
+            with patch('ai_work_tasks.integrations.workspace_agents.account_meta',
+                       return_value=dict(agent_name='Codex', login='out', login_account='', login_cmd='', login_hint='', docs='')):
+                with self.assertRaisesRegex(ValueError, '无法确认'):
+                    self.call('account-use', id=theirs['id'])
+        # Custom providers switch freely: their key is the account.
+        with patch('ai_work_tasks.integrations.workspace_accounts._set_secret'):
+            first = self.call('account-save', agent='custom', label='A', base_url='https://a.example.test', model='m', api_key='k')
+            a_id = next(a['id'] for a in first['accounts'] if a['agent'] == 'custom')
+            second = self.call('account-save', agent='custom', label='B', base_url='https://b.example.test', model='m', api_key='k')
+            b_id = next(a['id'] for a in second['accounts'] if a['agent'] == 'custom' and a['label'] == 'B')
+            self.call('account-use', id=b_id)
+            self.assertTrue(next(a for a in self.call('accounts-state')['accounts'] if a['id'] == b_id)['active'])
+            self.assertFalse(next(a for a in self.call('accounts-state')['accounts'] if a['id'] == a_id)['active'])
+
+    def test_startup_refreshes_usage_of_signed_in_accounts_in_background(self):
+        """On application start the usage of the accounts signed in right now is read once in
+        the background — without a visit to Settings and without a page asking for it.
+        Signed-out tools are not probed; the refresh never raises; it runs once per process."""
+        from ai_work_tasks.integrations import workspace_accounts as accounts, workspace_usage as usage
+        accounts._PRIMED = False
+        self.addCleanup(setattr, accounts, '_PRIMED', False)
+        probed = []
+        metas = {'codex': 'in', 'claude': 'out', 'cursor': 'in'}
+
+        def fake_reading(agent, ident='', home=None, force=False):
+            probed.append((agent, ident, force))
+            return usage.decorate(usage._done(agent, []))
+        with patch.object(accounts.agents, 'account_meta', side_effect=lambda a: dict(login=metas.get(a, 'out'))), \
+             patch.object(usage, 'identity', return_value='whoever'), \
+             patch.object(usage, 'reading', side_effect=fake_reading):
+            accounts.start_prime(self.root)
+            accounts.start_prime(self.root)  # second call is a no-op
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and len(probed) < 2:
+                time.sleep(0.02)
+        self.assertEqual(sorted(p[0] for p in probed), ['codex', 'cursor'])
+        self.assertNotIn('claude', [p[0] for p in probed])
+        self.assertTrue(all(p[2] for p in probed))
+        # A reader that raises is swallowed: the next page load shows the cached state.
+        accounts._PRIMED = False
+        with patch.object(accounts.agents, 'account_meta', return_value=dict(login='in')), \
+             patch.object(usage, 'identity', return_value=''), \
+             patch.object(usage, 'reading', side_effect=RuntimeError('vendor down')):
+            accounts.prime(self.root)
+        # The HTTP action only schedules; accounts-state itself still never probes.
+        with patch.object(usage, 'reading', side_effect=AssertionError('accounts-state must not probe')) as spy:
+            accounts._PRIMED = False
+            self.call('accounts-prime')
+            self.call('accounts-state')
+
     def test_chat_sessions_run_local_agent_and_resume_the_thread(self):
         """A chat session runs the signed-in local CLI, stores the reply, and resumes the thread next turn."""
         from ai_work_tasks.integrations import workspace_chat as chat

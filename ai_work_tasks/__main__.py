@@ -14,6 +14,8 @@ from ai_work_tasks.tasks.work_task_materials import MAX_UPLOAD
 from ai_work_tasks.tasks import work_tasks
 from ai_work_tasks.workbench import workspace
 from ai_work_tasks.integrations.workspace_ai import Runs
+from ai_work_tasks.integrations import workspace_accounts as accounts
+from ai_work_tasks.integrations.agent_runtime import session as agent_session
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 
 
@@ -48,9 +50,17 @@ class TaskServer(ThreadingHTTPServer):
         self.update_install = None
         self.update_shutdown = None
         super().__init__(('127.0.0.1', port), Handler)
+        # The usage of the accounts signed in right now is read in the background so the status
+        # bar and the account cards have numbers on first paint, without a visit to Settings.
+        accounts.start_prime(root)
 
     def server_close(self):
         self.workspace.runs.cancel()
+        # Resident agent processes are children of this server; they go with it.
+        try:
+            agent_session.POOL.close()
+        except Exception:  # noqa: BLE001 - shutdown must not mask the real exit
+            pass
         super().server_close()
 
     @property
