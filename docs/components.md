@@ -1,6 +1,6 @@
 # 组件库
 
-本项目**没有构建步骤**（无 `package.json`、无打包器），前端是纯静态文件。因此第三方组件库不能走 npm + bundler，而是把**发布产物**直接放在 `ai_work_tasks/web/vendor/` 下，由本地服务按 `/vendor/<lib>/<file>` 路径提供。
+旧页面由本地服务直接提供静态资源，Shoelace 和 flatpickr 的发布产物放在 `ai_work_tasks/web/vendor/`，通过 `/vendor/<lib>/<file>` 加载。Vue 3 功能在 `frontend/` 用 npm 和 Vite 构建，通过 `legacyBridge.ts` 接入旧页面，见[架构规范](architecture.md)。
 
 > 为什么不用 CDN：页面带 `Content-Security-Policy: default-src 'self'`（见 `ai_work_tasks/__main__.py`），浏览器会拦截所有外部脚本；而且桌面版必须离线可用。
 
@@ -106,7 +106,7 @@ menuItem('account-delete', '删除', 'trash', 'danger', data(a.id))
 
 ## 约定
 
-- **不要**在 `workspace.html` 里引入任何外部 CDN；所有第三方资源放 `web/vendor/`。
+- **不要**在 `workspace.html` 里引入任何外部 CDN；旧页面直接加载的第三方资源放 `web/vendor/`。
 - **不要**修改 `vendor/` 里的文件（升级时整体替换）。需要覆盖样式时写在 `components.css`，需要改行为时写在 `components.js`。
 - 新页面 / 新表单直接写原生 `<input type="date">`、`<select>`，日期会自动升级；需要更丰富的交互（下拉菜单、对话框、提示）时用 `<sl-dropdown>`、`<sl-dialog>`、`<sl-tooltip>`，并在 `components.css` 里补它们的变量映射。
 - 图标：Shoelace 内置图标在 `vendor/shoelace/assets/icons/`，项目自己的图标在 `workspace.js` 的 `icons` 表（`icon('name')`）。

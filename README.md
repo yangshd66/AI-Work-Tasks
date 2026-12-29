@@ -87,6 +87,8 @@ CLI 的最后一次报告保留在进程内，可填入任务后核对保存。�
 
 ## 架构与渐进迁移
 
+AI 辅助开发从 [AGENTS.md](AGENTS.md) 进入项目专属技能 [ai-work-dev](.agents/skills/ai-work-dev/SKILL.md)。不自动加载规则的工具，可直接告诉它「先读根目录 AGENTS.md，再按项目规范完成本次任务」。填写工时另用 `daily-work-tasks`。
+
 [前后端架构与渐进迁移规范](docs/architecture.md) 描述目录、API/领域边界、组件、样式和本地打包约定。Vue 3 采用小范围增量迁移，现有页面风格和交互保持不变；前端基础工程（类型契约、API 客户端、基础组件、工作归类的 selectors / store）已就位并通过打包链路验证，各页面仍由原壳层渲染，按功能逐页迁移。打包前自动构建并验证 TypeScript 前端。
 
 ## 运行与打包
