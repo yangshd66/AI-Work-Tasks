@@ -284,10 +284,10 @@ def action(root, name, body):
         return ZenTao(root).competence(period=period, trend=trend, project=project, current_only=current)
     if name != 'sync':
         raise ValueError('未知连接操作。')
-    return sync(root, workday(body.get('date')), body.get('links'))
+    return sync(root, workday(body.get('date')), body.get('links'), reuse=body.get('background') is True)
 
 
-def sync(root, day, links=None):
+def sync(root, day, links=None, reuse=False):
     store = TaskStore(root)
     # HTTP requests may take minutes on a VPN. Only lock while merging into
     # the latest local copy, and skip any upstream rows changed meanwhile.
@@ -305,7 +305,7 @@ def sync(root, day, links=None):
     client = ZenTao(root)
     if links is None:
         try:
-            assigned = client.assigned()
+            assigned = client.assigned(reuse=reuse)
         except ZenTaoError as error:
             if not keys:
                 raise

@@ -9,7 +9,7 @@ from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 class MockZenTao:
     account = 'developer'
 
-    def assigned(self):
+    def assigned(self, *, reuse=False):
         return [
             dict(id='18', name='No title-based match', project_id='831', status='doing', url=''),
             dict(id='19', name='Same title', project_id='999', status='doing', url=''),
@@ -17,7 +17,7 @@ class MockZenTao:
             dict(id='20', name='Conflict', project_id='831', product_id='7', status='doing', url=''),
         ]
 
-    def bugs(self):
+    def bugs(self, *, reuse=False):
         return [
             dict(id='18', title='Different object same number', product_id='59', raw_status='active', url=''),
             dict(id='21', title='Bug in known project', project_id='831', product_id='60', raw_status='active', url=''),
@@ -58,7 +58,7 @@ class WorkIndexTests(unittest.TestCase):
 
     def test_completion_groups_do_not_confuse_cancelled_with_done(self):
         class Statuses(MockZenTao):
-            def assigned(self):
+            def assigned(self, *, reuse=False):
                 return [
                     dict(id='1', name='open', status='wait'),
                     dict(id='2', name='paused', status='pause'),
@@ -67,7 +67,7 @@ class WorkIndexTests(unittest.TestCase):
                     dict(id='5', name='cancelled', status='cancel'),
                     dict(id='6', name='closed cancellation', status='closed', closed_reason='cancel'),
                 ]
-            def bugs(self):
+            def bugs(self, *, reuse=False):
                 return [dict(id='1',title='active',raw_status='active'),
                         dict(id='2',title='resolved',raw_status='resolved')]
         result = assigned_work(Statuses())
@@ -98,7 +98,7 @@ assert.equal(TaskScope.openCount([{status:'wait'},{status:'done'},{status:'cance
 
     def test_partial_source_failure_keeps_other_results(self):
         class Partial(MockZenTao):
-            def bugs(self):
+            def bugs(self, *, reuse=False):
                 raise ZenTaoError('unavailable')
         result = assigned_work(Partial())
         self.assertEqual(result['sources'], {'task':True,'bug':False})
@@ -107,9 +107,9 @@ assert.equal(TaskScope.openCount([{status:'wait'},{status:'done'},{status:'cance
 
     def test_both_sources_fail(self):
         class Unavailable(MockZenTao):
-            def assigned(self):
+            def assigned(self, *, reuse=False):
                 raise ZenTaoError('unavailable')
-            def bugs(self):
+            def bugs(self, *, reuse=False):
                 raise ZenTaoError('unavailable')
         with self.assertRaises(ZenTaoError):
             assigned_work(Unavailable())

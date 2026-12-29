@@ -815,21 +815,7 @@ function statusbar() {
   const usage = state.usage || {today: 0, week: 0, month: 0};
   const brief = state.agents_brief || {updates: 0};
   const updates = Number(brief.updates) || 0;
-  const account = statusAccount();
-  const accountLabel = account ? (account.label || account.email || account.agent_name || account.agent || '当前账号') : '未绑定账号';
-  const accountPct = account && typeof account.usage?.percent === 'number' ? account.usage.percent : null;
-  // Live vendor windows first (Codex「5h 16% · 本周 3%」like Antumi's status bar); the manual「本月」
-  // number only when there is nothing to read from the vendor.
-  const liveWindows = (account?.live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
-  // Status bar: one compact「label ▬▬ N%」per live window, like Antumi's status menu.
-  const liveHTML = liveWindows.map(w => `${h(WINDOW_LABEL[w.kind] || w.kind)}${meterHTML(w.used_percent, 'thin')}<b>${Math.round(w.used_percent)}%</b>`).join('<span class="sb-sep" aria-hidden="true"></span>');
-  const liveText = liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind} <b>${Math.round(w.used_percent)}%</b>`).join(' · ');
-  const accountUsageHTMLStatus = liveHTML || `${meterHTML(accountPct ?? 0, 'thin')}本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b>`;
   const monthPct = monthPercent(state.today);
-  const tip = account ? usageTip(account) : null;
-  const accountTip = account
-    ? [`${account.agent_name || ''} · ${accountLabel}`, liveText ? liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind}已用 ${Math.round(w.used_percent)}%${w.reset_at ? '，' + relativeReset(w.reset_at) : ''}`).join(' · ') : `本月 ${accountPct === null ? '未统计' : accountPct + '%'}`, tip.lines.slice(2).join(' · ') || (liveText ? '' : '点击到「设置 → 账号」记录用量')].filter(Boolean).join('|')
-    : '还没有绑定账号。|绑定后底部状态栏会显示当前账号的用量。';
   const monthTip = [`本月工时占 8h × 当月已过工作日的比例`, `已记录 ${fmtHours(usage.month)}h · ${monthPct}%`, '点击查看今日工时'].join('|');
   return `<footer class="statusbar" role="status" aria-label="状态栏">
     <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" data-tip="${h(updates ? `发现 ${updates} 项外部智能体更新 · 点击打开外部智能体设置` : '外部智能体均为最新 · 点击打开外部智能体设置')}">${art('mark')}<span>${updates ? `智能体 ${updates} 项更新` : '智能体'}</span></button>
@@ -840,8 +826,7 @@ function statusbar() {
       <button type="button" class="sb-item" data-action="nav" data-id="tasks" data-tip="${h(`本周累计 ${fmtHours(usage.week)}h · 点击打开我的任务`)}">本周 <b>${h(fmtHours(usage.week))}h</b></button>
       <span class="sb-item" data-tip="${h(monthTip)}">${meterHTML(monthPct)}本月 <b>${monthPct}%</b><small>（${h(fmtHours(usage.month))}h）</small></span>
       <span class="sb-sep" aria-hidden="true"></span>
-      <button type="button" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" data-tip="${h(accountTip)}">
-        ${icon('account')}账号 <b>${h(accountLabel)}</b> ${accountUsageHTMLStatus}</button>
+      <div id="sb-usage" class="sb-usage"></div>
     </div>
     <span class="sb-spacer"></span>
     <div class="sb-actions">
@@ -852,8 +837,52 @@ function statusbar() {
     </div>
   </footer>`;
 }
+/* Vue mounts for accounts: the status-bar usage strip and the settings → 账号 page both read the
+ * same accounts-state through one store, so they can never disagree. The legacy fallback below keeps
+ * working when the bundle has not loaded (e.g. a stripped-down build). */
+let usageMount = null, accountsMount = null;
+function unmountUsage() { if (usageMount) { try { usageMount.unmount(); } catch {} usageMount = null; } }
+function unmountAccounts() { if (accountsMount) { try { accountsMount.unmount(); } catch {} accountsMount = null; } }
+function accountsPayload() {
+  return accountsState ? {...accountsState, refreshing: accountsState.refreshing || ''} : null;
+}
+function updateAccounts(next) {
+  accountsState = next;
+  if (accountsMount && accountsState) accountsMount.update(accountsPayload());
+  if (usageMount && accountsState) usageMount.update(accountsPayload());
+}
+function mountUsageStrip() {
+  unmountUsage();
+  const el = $('#sb-usage');
+  if (!el) return;
+  // Prefer the fresher accounts-state read (the page's source) over the snapshot in state.accounts.
+  const payload = accountsState?.accounts ? accountsPayload() : (state.accounts || null);
+  if (window.AIWFrontend?.mountUsageStrip) {
+    usageMount = window.AIWFrontend.mountUsageStrip(el, icons, payload);
+    return;
+  }
+  el.outerHTML = legacyUsageStripHTML();
+}
+function legacyUsageStripHTML() {
+  const account = statusAccount();
+  const accountLabel = account ? (account.label || account.email || account.agent_name || account.agent || '当前账号') : '未绑定账号';
+  const accountPct = account && typeof account.usage?.percent === 'number' ? account.usage.percent : null;
+  const liveWindows = (account?.live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
+  const liveHTML = liveWindows.map(w => `${h(WINDOW_LABEL[w.kind] || w.kind)}${meterHTML(w.used_percent, 'thin')}<b>${Math.round(w.used_percent)}%</b>`).join('<span class="sb-sep" aria-hidden="true"></span>');
+  const liveText = liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind} <b>${Math.round(w.used_percent)}%</b>`).join(' · ');
+  const accountUsageHTMLStatus = liveHTML || `${meterHTML(accountPct ?? 0, 'thin')}本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b>`;
+  const tip = account ? usageTip(account) : null;
+  const accountTip = account
+    ? [`${account.agent_name || ''} · ${accountLabel}`, liveText ? liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind}已用 ${Math.round(w.used_percent)}%${w.reset_at ? '，' + relativeReset(w.reset_at) : ''}`).join(' · ') : `本月 ${accountPct === null ? '未统计' : accountPct + '%'}`, tip.lines.slice(2).join(' · ') || (liveText ? '' : '点击到「设置 → 账号」记录用量')].filter(Boolean).join('|')
+    : '还没有绑定账号。|绑定后底部状态栏会显示当前账号的用量。';
+  return `<button type="button" id="sb-usage" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" data-tip="${h(accountTip)}">
+        ${icon('account')}账号 <b>${h(accountLabel)}</b> ${accountUsageHTMLStatus}</button>`;
+}
 function shell() {
   const role = currentRole();
+  // Every shell rebuild replaces the DOM: drop the Vue instances that lived in it first.
+  unmountAccounts();
+  unmountUsage();
   if (!role || page === 'roles') return rolePicker();
   if (!state.setup?.ready) return setupPage();
   const active = openTaskCount(state.week);
@@ -900,6 +929,8 @@ function shell() {
   <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
   <div id="content" class="${list ? 'split' : page === 'sessions' ? 'chat-host' : 'scroll'}"></div></main>
   ${statusbar()}</div>`;
+  // The shell replaced the whole DOM: re-mount the Vue status-bar strip on the fresh element.
+  mountUsageStrip();
 }
 function resetFilters(keepWeek=false) {
   query = project = '';
@@ -2354,7 +2385,7 @@ function bugSubtitleHTML() {
   const total = (bugsState.bugs || []).length;
   return `${bugsState.account ? `禅道账号 ${h(bugsState.account)} · ` : ''}共 ${total} 个。读取 Bug 后可绑定到任务，或直接解决并回写禅道。`;
 }
-async function loadBugs(force = true) {
+async function loadBugs(force = true, background = false) {
   if (bugsLoading) return;
   if (bugsState && !force) { $('#bug-list-wrap').innerHTML = bugsListHTML(); return; }
   bugsLoading = true;
@@ -2364,7 +2395,7 @@ async function loadBugs(force = true) {
   const headerButton = $('.page-head [data-action=bugs-refresh]');
   if (headerButton) { headerButton.disabled = true; headerButton.innerHTML = `${icon('sync')}读取中…`; }
   try {
-    bugsState = await post('bugs-state');
+    bugsState = await post('bugs-state', {background});
     bugsError = '';
   } catch (error) {
     bugsState = null;
@@ -3760,7 +3791,7 @@ async function finishLogin() {
   // Refresh agent / account / chat provider state so the new login shows up everywhere.
   try {
     if (page === 'settings' && settingsSection === 'agents') { agentsState = await post('agents-state'); }
-    if (page === 'settings' && settingsSection === 'accounts') { accountsState = await post('accounts-state'); }
+    if (page === 'settings' && settingsSection === 'accounts') { updateAccounts(await post('accounts-state')); }
     state = await load();
     if (typeof reloadChatProviders === 'function') await reloadChatProviders();
     // Rebuild the shell first (it replaces #content), then paint the current page's content.
@@ -3889,6 +3920,8 @@ function accountRow(a) {
 function accountsSection() {
   if (!accountsState) return `${settingsHeader('账号', '先在本机工具里登录，再把账号绑定到这里。')}
     <div class="settings-card pad"><div class="agent-loading"><span class="spinner"></span><span>正在读取已绑定的账号…</span></div></div>`;
+  // Vue owns the page when the bundle is loaded; the markup below is the fallback.
+  if (window.AIWFrontend?.mountAccounts) return '<div id="accounts-vue" class="settings-accounts"></div>';
   if (accountsState.error && !(accountsState.groups || []).length) return `${settingsHeader('账号', '先在本机工具里登录，再把账号绑定到这里。')}
     <div class="settings-card pad"><p class="warning">${h(accountsState.error)}</p>${button('accounts-refresh','重新读取','sync','primary')}</div>`;
   const all = accountsState.accounts || [];
@@ -4118,10 +4151,13 @@ function settingsBody() {
 function renderSettingsBody() {
   let body = $('#settings-body');
   if (!body) return;
+  unmountAccounts();
   body.innerHTML = settingsBody();
   const nav = $('.settings-nav');
   if (nav) nav.outerHTML = settingsNav();
   if (page === 'settings' && settingsSection === 'skills') cards();
+  const host = $('#accounts-vue');
+  if (host) accountsMount = window.AIWFrontend.mountAccounts(host, icons, accountsPayload());
 }
 async function loadAgents() {
   try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
@@ -4129,7 +4165,7 @@ async function loadAgents() {
 }
 let usagePrimed = false;
 async function loadAccounts() {
-  try { accountsState = await post('accounts-state'); } catch (error) { accountsState = {accounts: [], groups: [], standalone: [], autoSwitch: false, error: error.message}; }
+  try { updateAccounts(await post('accounts-state')); } catch (error) { updateAccounts({accounts: [], groups: [], standalone: [], autoSwitch: false, error: error.message}); }
   if (page === 'settings' && settingsSection === 'accounts') renderSettingsBody();
   // First visit: the server has no cached vendor reading yet — fetch it in the background so the
   // cards fill in with real「5h / 本周」windows instead of waiting for a manual refresh.
@@ -4138,14 +4174,15 @@ async function loadAccounts() {
 /* Ask the server to re-read the vendors' usage endpoints (one agent or all); shows a spinner on the card. */
 async function refreshUsage(agent) {
   if (accountsState?.refreshing) return;
-  accountsState = {...accountsState, refreshing: agent || 'all'};
+  updateAccounts({...accountsState, refreshing: agent || 'all'});
   try {
-    accountsState = await post('account-usage-refresh', {agent: agent || ''});
+    updateAccounts(await post('account-usage-refresh', {agent: agent || ''}));
   } catch (error) {
-    accountsState = {...accountsState, refreshing: ''};
+    updateAccounts({...accountsState, refreshing: ''});
     notice(error.message, true);
+    return;
   }
-  if (accountsState) accountsState = {...accountsState, refreshing: ''};
+  updateAccounts({...accountsState, refreshing: ''});
   if (page === 'settings' && settingsSection === 'accounts') renderSettingsBody();
 }
 async function checkAgentUpdates(b) {
@@ -4291,7 +4328,7 @@ async function receiveHandoff() {
   markDirty();
   notice('交接资料已带入，请核对需求、设计和链接后保存。');
 }
-async function synchronize(links) {
+async function synchronize(links, {background=false}={}) {
   if (syncing) return;
   const explicit = links !== undefined;
   const id = task?.key;
@@ -4315,7 +4352,8 @@ async function synchronize(links) {
   }
   progress();
   try {
-    const result = await post('sync',{links});
+    // A background sync (after sign-in) may reuse the「指派给我」reading made moments ago.
+    const result = await post('sync',{links, background});
     if (explicit && modal.open) {
       if (!result.keys.length && result.warnings.length) throw new Error(result.warnings.join('\n'));
       closeModal(true);
@@ -4432,9 +4470,9 @@ function autoSyncAfterLogin() {
   if (autoSyncJob || isAdmin() || !state.setup?.ready || !state.connections?.zentao_ready) return autoSyncJob;
   autoSyncJob = (async () => {
     try {
-      if (!syncing) await synchronize();
-      try { await post('project-sync',{}); state = await load(); } catch { /* manual button reports */ }
-      await loadBugs(false);
+      if (!syncing) await synchronize(undefined, {background:true});
+      try { await post('project-sync',{background:true}); state = await load(); } catch { /* manual button reports */ }
+      await loadBugs(false, true);
       if (page === 'profiles' && typeof projectList === 'function') projectList();
     } catch { /* background: stay quiet, the manual buttons surface errors */ }
     finally { autoSyncJob = null; }
@@ -4902,7 +4940,7 @@ async function dispatch(b) {
       break;
     case 'accounts-autoswitch': {
       const enabled = b.getAttribute('aria-checked') !== 'true';
-      accountsState = await post('accounts-autoswitch', {enabled});
+      updateAccounts(await post('accounts-autoswitch', {enabled}));
       state = await load();
       shell();
       showSettings();
@@ -4915,7 +4953,7 @@ async function dispatch(b) {
       const values = formData($('#dialog-body'));
       const target = b.dataset.id || id || '';
       if (!target && values.key) delete values.key;
-      accountsState = await post('account-save', {...values, id: target, agent: b.dataset.agent});
+      updateAccounts(await post('account-save', {...values, id: target, agent: b.dataset.agent}));
       state = await load();
       closeModal(true);
       shell();
@@ -4925,7 +4963,7 @@ async function dispatch(b) {
       break;
     }
     case 'account-use': {
-      accountsState = await post('account-use', {id});
+      updateAccounts(await post('account-use', {id}));
       state = await load();
       shell();
       showSettings();
@@ -4936,7 +4974,7 @@ async function dispatch(b) {
     case 'account-delete': {
       const target = (accountsState?.accounts || []).find(a => a.id === id);
       if (!confirm(`删除账号「${target?.label || id}」？${target?.has_key ? '保存在系统凭据库里的 API Key 也会一并移除。' : ''}`)) break;
-      accountsState = await post('account-delete', {id});
+      updateAccounts(await post('account-delete', {id}));
       state = await load();
       shell();
       showSettings();
@@ -4950,7 +4988,7 @@ async function dispatch(b) {
     case 'account-rename-save': {
       const values = formData($('#dialog-body'));
       if (!String(values.label || '').trim()) throw new Error('请填写账号名称。');
-      accountsState = await post('account-rename', {id, label: values.label.trim().slice(0, 80), agent: b.dataset.agent || ''});
+      updateAccounts(await post('account-rename', {id, label: values.label.trim().slice(0, 80), agent: b.dataset.agent || ''}));
       closeModal(true);
       state = await load();
       showSettings();
@@ -4959,7 +4997,7 @@ async function dispatch(b) {
     }
     case 'account-usage-save': {
       const values = formData($('#dialog-body'));
-      accountsState = await post('account-usage', {id, agent: b.dataset.agent || '', percent: values.percent ?? '', reset_at: values.reset_at || ''});
+      updateAccounts(await post('account-usage', {id, agent: b.dataset.agent || '', percent: values.percent ?? '', reset_at: values.reset_at || ''}));
       state = await load();
       closeModal(true);
       shell();

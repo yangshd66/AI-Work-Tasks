@@ -63,6 +63,20 @@ def _drop_secret(ident):
         pass
 
 
+def _live_for(agent, row_email, current):
+    """The vendor reading a bound row may show. Only the account signed in on this machine right
+    now has one; a row naming another e-mail (or any row, when the tool is signed out) shows
+    「未获取」for live usage and keeps whatever manual number it carries."""
+    if agent == 'custom':
+        return None
+    if not current:
+        return workspace_usage.cached(agent, '')
+    if row_email and row_email != current:
+        return dict(agent=agent, windows=[], plan='', reason='', status='never', status_label='尚未获取额度',
+                    fetched_at=0, stale=False)
+    return workspace_usage.cached(agent, current)
+
+
 def _public(row, block, meta):
     ident = row['id']
     agent = row.get('agent', 'custom')
@@ -73,7 +87,7 @@ def _public(row, block, meta):
         percent = None
     else:
         percent = max(0, min(100, int(round(percent))))
-    live = workspace_usage.cached(agent) if agent != 'custom' else None
+    live = _live_for(agent, str(row.get('email') or '').strip().lower(), meta.get('_identity', {}).get(agent, ''))
     return dict(id=ident, agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
                 label=str(row.get('label') or ''),
                 email=str(row.get('email') or ''), plan=str(row.get('plan') or ''),
@@ -92,10 +106,15 @@ def state(root):
     _cfg, block = _store(root)
     rows = block['items']
     meta = {}
+    # Which account of each tool is signed in right now (e-mail / stable id): live readings are
+    # keyed by it, so two bound rows of one tool never show each other's numbers.
+    identities = {}
     for agent in AGENT_IDS:
         if agent == 'custom':
             continue
         meta[agent] = agents.account_meta(agent)
+        identities[agent] = workspace_usage.identity(agent) if meta[agent].get('login') == 'in' else ''
+    meta['_identity'] = identities
     for row in rows:
         if row.get('agent') and row['agent'] not in meta:
             meta[row['agent']] = agents.account_meta(row['agent'])
@@ -113,21 +132,24 @@ def state(root):
         # the account, can「重新登录」or「改名」(which creates a bound row) — instead of the
         # agent silently disappearing from this page.
         virtual = None
-        live = workspace_usage.cached(agent)
+        live = _live_for(agent, '', identities.get(agent, ''))
         if agent != 'custom' and not mine and login == 'in':
+            ident = identities.get(agent, '')
             virtual = dict(id='', agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
-                           label=login_account or AGENT_NAMES.get(agent, agent), email=login_account,
+                           label=ident or login_account or AGENT_NAMES.get(agent, agent),
+                           email=ident or login_account,
                            plan=(live or {}).get('plan') or '',
                            model='', base_url='', has_key=False, created_at='', active=True,
-                           login='in', login_account=login_account,
+                           login='in', login_account=login_account or ident,
                            usage=dict(percent=None, reset_at='', updated_at=''), live=live,
                            note='本机工具登录', virtual=True)
             mine = [virtual]
             items.append(virtual)
             standalone.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
-                                   login_account=login_account))
+                                   login_account=login_account or identities.get(agent, '')))
         groups.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
-                           login=login, login_account=login_account,
+                           login=login, login_account=login_account or identities.get(agent, ''),
+                           identity=identities.get(agent, ''),
                            login_cmd=str(info.get('login_cmd') or ''),
                            login_hint=str(info.get('login_hint') or ''),
                            login_exec=agent in ('codex', 'claude', 'cursor'),
@@ -338,10 +360,11 @@ def action(root, name, body):
         set_auto_switch(root, body.get('enabled'))
         return state(root)
     if name == 'account-usage-refresh':
-        # Ask the vendor for fresh numbers (one agent, or every agent we can read).
+        # Ask the vendor for fresh numbers (one agent, or every agent we can read), for the
+        # account signed in right now. A tool that is not signed in is skipped, not probed.
         wanted = str(body.get('agent') or '').strip()
         for agent in ([wanted] if wanted else list(workspace_usage.READERS)):
             if agent in workspace_usage.READERS:
-                workspace_usage.reading(agent, force=True)
+                workspace_usage.reading(agent, workspace_usage.identity(agent), force=True)
         return state(root)
     raise ValueError('账号操作不存在。')

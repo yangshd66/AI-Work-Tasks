@@ -12,17 +12,18 @@ MAX_PROJECT_LOOKUPS = 40
 
 class WorkSource(Protocol):
     account: str
-    def assigned(self) -> list: ...
-    def bugs(self) -> list: ...
+    def assigned(self, *, reuse: bool = False) -> list: ...
+    def bugs(self, *, reuse: bool = False) -> list: ...
     def products(self) -> list: ...
     def project_relation(self, ident: str) -> dict: ...
 
 
-def assigned_work(client: WorkSource) -> dict:
+def assigned_work(client: WorkSource, *, reuse=False) -> dict:
     warnings, rows, sources = [], {}, {}
-    for kind, read in (('task', client.assigned), ('bug', client.bugs)):
+    readers = (('task', client.assigned), ('bug', client.bugs))
+    for kind, read in readers:
         try:
-            assigned = read()
+            assigned = read(reuse=reuse)
         except ZenTaoError as error:
             sources[kind] = False
             warnings.append(f'读取禅道{"任务" if kind == "task" else "Bug"}失败：{error}')

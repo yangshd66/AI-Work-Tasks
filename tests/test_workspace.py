@@ -78,6 +78,8 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         self.reply({'result': 'fail'})
 
     def do_GET(self):
+        if getattr(self.server, 'gets', None) is not None:
+            self.server.gets.append(self.path)
         task = dict(id=18, name=self.server.title, assignedTo='alice', status='doing',
                     projectID=1, desc='<p>任务说明</p><a href="https://www.figma.com/design/demo">设计</a>'
                                       '<a href="javascript:alert(1)">跳过</a>')
@@ -333,7 +335,7 @@ class WorkspaceTests(unittest.TestCase):
         mine = self.call('profile-save', project='我的产品', product_id='3', stack='Vue', sides=['frontend'],
                          repositories=[dict(side='frontend', name='ui', path='a/ui', url='http://gitlab.example.test:6883/a/ui')])['id']
         local_task = self.create(project='本机项目')
-        with serving(fixture):
+        with serving(fixture), patch.dict(os.environ, no_proxy='127.0.0.1'):
             result = self.call('project-sync')
             again = self.call('project-sync')
             synced = self.call('sync')
@@ -1807,18 +1809,26 @@ time.sleep(8)
         self.assertTrue(all(w['reset_at'] for w in reading['windows']))
         # Cached: a second call does not touch the network.
         with patch.object(usage, '_get', side_effect=AssertionError('must use the cache')):
-            self.assertIs(reading, usage.reading('codex', home=home))
+            self.assertEqual(usage.reading('codex', home=home), reading)
         usage.invalidate('codex')
         # Codex with an API key: no quota to read — stated, not invented.
         (home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'sk-x'}), encoding='utf-8')
         reading = usage.reading('codex', home=home, force=True)
         self.assertEqual(reading['windows'], [])
         self.assertIn('API Key', reading['reason'])
-        # Claude with an API key (this machine's case): no windows, with a reason.
+        # Claude with nothing on disk: signed out — stated, never a fake 0 %.
         (home / '.claude').mkdir()
         with patch.object(usage, '_keychain', return_value=''), patch.object(usage, '_darwin', return_value=False):
             reading = usage.reading('claude', home=home, force=True)
         self.assertEqual(reading['windows'], [])
+        self.assertEqual(reading['status'], 'signed-out')
+        self.assertIn('未登录', reading['reason'])
+        # Claude with an API key in its credentials file: signed in, but no plan windows to read.
+        (home / '.claude' / '.credentials.json').write_text(json.dumps({'claudeApi': 'sk-ant-x'}), encoding='utf-8')
+        with patch.object(usage, '_keychain', return_value=''), patch.object(usage, '_darwin', return_value=False):
+            reading = usage.reading('claude', home=home, force=True)
+        self.assertEqual(reading['windows'], [])
+        self.assertEqual(reading['status'], 'no-quota')
         self.assertIn('API Key', reading['reason'])
         # Cursor: one billing period, percent used.
         with patch.object(usage, '_keychain', return_value='ctok'), patch.object(usage, '_darwin', return_value=True), \
@@ -1848,6 +1858,100 @@ time.sleep(8)
             self.assertEqual(spy.call_count, 1)
             self.call('account-usage-refresh')
             self.assertGreaterEqual(spy.call_count, 4)
+
+    def test_usage_cache_is_per_account_and_reports_status(self):
+        """Readings are keyed by (tool, account identity): a second account of the same tool
+        never shows the first one's numbers, a changed sign-in drops the old reading, and the
+        four states the UI must keep apart — not signed in, not read yet, unsupported, stale —
+        each carry their own ``status`` instead of a fake 0 %."""
+        from ai_work_tasks.integrations import workspace_usage as usage
+        from ai_work_tasks.integrations import workspace_accounts as accounts
+        usage._CACHE.clear()
+        self.addCleanup(usage._CACHE.clear)
+        home = self.root
+        # Codex signed in as a@example.com (e-mail read from the id token's payload only).
+        def token(email):
+            import base64
+            payload = base64.urlsafe_b64encode(json.dumps({'email': email}).encode()).decode().rstrip('=')
+            return 'h.' + payload + '.s'
+        (home / '.codex').mkdir()
+        (home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'tok', 'id_token': token('A@Example.com')}}), encoding='utf-8')
+        self.assertEqual(usage.identity('codex', home), 'a@example.com')
+        replies = {'https://chatgpt.com/backend-api/wham/usage': {
+            'plan_type': 'plus', 'rate_limit': {
+                'primary_window': {'used_percent': 10, 'limit_window_seconds': 18000, 'reset_at': 4102444800},
+                'secondary_window': {'used_percent': 30, 'limit_window_seconds': 604800, 'reset_at': 4102444800}}}}
+        with patch.object(usage, '_get', side_effect=lambda url, headers, body=None: replies[url]):
+            first = usage.reading('codex', 'a@example.com', home=home, force=True)
+        self.assertEqual((first['status'], first['stale'], [w['used_percent'] for w in first['windows']]), ('ok', False, [10.0, 30.0]))
+        # Same tool, another account: nothing read for it yet — never the first account's numbers.
+        other = usage.cached('codex', 'b@example.com')
+        self.assertEqual((other['status'], other['windows']), ('never', []))
+        self.assertIn('尚未', other['status_label'])
+        # Not read at all vs. unsupported vs. signed out are different words.
+        self.assertEqual(usage.cached('claude', '')['status'], 'never')
+        self.assertEqual(usage.cached('workbuddy')['status'], 'unsupported')
+        self.assertIn('手动', usage.cached('workbuddy')['reason'])
+        (home / '.codex' / 'auth.json').unlink()
+        self.assertEqual(usage.reading('codex', '', home=home, force=True)['status'], 'signed-out')
+        # A reading older than STALE, or whose windows have all reset, is marked stale.
+        old = dict(first, fetched_at=int(time.time()) - usage.STALE - 1)
+        self.assertTrue(usage._stale(old))
+        passed = dict(first, windows=[dict(first['windows'][0], reset_at='2000-01-01 00:00')])
+        self.assertTrue(usage._stale(passed))
+        # Reading as another identity drops what was held for the previous one.
+        (home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'tok', 'id_token': token('b@example.com')}}), encoding='utf-8')
+        with patch.object(usage, '_get', return_value=replies['https://chatgpt.com/backend-api/wham/usage']):
+            usage.reading('codex', usage.identity('codex', home), home=home, force=True)
+        self.assertNotIn(('codex', 'a@example.com'), usage._CACHE)
+        # The accounts page only hands a live reading to the row that is the signed-in account.
+        state = accounts.state(self.root)
+        codex_rows = [a for a in state['accounts'] if a['agent'] == 'codex']
+        self.assertTrue(codex_rows)
+        self.assertTrue(all(a['live']['status'] in ('ok', 'never') for a in codex_rows))
+
+    def test_background_sync_reuses_assigned_and_bug_lists(self):
+        """After sign-in the shell runs sync → project-sync → bugs-state back to back. With
+        ``background`` set they reuse the「指派给我」reading made moments ago instead of paging
+        ZenTao four times; a manual refresh (no flag) always reads fresh, and another account
+        never sees this one's rows."""
+        from ai_work_tasks.integrations import zentao_tasks
+        zentao_tasks.forget_lists()
+        self.addCleanup(zentao_tasks.forget_lists)
+        fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.title = '指派任务'
+        fixture.posts, fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], [], []
+        fixture.gets = []
+        url = f'http://127.0.0.1:{fixture.server_port}'
+        self.configure(zentao=url)
+        (self.root / 'login.md').write_text(f'## 登录地址\n{url}\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
+        with serving(fixture), patch.dict(os.environ, no_proxy='127.0.0.1'):
+            def lists():
+                return [p for p in fixture.gets if p.startswith(('/my-task-assignedTo-', '/my-bug-assignedTo-'))]
+
+            # Manual sync pages the task list (bugs are not part of a task sync).
+            self.call('sync')
+            self.assertEqual([p for p in lists() if 'my-task' in p], ['/my-task-assignedTo-id_desc-0-100-1.json'])
+            # The background chain right after it never pages「指派给我」tasks again; the Bug list,
+            # which nothing had read yet, is paged once and then shared by project-sync and bugs-state.
+            fixture.gets.clear()
+            self.call('sync', background=True)
+            self.call('project-sync', background=True)
+            self.call('bugs-state', background=True)
+            self.assertEqual([p for p in lists() if 'my-task' in p], [])
+            self.assertEqual(len([p for p in lists() if 'my-bug' in p]), 1)
+            # A manual refresh is not served from the cache.
+            fixture.gets.clear()
+            self.call('bugs-state')
+            self.assertGreaterEqual(len(lists()), 2)
+            # The cache is per account: another sign-in reads its own pages.
+            fixture.gets.clear()
+            from ai_work_tasks.runtime import atomic, json_text
+            local = json.loads((self.root / 'local.json').read_text(encoding='utf-8'))
+            local['zentao_account'] = 'bob'
+            atomic(self.root / 'local.json', json_text(local))
+            self.call('bugs-state', background=True)
+            self.assertEqual(len([p for p in lists() if 'my-bug' in p]), 1)
 
     def test_accounts_page_hides_signed_in_agents_without_binding(self):
         """Antumi-style accounts page: every built-in agent gets a group with「添加账号」; a signed-in
@@ -2106,9 +2210,11 @@ sys.exit(1)
         # The personal workbench never reaches the admin flow.
         with self.assertRaisesRegex(FileExistsError, '仅管理员'):
             self.call('admin-overview')
-        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture:
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, no_proxy='127.0.0.1'):
             fixture.title = '登录页开发'
             fixture.posts = []
+            fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], []
             address = 'http://127.0.0.1:' + str(fixture.server_port)
             # configure() rewrites login.md with a fixed site; rewrite it afterwards for the fixture.
             self.configure(zentao=address, root=folder)

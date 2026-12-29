@@ -1149,7 +1149,7 @@ class Workspace:
     def _task_closed(cls, task, work=None):
         return task.get('status') in cls.CLOSED_TASK_STATUS or (work or task.get('workspace') or {}).get('stage') == 'done'
 
-    def bug_candidates(self, local, data, api):
+    def bug_candidates(self, local, data, api, *, reuse=False):
         """Tasks a Bug can be bound to: local 修 Bug tasks plus unfinished tasks assigned in ZenTao.
         Every row carries ``selectable``; done / paused / closed / cancelled tasks are shown but
         must never be picked."""
@@ -1167,7 +1167,7 @@ class Workspace:
                           'bug': (work.get('bugfix') or {}).get('bug', '')})
             seen.add(ident)
         try:
-            remote = api.assigned()
+            remote = api.assigned(reuse=reuse)
         except ZenTaoError:
             remote = []
         for row in remote:
@@ -1200,14 +1200,14 @@ class Workspace:
         if name == 'bugs-state':
             try:
                 api = connections.ZenTao(self.root)
-                rows = api.bugs()
+                rows = api.bugs(reuse=body.get('background') is True)
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
             data = self.store.read()
             bound = self.bug_bound(local, data)
             for row in rows:
                 row['bound'] = bound.get(row['id']) or {}
-            return {'bugs': rows, 'tasks': self.bug_candidates(local, data, api),
+            return {'bugs': rows, 'tasks': self.bug_candidates(local, data, api, reuse=body.get('background') is True),
                     'account': local.get('zentao_account') or connections.settings(self.root).get('zentao_account', ''),
                     'base': connections.settings(self.root).get('zentao_url', '')}
         if name == 'bug-open':
@@ -1343,7 +1343,7 @@ class Workspace:
                 raise ValueError('尚未连接禅道，请先保存禅道连接。')
             before = configuration(self.root)
             try:
-                result = assigned_work(connections.ZenTao(self.root))
+                result = assigned_work(connections.ZenTao(self.root), reuse=body.get('background') is True)
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
             if before != configuration(self.root):

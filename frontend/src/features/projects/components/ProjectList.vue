@@ -21,7 +21,7 @@ const isAdmin = computed(() => store.snapshot.role === 'admin')
       <span v-if="isAdmin" class="hint">这里是本工作台绑定过的产品和节点。禅道的完整产品树在「项目总览」。</span>
       <span v-else class="actions">
         <button type="button" class="quiet" data-action="nav" data-id="settings" data-section="workspace"><BaseIcon :path="icons.code || ''" />本机工作区</button>
-        <button type="button" class="quiet" data-action="nav" data-id="skills" data-section="skills"><BaseIcon :path="icons.books || ''" />Skills 仓库</button>
+        <button type="button" class="quiet" data-action="nav" data-id="settings" data-section="skills"><BaseIcon :path="icons.books || ''" />Skills 仓库</button>
       </span>
     </div>
     <div class="stack" id="project-list">

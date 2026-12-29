@@ -30,6 +30,30 @@ class Rejected(ZenTaoError):
     """The worklog endpoint explicitly rejected the form."""
 
 
+# Short-lived reuse of the two「指派给我」lists. After a sign-in the shell runs sync → project-sync
+# → bugs-state back to back; each opens its own client (one login each) and reads the same pages.
+# A background chain may reuse a reading made moments ago; an explicit user refresh never does,
+# because the user asked for fresh numbers. Keyed by site + account so two configurations never mix.
+LIST_TTL = 60
+_LIST_CACHE = {}  # (base, account, name) -> (timestamp, rows)
+
+
+def cached_list(base, account, name, read, *, reuse=False):
+    """Return ``read()``'s rows, reusing a reading younger than ``LIST_TTL`` when ``reuse`` is set."""
+    key = (base, account, name)
+    now = time.time()
+    hit = _LIST_CACHE.get(key)
+    if reuse and hit and now - hit[0] < LIST_TTL:
+        return list(hit[1])
+    rows = read()
+    _LIST_CACHE[key] = (now, rows)
+    return list(rows)
+
+
+def forget_lists():
+    _LIST_CACHE.clear()
+
+
 class SameSiteRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(req.full_url)[:2] != urlsplit(newurl)[:2]:
@@ -408,8 +432,11 @@ class ZenTao:
         result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
         return result
 
-    def assigned(self):
+    def assigned(self, *, reuse=False):
         """Read all pages of My tasks. Check ownership even if the server ignores the filter."""
+        return cached_list(self.base, self.account, 'assigned', self._assigned, reuse=reuse)
+
+    def _assigned(self):
         found = {}
         for page in range(1, 101):
             data = self.view(f'/my-task-assignedTo-id_desc-0-100-{page}.json')
@@ -605,7 +632,10 @@ class ZenTao:
             for a in (actions or []) if isinstance(a, dict)][-20:]
         return result
 
-    def bugs(self):
+    def bugs(self, *, reuse=False):
+        return cached_list(self.base, self.account, 'bugs', self._bugs, reuse=reuse)
+
+    def _bugs(self):
         """Every Bug assigned to the signed-in account (``我的地盘 → 我的 Bug``).
 
         The list rows do not carry product / module display names on this ZenTao build, so those

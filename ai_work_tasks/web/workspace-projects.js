@@ -421,6 +421,8 @@ function projectSummary(p, cfg) {
 function showProject(id) {
   const p=projectById(id);
   if (!p) return showProfiles();
+  // The list below is a Vue app; drop it before this function rewrites #content.
+  unmountProjects();
   openedProject=id;
   projectRowFilter = 'current';
   projectStatusFilter = 'open';
