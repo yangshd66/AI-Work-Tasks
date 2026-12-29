@@ -1785,9 +1785,13 @@ details.stories[open] summary { margin-bottom:12px }
 .account-login-cmd { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin:0; font-size:12px; color:var(--text-muted) }
 .account-login-cmd code { padding:1px 6px; border-radius:5px; background:var(--chip); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:var(--text) }
 .account-login-cmd button { min-height:24px; height:24px; padding:0 6px; font-size:11px }
-.account-list { display:flex; flex-direction:column; border:1px solid var(--border); border-radius:10px; background:var(--canvas); overflow:hidden }
+.account-list { display:flex; flex-direction:column; border:1px solid var(--border); border-radius:10px; background:var(--canvas) }
+/* No overflow:hidden here — it would clip the「…」popover that opens below the last row. */
 .account-row { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:12px 14px }
 .account-row + .account-row { border-top:1px solid var(--border) }
+.account-row:first-child { border-radius:9px 9px 0 0 }
+.account-row:last-child { border-radius:0 0 9px 9px }
+.account-row:only-child { border-radius:9px }
 .account-row.active { background:color-mix(in srgb, var(--accent) 6%, transparent) }
 .account-main { min-width:0; display:grid; gap:3px }
 .account-title { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
@@ -1799,6 +1803,20 @@ details.stories[open] summary { margin-bottom:12px }
 .account-meta { margin:0; color:var(--text-muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere }
 .account-usage { display:flex; align-items:center; gap:6px; margin:2px 0 0; color:var(--text-muted); font-size:12px; flex-wrap:wrap }
 .account-usage b { color:var(--text) }
+/* Live vendor windows (Antumi-style):「5 小时 ▬▬▬ 0%」+ reset line, one per window. */
+.account-usage.live { display:grid; gap:4px; margin-top:4px; color:var(--text-muted); font-size:12px }
+.usage-windows { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:6px 22px }
+.usage-window { display:grid; gap:3px; min-width:0 }
+.usage-window-head { display:flex; align-items:center; gap:8px; white-space:nowrap }
+.usage-window-label { min-width:38px; color:var(--text); font-weight:600; font-size:12px }
+.usage-window-head .sb-meter { flex:1; min-width:60px }
+.usage-window-head b { color:var(--text); min-width:34px; text-align:right }
+.usage-window-reset { font-size:11px; color:var(--text-muted) }
+.usage-foot { font-size:11px; color:var(--text-muted) }
+.account-usage-note { margin:2px 0 0; font-size:12px; color:var(--text-muted) }
+/* The「…」trigger must not inherit the global green summary style or grow a marker. */
+summary.menu-trigger { display:inline-flex; margin:0; color:var(--text-muted) }
+summary.menu-trigger::-webkit-details-marker, summary.menu-trigger::marker { display:none; content:'' }
 .account-actions { display:flex; align-items:center; gap:4px; flex:none; flex-wrap:wrap; justify-content:flex-end }
 .account-actions button { min-height:28px; padding:3px 8px; font-size:12px }
 /* Antumi-style「…」menu: a native <details> popover, closed on outside click / Esc. */
@@ -1808,6 +1826,8 @@ details.menu { position:relative }
 .menu-trigger:hover, details[open] > .menu-trigger { background:var(--chip); color:var(--text); border-color:var(--border-2) }
 .menu-trigger .icon { width:16px; height:16px }
 .menu-list { position:absolute; right:0; top:calc(100% + 6px); z-index:40; min-width:148px; padding:4px; border-radius:10px; border:1px solid var(--border); background:var(--canvas); box-shadow:0 8px 24px rgba(0,0,0,.14); display:flex; flex-direction:column }
+/* Near the bottom of the window the list opens upwards instead of being cut off. */
+details.menu.open-up > .menu-list { top:auto; bottom:calc(100% + 6px) }
 .menu-list button { display:flex; align-items:center; gap:8px; width:100%; min-height:32px; padding:0 10px; border:0; border-radius:7px; background:transparent; color:var(--text); font-size:13px; text-align:left; cursor:pointer }
 .menu-list button:hover { background:var(--chip) }
 .menu-list button .icon { width:14px; height:14px; color:var(--text-muted) }
@@ -1884,10 +1904,20 @@ button.text.is-loading::after { width:11px; height:11px }
 /* 叶子项目整行也是可点击的按钮（新建会话），鼠标悬停时与普通项目行一致。 */
 .chat-tree-node.leaf .chat-proj-toggle { font-weight:600 }
 .chat-tree-node.leaf .chat-proj-caret { visibility:hidden }
+/* Sub project (node) row: lighter than a product, no folder glyph, indented one step. */
+.chat-tree-node.sub > .chat-proj-row { padding-left:2px }
+.chat-tree-node.sub .chat-proj-toggle, .chat-tree-node.sub .chat-proj-static { display:flex; align-items:center; gap:6px; flex:1; min-width:0; min-height:28px; padding:2px 4px; border:0; border-radius:8px; background:transparent; color:var(--text-2); font-size:12.5px; font-weight:500; text-align:left; white-space:normal }
+.chat-tree-node.sub .chat-proj-toggle > .icon, .chat-tree-node.sub .chat-proj-static > .icon { width:14px; height:14px; color:var(--text-muted) }
+.chat-tree-node.sub .chat-proj-caret { display:inline-flex; width:12px; color:var(--text-muted) }
+.chat-tree-node.sub .chat-proj-caret .icon { width:12px; height:12px; transition:transform .12s }
+.chat-tree-node.sub .chat-proj-toggle[aria-expanded='true'] .chat-proj-caret .icon { transform:rotate(90deg) }
+.chat-tree-node.sub .chat-proj-name { color:var(--text-2); font-weight:500 }
+.chat-tree-node.sub > .chat-tree-children { margin-left:14px }
 /* .chat-item 的基础样式在后面声明，这里用更高的选择器优先级覆盖目录树里的会话行。 */
 .chat-item.chat-leaf { align-items:center; gap:6px; padding:5px 8px; border-radius:8px; border:1px solid transparent }
 .chat-item.chat-leaf .chat-item-main { gap:0 }
 .chat-item.chat-leaf .chat-item-title { font-size:12.5px; font-weight:400; line-height:1.45 }
+.chat-leaf-repo { display:block; font-size:11px; line-height:1.3; color:var(--text-3); font-family:ui-monospace,SFMono-Regular,Menlo,monospace }
 .chat-item.chat-leaf.selected .chat-item-title { font-weight:600 }
 .chat-item.chat-leaf .chat-item-state { flex:none; padding:0 }
 .chat-item.chat-leaf .chat-item-state i { width:6px; height:6px }

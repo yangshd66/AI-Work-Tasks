@@ -55,6 +55,7 @@ const icons = {
   clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
   chart:'M4 20V10m5 10V4m5 16v-7m5 7V8',
   folder:'M3 7V5q0-1 1-1h5l2 3h9q1 0 1 1v10q0 2-2 2H5q-2 0-2-2ZM3 10h18',
+  layer:'m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5',
   archive:'M3 4h18v5H3zM5 9v10q0 1 1 1h12q1 0 1-1V9m-9 4h4',
   books:'M4 4h4v16H4zM11 4v16M14 5l4-1 3 15-4 1z',
   settings:'M4 6h10m4 0h2M4 12h3m4 0h9M4 18h8m4 0h4M18 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM11 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM16 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
@@ -77,7 +78,7 @@ const icons = {
   terminal:'m5 8 4 4-4 4m6 0h6', account:'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20a8 8 0 0 1 16 0',
   key:'M15 9a5 5 0 1 0-4.7 5L12 16l2 2h3v-3l-2-2-2-2',
   stop:'M7 7h10v10H7z', filter:'M4 6h16M7 12h10M10 18h4', image:'M4 5h16v14H4zM8 11l3 3 2-2 3 3M9 8h.01',
-  more:'M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4Zm0 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z',
+  more:'M6 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm6 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm6 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z',
 };
 const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
   <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -787,10 +788,16 @@ function relativeTime(value) {
 function usageTip(account) {
   const usage = account.usage || {};
   const pct = typeof usage.percent === 'number' ? usage.percent : null;
+  const live = (account.live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
   const lines = [];
   lines.push(`${account.agent_name || account.agent || '账号'} · ${account.label || account.email || account.id || ''}`.trim());
+  if (live.length) {
+    for (const w of live) lines.push(`${WINDOW_LABEL[w.kind] || w.kind}已用 ${Math.round(w.used_percent)}%${w.reset_at ? ` · ${relativeReset(w.reset_at)}` : ''}`);
+    if (account.live?.fetched_at) lines.push(agoText(account.live.fetched_at));
+    return {pct: live[0].used_percent, lines};
+  }
   if (pct !== null) lines.push(`本月已用 ${pct}%`);
-  else lines.push('本月用量未统计');
+  else lines.push(account.live?.reason || '本月用量未统计');
   if (usage.reset_at) lines.push(`额度重置 ${usage.reset_at}`);
   lines.push(usage.updated_at ? `更新于 ${String(usage.updated_at).slice(0, 16).replace('T', ' ')}` : '还没有记录用量');
   return {pct, lines};
@@ -802,11 +809,16 @@ function statusbar() {
   const account = statusAccount();
   const accountLabel = account ? (account.label || account.email || account.agent_name || account.agent || '当前账号') : '未绑定账号';
   const accountPct = account && typeof account.usage?.percent === 'number' ? account.usage.percent : null;
+  // Live vendor windows first (Codex「5h 16% · 本周 3%」like Antumi's status bar); the manual「本月」
+  // number only when there is nothing to read from the vendor.
+  const liveWindows = (account?.live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
+  const liveText = liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind} <b>${Math.round(w.used_percent)}%</b>`).join(' · ');
+  const accountUsageHTMLStatus = liveText || `本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b>`;
   const monthPct = monthPercent(state.today);
   const tip = account ? usageTip(account) : null;
   const accountTip = account
-    ? [`${account.agent_name || ''} · ${accountLabel}`, `本月 ${accountPct === null ? '未统计' : accountPct + '%'}`, tip.lines.slice(2).join(' · ') || '点击到「设置 → 账号」记录用量'].filter(Boolean).join('|')
-    : '还没有绑定账号。|绑定后底部状态栏会显示当前账号的本月用量。';
+    ? [`${account.agent_name || ''} · ${accountLabel}`, liveText ? liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind}已用 ${Math.round(w.used_percent)}%${w.reset_at ? '，' + relativeReset(w.reset_at) : ''}`).join(' · ') : `本月 ${accountPct === null ? '未统计' : accountPct + '%'}`, tip.lines.slice(2).join(' · ') || (liveText ? '' : '点击到「设置 → 账号」记录用量')].filter(Boolean).join('|')
+    : '还没有绑定账号。|绑定后底部状态栏会显示当前账号的用量。';
   const monthTip = [`本月工时占 8h × 当月已过工作日的比例`, `已记录 ${fmtHours(usage.month)}h · ${monthPct}%`, '点击查看今日工时'].join('|');
   return `<footer class="statusbar" role="status" aria-label="状态栏">
     <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" data-tip="${h(updates ? `发现 ${updates} 项外部智能体更新 · 点击打开外部智能体设置` : '外部智能体均为最新 · 点击打开外部智能体设置')}">${art('mark')}<span>${updates ? `有 ${updates} 项更新` : '已是最新'}</span></button>
@@ -817,7 +829,7 @@ function statusbar() {
       <span class="sb-item" data-tip="${h(monthTip)}"><span class="sb-meter" aria-hidden="true"><i style="width:${monthPct}%"></i></span>本月 <b>${monthPct}%</b><small>（${h(fmtHours(usage.month))}h）</small></span>
       <span class="sb-sep" aria-hidden="true"></span>
       <button type="button" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" data-tip="${h(accountTip)}">
-        ${icon('account')}账号 <b>${h(accountLabel)}</b> 本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b></button>
+        ${icon('account')}账号 <b>${h(accountLabel)}</b> ${accountUsageHTMLStatus}</button>
     </div>
     <span class="sb-spacer"></span>
     <div class="sb-actions">
@@ -2669,67 +2681,130 @@ function chatsNav() {
   const count = brief.running ? `<b class="chip-run" title="${brief.running} 个会话执行中">${brief.count || ''}</b>` : `<b id="chat-count">${brief.count || ''}</b>`;
   return `<button type="button" data-action="nav" ${data('sessions')} class="nav ${page === 'sessions' ? 'active' : ''}">${icon('terminal')}会话${count}</button>`;
 }
-/* 会话侧栏（仿 Codex）：本地项目目录树 — 项目 / 子项目（子模块）/ 任务 / 会话。
-   项目由后端扫描本机代码目录得到（chatState.projects），会话与任务按工作目录挂到对应项目下；
-   点项目右侧的 + 在对应目录新建会话，点任务打开已有会话或按任务生成一条。 */
+/* 会话侧栏目录树：产品 → 节点（子项目）→ 任务 → 会话，三层，不再把 git 子模块当子项目。
+   产品 = 产品树里有代码目录的顶层条目（state.profiles, parent_id 为空）；节点 = 挂在产品下的子项目
+   （parent_id 指向产品，zentao_id 即禅道 execution）；任务按 profile_id / project_id 落到节点下；
+   会话按 cwd 落到产品下，再按 task_key 挂到任务下。没登记进产品树、但确实是 git 仓库的代码目录
+   仍然列出来（chatState.projects），保证任何目录都能开会话。 */
 const chatProjects = () => (chatState?.projects || []).slice();
 function chatProjectTree() {
-  const nodes = new Map();
-  for (const p of chatProjects()) nodes.set(p.path, {...p, children: [], tasks: [], sessions: []});
-  const roots = [];
-  for (const node of nodes.values()) {
-    const parent = node.parent ? nodes.get(node.parent) : null;
-    if (parent && parent !== node) parent.children.push(node); else roots.push(node);
+  const profiles = (state?.profiles || []).filter(p => !p.parent_id);
+  const nodes = (state?.profiles || []).filter(p => p.parent_id);
+  const folders = new Map();
+  // 1) every registered product with a code folder is a root
+  for (const p of profiles) {
+    if (!p.local_path) continue;
+    folders.set(p.local_path, {id: p.id, name: p.project || p.local_path.split('/').pop(), path: p.local_path,
+      branch: '', parent: '', profile: p, children: [], tasks: [], sessions: [], registered: true});
   }
-  const byDepth = [...nodes.values()].sort((a, b) => b.path.length - a.path.length);
-  const owner = path => path ? (byDepth.find(p => path === p.path || path.startsWith(p.path + '/')) || null) : null;
+  // 2) git checkouts directly under the registered roots that are not a product themselves stay
+  //    reachable (so any repo can host a session). The root folder itself — e.g. ~/company-in,
+  //    which merely contains the products — is not a project and is skipped.
+  for (const q of chatProjects()) {
+    if (!q.nested || [...folders.keys()].some(path => path === q.path)) continue;
+    folders.set(q.path, {id: q.id, name: q.name, path: q.path, branch: q.branch || '', parent: '',
+      profile: null, children: [], tasks: [], sessions: [], registered: false});
+  }
+  const roots = [...folders.values()].filter(r => r.registered);
+  // Repos under the roots that are not registered products: still usable for sessions, but kept
+  // apart from the product tree so the sidebar reads 产品 → 子项目 → 任务 and nothing else.
+  const extra = [...folders.values()].filter(r => !r.registered);
+  const owner = path => {
+    if (!path) return null;
+    const hit = list => list.find(p => path === p.path || path.startsWith(p.path + '/'));
+    return hit(roots) || hit(extra) || null;
+  };
+  // nodes (sub projects) under their product; they carry no folder of their own
+  for (const n of nodes) {
+    const parent = roots.find(r => r.profile && r.profile.id === n.parent_id);
+    if (parent) parent.children.push({id: n.id, name: n.project || n.zentao_id || '子项目', zentao_id: n.zentao_id, tasks: [], sessions: []});
+  }
+  const byPath = new Map(roots.map(r => [r.path, r]));
   const other = [];
   for (const s of chatSessions()) {
-    const node = owner(s.cwd || '');
-    if (node) node.sessions.push(s); else other.push(s);
+    const root = owner(s.cwd || '');
+    if (root) root.sessions.push(s); else other.push(s);
   }
   const boundKeys = new Set(chatSessions().map(s => s.task_key).filter(Boolean));
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
   for (const task of (state?.tasks || [])) {
     if (task.archived) continue;
-    const node = owner(task.local_path || '');
-    if (!node) continue;
+    const root = owner(task.local_path || '');
+    if (!root) continue;
     const openTask = !['done', 'closed', 'cancel'].includes(task.status || '') || boundKeys.has(task.key);
-    if (openTask) node.tasks.push(task);
+    if (!openTask) continue;
+    // A task belongs to a node when its profile (or ZenTao execution) names one; otherwise to the product.
+    let node = root.children.find(c => c.id === task.profile_id)
+      || root.children.find(c => c.zentao_id && c.zentao_id === String(task.project_id || ''));
+    (node || root).tasks.push(task);
+  }
+  // Sessions filed under a non-product repo are listed in「其他会话」with the repo name, not as a
+  // top-level product row.
+  for (const repo of extra) {
+    for (const s of repo.sessions) other.push({...s, _repo: repo.name});
   }
   return {roots, other};
 }
 function chatLeafHTML(s) {
   const active = chatSession?.id === s.id;
   const running = s.status === 'running';
-  const tip = [s.agent_name || s.agent, s.task_name ? '任务：' + s.task_name : '', s.updated ? relativeTime(s.updated) : ''].filter(Boolean).join(' · ');
+  const tip = [s.agent_name || s.agent, s.task_name ? '任务：' + s.task_name : '', s._repo ? '目录：' + s._repo : '', s.updated ? relativeTime(s.updated) : ''].filter(Boolean).join(' · ');
   return `<button type="button" class="chat-item chat-leaf${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)} data-tip="${h(tip)}">
-    <span class="chat-item-main"><span class="chat-item-title clip">${h(s.title || '新会话')}</span></span>
+    <span class="chat-item-main">${s._repo ? `<small class="chat-leaf-repo clip">${h(s._repo)}</small>` : ''}<span class="chat-item-title clip">${h(s.title || '新会话')}</span></span>
     ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
   </button>`;
 }
-function chatNodeHTML(node) {
-  const children = [...node.children].sort((a, b) => a.name.localeCompare(b.name, 'zh'));
-  const sorted = node.sessions.slice().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+function chatTaskGroupHTML(task, bound) {
+  return `<div class="chat-task-group">
+      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h([task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · '))}">
+        ${icon('tasks')}<span class="clip">${h(task.name || task.key)}</span>
+      </button>
+      ${bound.map(chatLeafHTML).join('')}</div>`;
+}
+function chatSessionsFor(node, sorted, withLoose = true) {
   const taken = new Set();
   const tasks = node.tasks.map(task => {
     const bound = sorted.filter(s => s.task_key === task.key);
     bound.forEach(s => taken.add(s.id));
     return {task, bound};
   });
-  const loose = sorted.filter(s => !taken.has(s.id));
-  // 任务（及其绑定的会话）和普通会话排在子模块前面，常用内容不会被长长的子模块列表压到下面。
-  const content = `${tasks.map(({task, bound}) => `<div class="chat-task-group">
-      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h([task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · '))}">
-        ${icon('tasks')}<span class="clip">${h(task.name || task.key)}</span>
+  // Sessions are filed by cwd (a folder), so only a product row — never a node — lists loose ones.
+  return {tasks, loose: withLoose ? sorted.filter(s => !taken.has(s.id)) : []};
+}
+/* A node (sub project) row: name + its tasks. Nodes have no folder, so there is no「+」here. */
+function chatNodeChildHTML(node, sorted) {
+  const {tasks} = chatSessionsFor(node, sorted, false);
+  const content = tasks.map(({task, bound}) => chatTaskGroupHTML(task, bound)).join('');
+  const open = chatTreeState.has('node:' + node.id) ? chatTreeState.get('node:' + node.id) : true;
+  if (!content) {
+    return `<div class="chat-tree-node sub leaf" data-node="${h(node.id)}">
+      <div class="chat-proj-row"><div class="chat-proj-static"><span class="chat-proj-caret"></span>${icon('layer')}<span class="chat-proj-name clip">${h(node.name)}</span></div></div>
+    </div>`;
+  }
+  return `<div class="chat-tree-node sub" data-node="${h(node.id)}">
+    <div class="chat-proj-row">
+      <button type="button" class="chat-proj-toggle" data-action="chat-node-toggle" data-node="${h(node.id)}" aria-expanded="${open}" data-tip="${h(node.name)}">
+        <span class="chat-proj-caret">${icon('chevron')}</span>${icon('layer')}<span class="chat-proj-name clip">${h(node.name)}</span>
       </button>
-      ${bound.map(chatLeafHTML).join('')}</div>`).join('')}${loose.map(chatLeafHTML).join('')}`;
-  const inner = `${content}${children.map(chatNodeHTML).join('')}`;
+    </div>
+    <div class="chat-tree-children"${open ? '' : ' hidden'}>${content}</div>
+  </div>`;
+}
+function chatNodeHTML(node) {
+  const sorted = node.sessions.slice().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  const children = node.children.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+  // Sessions bound to a node's task must not also appear as「loose」on the product row.
+  const nodeKeys = new Set(children.flatMap(c => c.tasks.map(t => t.key)));
+  const productSessions = sorted.filter(s => !(s.task_key && nodeKeys.has(s.task_key)));
+  const {tasks, loose} = chatSessionsFor(node, productSessions);
+  // Product: its own tasks/sessions first, then the sub projects (nodes) beneath.
+  const content = `${tasks.map(({task, bound}) => chatTaskGroupHTML(task, bound)).join('')}${loose.map(chatLeafHTML).join('')}${children.map(c => chatNodeChildHTML(c, sorted)).join('')}`;
   const folder = `${icon('folder')}
         <span class="chat-proj-name clip">${h(node.name)}</span>
         ${node.branch ? `<small class="chat-proj-branch clip" data-tip="${h('分支：' + node.branch)}">${h(node.branch)}</small>` : ''}`;
   const add = `<button type="button" class="mini chat-proj-add" data-action="chat-new-in" data-path="${h(node.path)}" aria-label="在 ${h(node.name)} 新建会话" data-tip="在 ${h(node.name)} 新建会话">${icon('plus')}</button>`;
-  // 叶子项目（没有子项目、任务和会话）整行就是「在它目录里新建会话」，和右侧 + 一样。
-  if (!inner) {
+  // 叶子产品（没有子项目、任务和会话）整行就是「在它目录里新建会话」，和右侧 + 一样。
+  if (!content) {
     return `<div class="chat-tree-node leaf" data-path="${h(node.path)}">
       <div class="chat-proj-row">
         <button type="button" class="chat-proj-toggle" data-action="chat-new-in" data-path="${h(node.path)}" data-tip="在 ${h(node.name)} 新建会话">
@@ -2738,16 +2813,15 @@ function chatNodeHTML(node) {
       </div>
     </div>`;
   }
-  // 顶层目录始终展开；子项目默认只在有任务或会话时展开，其余保持折叠，点击即可展开。
-  const open = chatTreeState.has(node.path) ? chatTreeState.get(node.path)
-    : (!node.parent || tasks.length > 0 || loose.length > 0);
+  // 顶层目录始终展开。
+  const open = chatTreeState.has(node.path) ? chatTreeState.get(node.path) : true;
   return `<div class="chat-tree-node" data-path="${h(node.path)}">
     <div class="chat-proj-row">
       <button type="button" class="chat-proj-toggle" data-action="chat-folder" data-path="${h(node.path)}" aria-expanded="${open}" data-tip="${h([node.name, node.branch ? '分支：' + node.branch : '', node.path].filter(Boolean).join(' · '))}">
         <span class="chat-proj-caret">${icon('chevron')}</span>${folder}
       </button>${add}
     </div>
-    <div class="chat-tree-children"${open ? '' : ' hidden'}>${inner}</div>
+    <div class="chat-tree-children"${open ? '' : ' hidden'}>${content}</div>
   </div>`;
 }
 function chatListBodyHTML() {
@@ -3650,11 +3724,58 @@ async function reloadChatProviders() {
 
 /* ---- 账号：把不同模型的账号绑定到对应智能体，记录额度用量，并在当前账号用完时切换。 ---- */
 const loginText = value => value === 'in' ? '已登录' : value === 'out' ? '未登录' : '无法确认登录状态';
+/* Window labels as the vendors' own /status screens name them. */
+const WINDOW_LABEL = {session: '5 小时', daily: '每天', weekly: '本周', monthly: '本月'};
+const WINDOW_ORDER = {session: 0, daily: 1, weekly: 2, monthly: 3};
+/* One vendor usage window →「5h ▬▬▬ 0%」+ reset line, like Antumi's usage popover. */
+function liveWindowRow(w) {
+  const label = WINDOW_LABEL[w.kind] || w.kind;
+  return `<div class="usage-window">
+    <div class="usage-window-head"><span class="usage-window-label">${h(label)}</span>
+      <span class="sb-meter" aria-hidden="true"><i style="width:${Number(w.used_percent) || 0}%"></i></span>
+      <b>${Math.round(Number(w.used_percent) || 0)}%</b></div>
+    ${w.reset_at ? `<div class="usage-window-reset">${relativeReset(w.reset_at)}</div>` : ''}
+  </div>`;
+}
+function relativeReset(text) {
+  const at = new Date(text.replace(' ', 'T'));
+  if (isNaN(at)) return `重置于 ${text}`;
+  const mins = Math.max(0, Math.round((at - Date.now()) / 60000));
+  if (mins < 60) return `${mins} 分钟后重置（今天 ${text.slice(11, 16)}）`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `${hours} 小时后重置（${weekdayName(at)} ${text.slice(11, 16)}）`;
+  return `${Math.round(hours / 24)} 天后重置（${weekdayName(at)} ${text.slice(11, 16)}）`;
+}
+function weekdayName(at) {
+  return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][at.getDay()] + ' ' + `${at.getMonth() + 1}月${at.getDate()}日`;
+}
+/* The usage block of a card: live vendor windows when we have them, else the manual「本月已用」row. */
+function accountUsageHTML(a) {
+  const live = a.live;
+  const windows = (live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
+  if (windows.length) {
+    return `<div class="account-usage live" data-tip="${h(usageRowTip(a))}">
+      <div class="usage-windows">${windows.map(liveWindowRow).join('')}</div>
+      <div class="usage-foot">${live.fetched_at ? agoText(live.fetched_at) : ''}${a.plan ? ` · ${h(a.plan)}` : ''}</div>
+    </div>`;
+  }
+  const pct = typeof a.usage?.percent === 'number' ? a.usage.percent : null;
+  const manual = pct !== null || a.usage?.reset_at
+    ? `<p class="account-usage" data-tip="${h(usageRowTip(a))}"><span class="sb-meter" aria-hidden="true"><i style="width:${pct ?? 0}%"></i></span> 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>`
+    : '';
+  const why = live?.reason ? `<p class="account-usage-note">${h(live.reason)}</p>` : '';
+  return manual + why;
+}
+function agoText(epoch) {
+  const mins = Math.max(0, Math.round((Date.now() / 1000 - Number(epoch)) / 60));
+  return mins < 1 ? '刚刚更新' : mins < 60 ? `${mins} 分钟前更新` : `${Math.round(mins / 60)} 小时前更新`;
+}
 /* 用量悬停：鼠标停在用量条或状态栏账号上时展示明细，像 Antumi 的账号用量卡片。 */
 function usageRowTip(a) {
   const pct = typeof a.usage?.percent === 'number' ? a.usage.percent : null;
   const lines = [`${a.agent_name || a.agent || '账号'} · ${a.label || a.email || ''}`.trim()];
-  lines.push(pct === null ? '本月 未统计' : `本月已用 ${pct}%`);
+  for (const w of a.live?.windows || []) lines.push(`${WINDOW_LABEL[w.kind] || w.kind}：已用 ${Math.round(w.used_percent)}%${w.reset_at ? `，${w.reset_at} 重置` : ''}`);
+  if (!(a.live?.windows || []).length) lines.push(pct === null ? (a.live?.reason || '本月 未统计') : `本月已用 ${pct}%`);
   if (a.plan) lines.push(`套餐 / 说明：${a.plan}`);
   if (a.email && a.email !== a.label) lines.push(`登录标识：${a.email}`);
   if (a.usage?.reset_at) lines.push(`额度重置：${a.usage.reset_at}`);
@@ -3680,12 +3801,13 @@ function accountRow(a) {
         ${virtual ? '<span class="account-badge" title="这是工具自身的登录记录，还没有在这里绑定账号">本机登录</span>' : ''}
       </div>
       <p class="account-meta">${a.email && a.email !== a.label ? h(a.email) : ''}${a.plan ? ' · ' + h(a.plan) : ''}${a.model ? ' · 模型 ' + h(a.model) : ''}${a.base_url ? ' · ' + h(a.base_url) : ''}${a.has_key ? ' · API Key 已保存在系统凭据库' : ''}${a.login_account && a.agent !== 'custom' && a.login_account !== a.label ? ' · 本机登录 ' + h(a.login_account) : ''}</p>
-      ${a.usage?.percent !== null && a.usage?.percent !== undefined || a.usage?.reset_at ? `<p class="account-usage" data-tip="${h(usageRowTip(a))}"><span class="sb-meter" aria-hidden="true"><i style="width:${pct ?? 0}%"></i></span> 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>` : ''}
+      ${accountUsageHTML(a)}
     </div>
     <div class="account-actions">
       <details class="menu account-menu">
         <summary class="menu-trigger" aria-label="账号操作" title="更多操作">${icon('more')}</summary>
         <div class="menu-list" role="menu">
+          ${a.agent !== 'custom' && (a.login === 'in' || virtual) ? button('account-usage-refresh', '刷新用量', 'sync', '', `data-agent="${h(a.agent)}"`) : ''}
           ${canLogin ? button('agent-login-start', '重新登录', 'key', '', `data-agent="${h(a.agent)}"`) : ''}
           ${button('account-rename', '改名', 'edit', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
           ${button('account-usage-open', '记录用量', 'chart', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
@@ -3853,8 +3975,25 @@ async function loadAgents() {
   try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
   if (page === 'settings' && settingsSection === 'agents') renderSettingsBody();
 }
+let usagePrimed = false;
 async function loadAccounts() {
   try { accountsState = await post('accounts-state'); } catch (error) { accountsState = {accounts: [], groups: [], standalone: [], autoSwitch: false, error: error.message}; }
+  if (page === 'settings' && settingsSection === 'accounts') renderSettingsBody();
+  // First visit: the server has no cached vendor reading yet — fetch it in the background so the
+  // cards fill in with real「5h / 本周」windows instead of waiting for a manual refresh.
+  if (!usagePrimed && !accountsState?.error) { usagePrimed = true; refreshUsage(''); }
+}
+/* Ask the server to re-read the vendors' usage endpoints (one agent or all); shows a spinner on the card. */
+async function refreshUsage(agent) {
+  if (accountsState?.refreshing) return;
+  accountsState = {...accountsState, refreshing: agent || 'all'};
+  try {
+    accountsState = await post('account-usage-refresh', {agent: agent || ''});
+  } catch (error) {
+    accountsState = {...accountsState, refreshing: ''};
+    notice(error.message, true);
+  }
+  if (accountsState) accountsState = {...accountsState, refreshing: ''};
   if (page === 'settings' && settingsSection === 'accounts') renderSettingsBody();
 }
 async function checkAgentUpdates(b) {
@@ -4420,6 +4559,14 @@ async function dispatch(b) {
       if (side) side.innerHTML = chatListHTML();
       break;
     }
+    case 'chat-node-toggle': {
+      const key = 'node:' + (b.dataset.node || '');
+      if (!b.dataset.node) break;
+      chatTreeState.set(key, b.getAttribute('aria-expanded') !== 'true');
+      const side = $('#chat-side');
+      if (side) side.innerHTML = chatListHTML();
+      break;
+    }
     case 'chat-new-in': await openChatForNew('new', b.dataset.path || ''); break;
     case 'chat-task-new': await openChatForTask(id || ''); break;
     case 'chat-pop': {
@@ -4620,6 +4767,7 @@ async function dispatch(b) {
       notice('账号已删除。');
       break;
     }
+    case 'account-usage-refresh': await refreshUsage(b.dataset.agent || ''); break;
     case 'account-usage-open': accountUsageDialog(id, b.dataset.agent || ''); break;
     case 'account-rename': accountRenameDialog(id, b.dataset.agent || ''); break;
     case 'account-rename-save': {
@@ -5028,6 +5176,17 @@ document.addEventListener('mousedown', event => {
 document.addEventListener('click',event=>{
   //「…」menus: close any open one when clicking elsewhere (Antumi-style popover behaviour).
   $$('details.menu[open]').forEach(d => { if (!d.contains(event.target)) d.open = false; });
+  // A menu that would run past the bottom of the window opens upwards instead.
+  const toggled = event.target.closest?.('details.menu > summary');
+  if (toggled) {
+    const menu = toggled.parentElement;
+    requestAnimationFrame(() => {
+      const list = menu.querySelector('.menu-list');
+      if (!list) return;
+      const room = window.innerHeight - menu.getBoundingClientRect().bottom;
+      menu.classList.toggle('open-up', room < list.offsetHeight + 16);
+    });
+  }
   const b=event.target.closest('[data-action], [data-role]');
   if (!b || b.disabled || busy) return;
   const action=b.dataset.action;

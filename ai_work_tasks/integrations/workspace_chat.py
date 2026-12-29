@@ -1204,26 +1204,6 @@ def _git_branch(folder, marker):
     return name[:80]
 
 
-def _submodules(folder):
-    """Sub-module paths declared in ``.gitmodules`` that are checked out on disk."""
-    config = Path(folder) / '.gitmodules'
-    if not config.is_file():
-        return []
-    found = []
-    try:
-        text = config.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return []
-    for line in text.splitlines():
-        match = re.match(r'\s*path\s*=\s*(.+?)\s*$', line)
-        if not match:
-            continue
-        child = (Path(folder) / match[1]).resolve()
-        if child.is_dir() and _git_dir(child):
-            found.append(child)
-    return found
-
-
 def _checkout(folder, root, parent=''):
     marker = _git_dir(folder)
     if not marker:
@@ -1234,8 +1214,13 @@ def _checkout(folder, root, parent=''):
 
 
 def _scan_projects(root):
-    """Folders the user works in: registered roots, the Git checkouts directly under each root and
-    their checked-out sub-modules. Each entry also notes whether a folder is a Git repository."""
+    """Folders the user works in: registered roots and the Git checkouts directly under each root.
+
+    Only the product-level folders are listed — the session tree shows 产品 → 节点 → 任务, and the
+    nodes come from the product tree (``profiles`` with a ``parent_id``), not from the file system.
+    Checked-out sub-modules used to be listed here as「子项目」, which made the tree a wall of
+    ``su-ai / su-shell / …`` folders nobody navigates by.
+    """
     from ai_work_tasks.core.workspace_connections import git_roots
     from ai_work_tasks.runtime import configuration
     roots = git_roots(configuration(root))
@@ -1254,9 +1239,6 @@ def _scan_projects(root):
                                                         path=str(folder), root=str(base), parent=parent,
                                                         branch='', nested=folder != Path(base))
         rows.append(entry)
-        if entry['branch'] is not None and _git_dir(folder):
-            for child in _submodules(folder):
-                add(child, base, str(folder))
 
     for base in roots:
         base = Path(base)

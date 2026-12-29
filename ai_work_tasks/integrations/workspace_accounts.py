@@ -6,8 +6,9 @@ whether to switch to the next account when the current one has used up its quota
 OpenAI-compatible providers can also be registered with a base URL + model + API key; the key is
 stored in the system keyring (never returned to the browser).
 
-Usage percentages are either read from nothing (``null`` → shown as 未统计) or entered manually;
-this module never invents a quota number.
+Usage percentages come from two places: a **live reading** from the vendor's usage endpoint
+(``workspace_usage`` — Codex, Cursor, Claude Code subscriptions; cached for a few minutes), or a
+number the user entered by hand for tools that publish nothing. This module never invents a quota.
 """
 import re
 import time
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 from ai_work_tasks.runtime import atomic, configuration, json_text, now
 from ai_work_tasks.core.workspace_connections import forget_secret
 from ai_work_tasks.integrations import workspace_agents as agents
+from ai_work_tasks.integrations import workspace_usage
 
 # Built-in agents (their login lives in the tool's own config) plus one custom provider type.
 AGENT_IDS = tuple(item['id'] for item in agents.AGENTS) + ('custom',)
@@ -71,6 +73,7 @@ def _public(row, block, meta):
         percent = None
     else:
         percent = max(0, min(100, int(round(percent))))
+    live = workspace_usage.cached(agent) if agent != 'custom' else None
     return dict(id=ident, agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
                 label=str(row.get('label') or ''),
                 email=str(row.get('email') or ''), plan=str(row.get('plan') or ''),
@@ -81,6 +84,7 @@ def _public(row, block, meta):
                 login_account=str(info.get('login_account') or '') if agent != 'custom' else str(row.get('email') or ''),
                 usage=dict(percent=percent, reset_at=str(usage.get('reset_at') or ''),
                            updated_at=str(usage.get('updated_at') or '')),
+                live=live,
                 note=('本机工具登录' if agent != 'custom' else 'API Key 存于系统凭据库'))
 
 
@@ -109,12 +113,15 @@ def state(root):
         # the account, can「重新登录」or「改名」(which creates a bound row) — instead of the
         # agent silently disappearing from this page.
         virtual = None
+        live = workspace_usage.cached(agent)
         if agent != 'custom' and not mine and login == 'in':
             virtual = dict(id='', agent=agent, agent_name=AGENT_NAMES.get(agent, agent),
-                           label=login_account or AGENT_NAMES.get(agent, agent), email=login_account, plan='',
+                           label=login_account or AGENT_NAMES.get(agent, agent), email=login_account,
+                           plan=(live or {}).get('plan') or '',
                            model='', base_url='', has_key=False, created_at='', active=True,
                            login='in', login_account=login_account,
-                           usage=dict(percent=None, reset_at='', updated_at=''), note='本机工具登录', virtual=True)
+                           usage=dict(percent=None, reset_at='', updated_at=''), live=live,
+                           note='本机工具登录', virtual=True)
             mine = [virtual]
             items.append(virtual)
             standalone.append(dict(id=agent, name=AGENT_NAMES.get(agent, agent),
@@ -329,5 +336,12 @@ def action(root, name, body):
         return state(root)
     if name == 'accounts-autoswitch':
         set_auto_switch(root, body.get('enabled'))
+        return state(root)
+    if name == 'account-usage-refresh':
+        # Ask the vendor for fresh numbers (one agent, or every agent we can read).
+        wanted = str(body.get('agent') or '').strip()
+        for agent in ([wanted] if wanted else list(workspace_usage.READERS)):
+            if agent in workspace_usage.READERS:
+                workspace_usage.reading(agent, force=True)
         return state(root)
     raise ValueError('账号操作不存在。')

@@ -164,23 +164,42 @@ def _is_mach_o(path):
     return head in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xce\xfa\xed\xfe', b'\xfe\xed\xfa\xcf')
 
 
-def gatekeeper_verdict(exe):
-    """Return dict(ok, reason, path, fix) for an executable on macOS without running it.
+def _quarantined(path):
+    """True when the file still carries the quarantine flag Gatekeeper acts on.
 
-    Only native Mach-O binaries are assessed (see ``_is_mach_o``); a signed-but-unnotarised one
-    is what triggers the「已阻止恶意软件」dialog. Cached per path for the process lifetime —
-    the verdict only changes when the user un-quarantines or re-installs the file.
+    ``spctl --assess`` only looks at signature + notarisation: an un-notarised binary keeps
+    answering ``Unnotarized Developer ID`` forever, even after the user has already allowed it
+    (System Settings →「仍要打开」, or ``xattr -dr com.apple.quarantine``) and it launches
+    fine. Gatekeeper itself only stops a launch while the quarantine xattr is present, so that
+    flag — not ``spctl`` alone — decides whether the tool is really blocked.
+    """
+    try:
+        return any(name == 'com.apple.quarantine' for name in os.listxattr(path))
+    except (OSError, AttributeError):
+        return False
+
+
+def gatekeeper_verdict(exe):
+    """Return dict(ok, reason, path, fix, quarantined, notarized) for an executable on macOS without running it.
+
+    Only native Mach-O binaries are assessed (see ``_is_mach_o``). A binary is *blocked* only
+    when it is un-notarised **and** still carries the quarantine flag; once the user has allowed
+    it the flag is gone and ``spctl`` keeps saying ``Unnotarized`` although the tool runs fine,
+    so that state is reported as ``ok`` with ``notarized=False``. Cached per path for the
+    process lifetime (the flag only changes when the user un-quarantines or re-installs).
     """
     real = _realpath(exe)
     cached = _GATEKEEPER_CACHE.get(real)
     if cached and time.time() - cached[0] < 300:
         return cached[1]
-    verdict = dict(ok=True, reason='', path=real, fix='')
+    verdict = dict(ok=True, reason='', path=real, fix='', quarantined=False, notarized=True)
     if sys.platform == 'darwin' and real:
         target = _codex_native_binary(real) if 'codex' in Path(real).name else ''
         target = target or (real if _is_mach_o(real) else '')
         verdict['path'] = target
         if target:
+            quarantined = _quarantined(target)
+            verdict['quarantined'] = quarantined
             spctl = shutil.which('spctl')
             if spctl:
                 try:
@@ -190,37 +209,44 @@ def gatekeeper_verdict(exe):
                 except (OSError, subprocess.SubprocessError):
                     text = ''
                     result = None
+                lower = text.lower()
                 if result is not None and result.returncode != 0:
-                    lower = text.lower()
                     # ``spctl`` also rejects perfectly runnable signed binaries with
                     # "the code is valid but does not seem to be an app" (e.g. Claude Code's
-                    # claude.exe). Only an un-notarised / unsigned Mach-O is really blocked.
-                    if 'does not seem to be an app' in lower or 'valid but does not seem' in lower:
-                        verdict['ok'] = True
-                    else:
-                        verdict['ok'] = False
+                    # claude.exe). Only an un-notarised / unsigned Mach-O can be blocked.
+                    if not ('does not seem to be an app' in lower or 'valid but does not seem' in lower):
+                        verdict['notarized'] = False
                         if 'unnotarized' in lower:
-                            verdict['reason'] = 'macOS Gatekeeper：该二进制有开发者签名但未经 Apple 公证，系统会在启动时弹出「已阻止恶意软件」并终止进程。'
+                            verdict['reason'] = 'macOS Gatekeeper：该二进制有开发者签名但未经 Apple 公证。'
                         elif 'no usable signature' in lower or 'unsigned' in lower:
-                            verdict['reason'] = 'macOS Gatekeeper：该二进制没有签名，系统会在启动时拦截。'
+                            verdict['reason'] = 'macOS Gatekeeper：该二进制没有签名。'
                         else:
                             verdict['reason'] = 'macOS Gatekeeper 拒绝运行该二进制。'
-                        verdict['fix'] = ('处理方法（二选一，只需一次）：① 在终端执行 xattr -dr com.apple.quarantine "'
-                                          + target + '"；② 打开「系统设置 → 隐私与安全性」，在被拦截提示下方点「仍要打开」。')
+                if quarantined and not verdict['notarized']:
+                    # This is the only combination that actually produces the
+                    #「已阻止恶意软件」dialog + SIGKILL on launch.
+                    verdict['ok'] = False
+                    verdict['reason'] += '首次启动时系统会弹出「已阻止恶意软件」并终止进程。'
+                    verdict['fix'] = ('处理方法（二选一，只需一次）：① 在终端执行 xattr -dr com.apple.quarantine "'
+                                      + target + '"；② 打开「系统设置 → 隐私与安全性」，在被拦截提示下方点「仍要打开」。')
     _GATEKEEPER_CACHE[real] = (time.time(), verdict)
     return verdict
 
 
 def _run_version(path):
     # Never launch a native binary Gatekeeper would block: that is what produces the
-    #「已阻止恶意软件」dialog. Fall back to the package.json version instead.
+    #「已阻止恶意软件」dialog. Fall back to the package.json version instead. An un-notarised
+    # binary the user has already allowed runs fine, but we still prefer package.json there
+    # so a version probe can never be the thing that trips the system dialog.
     if sys.platform == 'darwin':
         try:
             verdict = gatekeeper_verdict(path)
         except Exception:  # noqa: BLE001 - a failed probe must not hide the tool
-            verdict = dict(ok=True)
-        if not verdict['ok']:
-            return _package_version(path)
+            verdict = dict(ok=True, notarized=True)
+        if not verdict['ok'] or not verdict.get('notarized', True):
+            packaged = _package_version(path)
+            if packaged or not verdict['ok']:
+                return packaged
     try:
         result = subprocess.run([path, '--version'], capture_output=True, text=True,
                                 timeout=TIMEOUT, stdin=subprocess.DEVNULL)

@@ -1333,7 +1333,7 @@ class Workspace:
             if name == 'agents-check':
                 return agents.check_updates(self.root)
             return agents.toggle(self.root, body.get('id'), body.get('enabled'))
-        if name in ('accounts-state', 'account-save', 'account-usage', 'account-delete', 'account-use',
+        if name in ('accounts-state', 'account-save', 'account-usage', 'account-usage-refresh', 'account-delete', 'account-use',
                     'accounts-autoswitch', 'account-rename'):
             return accounts.action(self.root, name, body)
         if name.startswith('chat-') or name.startswith('agent-login-'):

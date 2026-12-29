@@ -1436,9 +1436,11 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
         self.assertEqual(captured['body']['messages'][-1], {'role': 'user', 'content': '自定义你好'})
 
     def test_gatekeeper_precheck_never_launches_a_blocked_codex(self):
-        """A signed-but-unnotarised native binary is reported as blocked and is never launched for
-        version detection (that launch is what triggers the「已阻止恶意软件」dialog). Shell / Node
-        launchers and "valid but not an app" binaries are not blocked."""
+        """A native binary is blocked only while it is un-notarised AND still quarantined — that is
+        the one combination that makes macOS show「已阻止恶意软件」and SIGKILL the process. Once the
+        user has allowed it (quarantine flag removed) spctl keeps saying Unnotarized but the tool runs
+        fine, so it must be reported as ok. Blocked binaries are never launched for version detection.
+        Shell / Node launchers and "valid but not an app" binaries are never blocked."""
         from ai_work_tasks.integrations import workspace_agents as agents
         fake = self.root / 'codex'
         fake.write_bytes(b'\xcf\xfa\xed\xfe' + b'\0' * 32)
@@ -1447,24 +1449,39 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
         script.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
         self.assertFalse(agents._is_mach_o(script))
 
+        quarantined = {'on': True}
         def spctl(*args, **kwargs):
             class R:
                 def __init__(self, code, text): self.returncode, self.stderr, self.stdout = code, text, ''
             return R(3, 'x: rejected\nsource=Unnotarized Developer ID\n')
-        with patch('ai_work_tasks.integrations.workspace_agents.shutil.which',
-                   side_effect=lambda n: '/usr/bin/spctl' if n == 'spctl' else None), \
+        which = lambda n: '/usr/bin/spctl' if n == 'spctl' else None  # noqa: E731
+        xattrs = lambda path: ['com.apple.quarantine'] if quarantined['on'] else ['com.apple.provenance']  # noqa: E731
+        with patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
              patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict', _REAL_GATEKEEPER), \
+             patch('ai_work_tasks.integrations.workspace_agents.os.listxattr', side_effect=xattrs, create=True), \
              patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
             agents._GATEKEEPER_CACHE.clear()
             blocked = agents.gatekeeper_verdict(str(fake))
             self.assertFalse(blocked['ok'])
+            self.assertTrue(blocked['quarantined'] and not blocked['notarized'])
             self.assertIn('未经 Apple 公证', blocked['reason'])
             self.assertIn('xattr -dr com.apple.quarantine', blocked['fix'])
             # Cached per path.
             self.assertIs(blocked, agents.gatekeeper_verdict(str(fake)))
             # A launcher script is never assessed → never blocked.
             self.assertTrue(agents.gatekeeper_verdict(str(script))['ok'])
-            # Version detection must not spawn the blocked binary; it falls back to package.json.
+            # The user has allowed the binary (System Settings →「仍要打开」or xattr -dr): the
+            # quarantine flag is gone. spctl still says Unnotarized, but Gatekeeper no longer stops
+            # it — so it is usable, and the card says so instead of crying「被系统拦截」.
+            agents._GATEKEEPER_CACHE.clear()
+            quarantined['on'] = False
+            allowed = agents.gatekeeper_verdict(str(fake))
+            self.assertTrue(allowed['ok'])
+            self.assertFalse(allowed['quarantined'])
+            self.assertFalse(allowed['notarized'])
+            self.assertEqual(allowed['fix'], '')
+            # Version detection must not spawn an un-notarised binary even when allowed (a probe must
+            # never be the thing that trips the system dialog); it falls back to package.json.
             # Real layout: <pkg>/bin/codex.js + <pkg>/package.json.
             pkg = self.root / '@openai' / 'codex' / 'package.json'
             pkg.parent.mkdir(parents=True)
@@ -1475,8 +1492,17 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
             agents._GATEKEEPER_CACHE.clear()
             with patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict', _REAL_GATEKEEPER), \
                  patch('ai_work_tasks.integrations.workspace_agents._codex_native_binary', return_value=str(fake)), \
-                 patch('ai_work_tasks.integrations.workspace_agents.shutil.which',
-                       side_effect=lambda n: '/usr/bin/spctl' if n == 'spctl' else None), \
+                 patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
+                 patch('ai_work_tasks.integrations.workspace_agents.os.listxattr', side_effect=xattrs, create=True), \
+                 patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
+                self.assertEqual(agents._run_version(str(launcher)), '0.180.0')
+            # Blocked again (re-installed with the flag back): still never launched, never hidden.
+            agents._GATEKEEPER_CACHE.clear()
+            quarantined['on'] = True
+            with patch('ai_work_tasks.integrations.workspace_agents.gatekeeper_verdict', _REAL_GATEKEEPER), \
+                 patch('ai_work_tasks.integrations.workspace_agents._codex_native_binary', return_value=str(fake)), \
+                 patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
+                 patch('ai_work_tasks.integrations.workspace_agents.os.listxattr', side_effect=xattrs, create=True), \
                  patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
                 self.assertEqual(agents._run_version(str(launcher)), '0.180.0')
             # "valid but does not seem to be an app" (Claude Code's bun binary) is fine.
@@ -1487,16 +1513,87 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
                        side_effect=lambda *a, **k: type('R', (), {'returncode': 3, 'stdout': '',
                                              'stderr': 'y: rejected (the code is valid but does not seem to be an app)'})()):
                 self.assertTrue(agents.gatekeeper_verdict(str(fine))['ok'])
-            # require_ready refuses to start a blocked tool with the fix in the message.
+            # require_ready refuses to start a blocked tool with the fix in the message …
             from ai_work_tasks.runtime import atomic, json_text, configuration
             cfg = configuration(self.root)
             cfg['agents'] = {'codex': True}
             atomic(self.root / 'local.json', json_text(cfg))
             agents._GATEKEEPER_CACHE.clear()
             with patch('ai_work_tasks.integrations.workspace_agents._command_for', return_value=str(fake)), \
+                 patch('ai_work_tasks.integrations.workspace_agents.shutil.which', side_effect=which), \
+                 patch('ai_work_tasks.integrations.workspace_agents.os.listxattr', side_effect=xattrs, create=True), \
                  patch('ai_work_tasks.integrations.workspace_agents.subprocess.run', side_effect=spctl):
                 with self.assertRaisesRegex(ValueError, '被 macOS 拦截'):
                     agents.require_ready(self.root, 'codex')
+                # … and lets an allowed one through.
+                quarantined['on'] = False
+                agents._GATEKEEPER_CACHE.clear()
+                with patch('ai_work_tasks.integrations.workspace_agents._login', return_value=('in', 'me@example.test')):
+                    ready = agents.require_ready(self.root, 'codex')
+                self.assertEqual(ready['id'], 'codex')
+
+    def test_usage_readers_parse_vendor_windows(self):
+        """Live usage is read from the vendor's own endpoint with the token the CLI stored on this
+        machine, and mapped onto window kinds the card can show. An API-key Claude sign-in has no
+        windows and says so; a network failure becomes a reason, never a fake 0 %."""
+        from ai_work_tasks.integrations import workspace_usage as usage
+        usage._CACHE.clear()
+        home = self.root
+        # Codex: ChatGPT sign-in → 5-hour + weekly windows, plan name from the reply.
+        (home / '.codex').mkdir()
+        (home / '.codex' / 'auth.json').write_text(json.dumps({'tokens': {'access_token': 'tok', 'account_id': 'acc'}}), encoding='utf-8')
+        replies = {'https://chatgpt.com/backend-api/wham/usage': {
+            'plan_type': 'plus', 'rate_limit': {
+                'primary_window': {'used_percent': 12.5, 'limit_window_seconds': 18000, 'reset_at': 1798500000},
+                'secondary_window': {'used_percent': 40, 'limit_window_seconds': 604800, 'reset_at': 1799100000}}}}
+        with patch.object(usage, '_get', side_effect=lambda url, headers, body=None: replies[url]):
+            reading = usage.reading('codex', home=home, force=True)
+        self.assertEqual(reading['plan'], 'plus')
+        self.assertEqual([(w['kind'], w['used_percent']) for w in reading['windows']], [('session', 12.5), ('weekly', 40.0)])
+        self.assertTrue(all(w['reset_at'] for w in reading['windows']))
+        # Cached: a second call does not touch the network.
+        with patch.object(usage, '_get', side_effect=AssertionError('must use the cache')):
+            self.assertIs(reading, usage.reading('codex', home=home))
+        usage.invalidate('codex')
+        # Codex with an API key: no quota to read — stated, not invented.
+        (home / '.codex' / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'sk-x'}), encoding='utf-8')
+        reading = usage.reading('codex', home=home, force=True)
+        self.assertEqual(reading['windows'], [])
+        self.assertIn('API Key', reading['reason'])
+        # Claude with an API key (this machine's case): no windows, with a reason.
+        (home / '.claude').mkdir()
+        with patch.object(usage, '_keychain', return_value=''), patch.object(usage, '_darwin', return_value=False):
+            reading = usage.reading('claude', home=home, force=True)
+        self.assertEqual(reading['windows'], [])
+        self.assertIn('API Key', reading['reason'])
+        # Cursor: one billing period, percent used.
+        with patch.object(usage, '_keychain', return_value='ctok'), patch.object(usage, '_darwin', return_value=True), \
+             patch.object(usage, '_get', return_value={'billingCycleStart': '1797217521000', 'billingCycleEnd': '1799895921000',
+                                                        'planUsage': {'totalPercentUsed': 23.6}}):
+            reading = usage.reading('cursor', home=home, force=True)
+        self.assertEqual([(w['kind'], w['used_percent']) for w in reading['windows']], [('monthly', 23.6)])
+        # Network failure → a reason, no numbers.
+        import urllib.error
+        with patch.object(usage, '_keychain', return_value='ctok'), patch.object(usage, '_darwin', return_value=True), \
+             patch.object(usage, '_get', side_effect=urllib.error.URLError('offline')):
+            reading = usage.reading('cursor', home=home, force=True)
+        self.assertEqual(reading['windows'], [])
+        self.assertIn('读取失败', reading['reason'])
+        # Tools whose tokens we cannot read keep the manual path and say why.
+        self.assertIn('手动', usage.reading('workbuddy')['reason'])
+        # The accounts page hands the cached reading to the front end without touching the network.
+        state = self.call('accounts-state')
+        codex = next(a for a in state['accounts'] if a['agent'] == 'codex')
+        self.assertEqual(codex['live']['agent'], 'codex')
+        self.assertTrue(codex['live']['windows'] == [] or isinstance(codex['live']['windows'], list))
+        # accounts-state never calls a reader; account-usage-refresh does (and refreshes what it can).
+        with patch.object(usage, 'reading', wraps=usage.reading) as spy:
+            self.call('accounts-state')
+            self.assertEqual(spy.call_count, 0)
+            self.call('account-usage-refresh', agent='cursor')
+            self.assertEqual(spy.call_count, 1)
+            self.call('account-usage-refresh')
+            self.assertGreaterEqual(spy.call_count, 4)
 
     def test_accounts_page_hides_signed_in_agents_without_binding(self):
         """Antumi-style accounts page: every built-in agent gets a group with「添加账号」; a signed-in
