@@ -321,6 +321,54 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(set(fixture.posts), {'/user-login.html'})
         self.assertEqual(before, self.store_snapshot())
 
+    def test_project_sync_mirrors_zentao_hierarchy_and_links_tasks(self):
+        """产品 → 主项目、项目 → 节点，按远端编号去重；本地配置与人工绑定不被改写。"""
+        fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.title = '实际任务名称'
+        fixture.posts, fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], [], []
+        url = f'http://127.0.0.1:{fixture.server_port}'
+        self.configure(zentao=url)
+        (self.root / 'login.md').write_text(f'## 登录地址\n{url}\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
+        # A product the user bound himself, with a repository and a stack; and a task he bound to it.
+        mine = self.call('profile-save', project='我的产品', product_id='3', stack='Vue', sides=['frontend'],
+                         repositories=[dict(side='frontend', name='ui', path='a/ui', url='http://gitlab.example.test:6883/a/ui')])['id']
+        local_task = self.create(project='本机项目')
+        with serving(fixture):
+            result = self.call('project-sync')
+            again = self.call('project-sync')
+            synced = self.call('sync')
+        profiles = self.ws.read()['profiles']
+        by_product = {p['product_id']: p for p in profiles.values() if not p.get('parent_id')}
+        by_node = {p['zentao_id']: p for p in profiles.values() if p.get('parent_id')}
+        # Product #3 was bound by the user: kept as is, not duplicated. Product #9 was created.
+        self.assertEqual(by_product['3']['id'], mine)
+        self.assertEqual(by_product['3']['project'], '我的产品')
+        self.assertEqual((by_product['3']['repositories'][0]['path'], by_product['3']['stack']), ('a/ui', 'Vue'))
+        self.assertNotIn('auto', by_product['3'])
+        self.assertEqual(by_product['9']['project'], '旧产品')
+        self.assertTrue(by_product['9']['auto'])
+        self.assertEqual(by_product['9']['zentao_url'], url + '/product-browse-9.html')
+        # Project #1 became one node under the user's product; its parent follows ZenTao's membership
+        # (product #3 is the one the user bound, so it hangs there rather than under the auto product).
+        self.assertEqual(by_node['1']['project'], '研发项目')
+        self.assertTrue(by_node['1']['auto'])
+        self.assertEqual(by_node['1']['parent_id'], mine)
+        # Syncing twice changes nothing; IDs are the dedupe key.
+        self.assertEqual((len(result['created_products']), len(result['created_nodes'])), (1, 1))
+        self.assertEqual((again['created_products'], again['created_nodes']), ([], []))
+        self.assertEqual(len(profiles), 3)
+        # The imported ZenTao task is pointed at the node for its project; the user's own task is untouched.
+        self.assertEqual(synced['keys'], ['zt-18'])
+        task = self.call('detail', key='zt-18')['task']
+        self.assertEqual(task['profile_id'], by_node['1']['id'])
+        # It resolves through that node's product, so the repository / stack inheritance is the same
+        # as for any hand-bound node.
+        self.assertEqual(task['stack'], 'Vue')
+        own = self.call('detail', key=local_task['key'])['task']
+        self.assertEqual(own['profile_id'], '')
+        # ZenTao was only read: no status, hour or Bug write.
+        self.assertEqual(set(fixture.posts), {'/user-login.html'})
+
     def store_snapshot(self):
         return sorted((str(p.relative_to(self.root)), p.read_bytes()) for p in self.root.rglob('*.json')
                       if not p.name.startswith('.'))

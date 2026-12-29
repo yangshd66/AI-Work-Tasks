@@ -1063,6 +1063,11 @@ class Workspace:
                                    start=start, end=end, stories=old.get('stories', []), revision=serial(),
                                    status=old.get('status', ''), sides=chosen, backend=backend,
                                    repositories=repositories)
+            # A profile the ZenTao sync created becomes user-managed once edited here; only the
+            # remote names / links are kept so the card can still show which ZenTao entity it mirrors.
+            for key in ('zentao_name', 'zentao_url', 'zentao_kind'):
+                if old.get(key):
+                    profiles[ident][key] = old[key]
         elif not old:
             raise ValueError('项目不存在。')
         elif name == 'profile-delete':
@@ -1326,6 +1331,62 @@ class Workspace:
         if name == 'work-index':
             from ai_work_tasks.application.work_index import read_work_index
             return read_work_index(self.root, self.read()['role'], body.get('role'), connections.ZenTao)
+        if name == 'project-sync':
+            # Fill the project tree from the account's own ZenTao work (read remote first, outside
+            # the store lock: the requests can take a minute on a VPN).
+            from ai_work_tasks.application.work_index import assigned_work
+            from ai_work_tasks.domain.work_index import merge_work_into_profiles
+            role = self.read()['role']
+            if not role or body.get('role') != role:
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            if not connections.settings(self.root).get('zentao_ready'):
+                raise ValueError('尚未连接禅道，请先保存禅道连接。')
+            before = configuration(self.root)
+            try:
+                result = assigned_work(connections.ZenTao(self.root))
+            except ZenTaoError as error:
+                raise ValueError(str(error)) from error
+            if before != configuration(self.root):
+                raise FileExistsError('连接设置已变化，请重新同步。')
+            with self.store.lock():
+                local = self.read()
+                if local['role'] != role:
+                    raise FileExistsError('当前角色发生变化，请刷新工作台。')
+                before_profiles = {**local, 'profiles': dict(local['profiles'])}
+                data = self.store.read()
+                created_products, created_nodes, skipped = merge_work_into_profiles(
+                    local['profiles'], result['groups'], serial)
+                profiles = local['profiles']
+                nodes = {str(p.get('zentao_id') or ''): p for p in profiles.values()
+                         if p.get('parent_id') and p.get('zentao_id')}
+                products = {str(p.get('product_id') or ''): p for p in profiles.values()
+                            if not p.get('parent_id') and p.get('product_id')}
+                linked = set()
+                # Every copy of a task (local drafts and each weekly record) sees the same binding.
+                copies = [t for t in local['tasks'].values()]
+                for week, bucket in data.items():
+                    copies.extend(bucket['tasks'].values())
+                for task in copies:
+                    work = task.setdefault('workspace', {})
+                    if work.get('profile_id') or task.get('archived'):
+                        continue
+                    node = nodes.get(str(task.get('execution_id') or '')) or nodes.get(str(task.get('project_id') or ''))
+                    profile = node or products.get(str(task.get('product_id') or ''))
+                    if profile:
+                        work['profile_id'] = profile['id']
+                        linked.add(str(task.get('id') or ''))
+                # An auto-created project carries no checkout or branch, so a pending「全部完成」
+                # draft's source is normally unchanged; the same guard as every other profile edit
+                # applies and runs before the weekly data is persisted.
+                self.check_pending_sources(before_profiles, local)
+                if linked:
+                    self.store.write(data)
+                atomic(self.path, json_text(local))
+            return {'message': f'已按禅道归属整理项目：新增 {len(created_products)} 个产品、{len(created_nodes)} 个节点'
+                              + (f'，{len(linked)} 项任务已归入对应节点。' if linked else '。'),
+                    'created_products': created_products, 'created_nodes': created_nodes,
+                    'linked': sorted(linked), 'skipped': skipped, 'warnings': result['warnings'],
+                    'counts': result['counts']}
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
             local = self.read()

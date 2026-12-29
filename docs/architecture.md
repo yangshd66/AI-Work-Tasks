@@ -22,7 +22,6 @@ frontend/                        Vue 3 + TypeScript + Vite + Pinia
       types.ts                   请求/响应的类型契约
       store.ts                   页面状态
       selectors.ts               无 DOM 的业务展示计算
-      pages/                     页面容器
       components/                业务组件
 ai_work_tasks/
   __main__.py                    现有 HTTP、授权、API 入口
@@ -46,8 +45,8 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 ## 第一批落地
 
-- 新前端工程已接入旧工作台。在「禅道工作」中启用实际 Vue 页面、状态与基础组件，复用同一 HTML 结构、CSS 和旧路由动作；其余页面保持原 renderer。旧壳层只负责 API transport、导航与向 Vue 传递快照，未来迁移壳层后移除桥接，不养两套永久业务实现。
-- 工作归类拆成纯领域规则与应用用例，旧 API 保留同一响应、角色及账号校验。业务归属逻辑不再与网络请求混写。
+- 新前端工程已接入旧工作台：类型契约、统一 API 客户端、基础组件（按钮 / 图标 / 加载态）与「工作归类」功能的 selectors / store 已就位，构建产物 `aiw-frontend.js` 随旧壳层加载并经桌面自检验证。原试点页「禅道工作」已移除，其归类能力改为通过 `project-sync` 整合进项目树（产品 → 主项目，项目 / 执行 → 节点），不再单独展示；旧壳层继续负责导航与渲染，后续页面按功能逐个迁入 Vue。
+- 工作归类拆成纯领域规则与应用用例：`domain/work_index.py` 负责归组与「镜像到项目树」的合并规则（按远端编号去重、不改写本地配置），`application/work_index.py` 负责只读读取与身份校验，`workbench/workspace.py` 的 `project-sync` 在锁内落盘。业务归属逻辑不与网络请求混写。
 - CLI 协议事件与命令构造独立为无副作用模块；新增 Codex app-server 常驻 JSON-RPC 传输和按 thread/turn 隔离的事件适配基础。协议初始化和流式事件已有测试，不会自动执行真实模型请求或自动批准外部请求。**尚未把正式会话切换到 app-server**，现有 CLI 回退和会话数据仍保留。
 - Python 源码模式在尚未构建前端时可使用旧页面；桌面打包必须先通过 TS 类型检查、前端测试和构建，包内必须包含 Vue 资源及第三方许可。构建使用现有兼容 Node，不改变用户全局安装。
 

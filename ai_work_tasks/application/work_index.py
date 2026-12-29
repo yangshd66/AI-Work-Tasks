@@ -2,7 +2,8 @@
 from pathlib import Path
 from typing import Callable, Protocol
 
-from ai_work_tasks.domain.work_index import positive_id, normalize_work_item, ordered_work, group_work
+from ai_work_tasks.domain.work_index import (positive_id, normalize_work_item, ordered_work, group_work,
+                                              merge_work_into_profiles)
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 from ai_work_tasks.runtime import now, configuration
 
@@ -63,6 +64,25 @@ def assigned_work(client: WorkSource) -> dict:
 
     ordered, groups, grouping_warnings = group_work(ordered, product_names, relations)
     warnings.extend(grouping_warnings)
+    base = str(getattr(client, 'base', '') or '').rstrip('/')
+    for row in ordered:
+        # Remote links for the project tree: built from the configured origin, never from row text.
+        if base:
+            if row.get('product_id') and not row.get('product_url'):
+                row['product_url'] = f'{base}/product-browse-{row["product_id"]}.html'
+            if row.get('project_id') and not row.get('project_url'):
+                row['project_url'] = f'{base}/project-view-{row["project_id"]}.html'
+            if row.get('execution_id') and not row.get('execution_url'):
+                row['execution_url'] = f'{base}/execution-task-{row["execution_id"]}.html'
+    for group in groups:
+        if not group.get('url') and base and group.get('id'):
+            group['url'] = f'{base}/product-browse-{group["id"]}.html'
+        for child in group['projects']:
+            if not child.get('url') and base:
+                if child.get('execution_id'):
+                    child['url'] = f'{base}/execution-task-{child["execution_id"]}.html'
+                elif child.get('id'):
+                    child['url'] = f'{base}/project-view-{child["id"]}.html'
     return {'items': ordered, 'groups': groups, 'sources': sources, 'warnings': warnings,
             'account': client.account, 'fetched_at': now().isoformat(timespec='seconds'),
             'counts': {'tasks': sum(row['kind'] == 'task' for row in ordered),
@@ -82,3 +102,4 @@ def read_work_index(root: Path, role: str, requested_role: str, source: Callable
     if before != configuration(root):
         raise FileExistsError('连接设置已变化，请重新同步工作归类。')
     return result
+

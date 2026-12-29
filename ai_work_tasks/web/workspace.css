@@ -1370,6 +1370,12 @@ button.link:hover { color:var(--ink) }
 .repo-chip { display:inline-flex; align-items:center; max-width:200px; padding:2px 9px; border-radius:6px; font-size:12px; font-weight:600;
   background:var(--soft); color:var(--tone); border:1px solid transparent; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .repo-chip.backend { background:color-mix(in srgb,var(--warn) 14%,transparent); color:var(--warn) }
+/* 禅道归属标记：产品 / 节点旁的「禅道产品 #id · 自动」，链接到禅道；不抢项目名的视觉权重。 */
+.zentao-badge { display:inline-flex; align-items:center; gap:4px; margin-left:8px; font-size:11px; font-weight:500; color:var(--text-3); vertical-align:middle }
+.zentao-badge .icon { width:11px; height:11px; flex:none }
+.zentao-badge a { color:inherit; text-decoration:none }
+.zentao-badge a:hover { color:var(--accent); text-decoration:underline }
+.zentao-badge i { font-style:normal; padding:0 5px; border-radius:4px; background:color-mix(in srgb,var(--accent) 12%,transparent); color:var(--accent); font-size:10px }
 .project-tile.archived .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
 .project-tile .actions { display:flex; align-items:center; gap:4px; flex-wrap:wrap; justify-content:flex-end }
 .status-banner { display:flex; align-items:center; gap:8px; margin:0; padding:10px 14px; border-radius:var(--r-md);
@@ -1918,6 +1924,11 @@ button.text.is-loading::after { width:11px; height:11px }
 .chat-task .icon { width:13px; height:13px; flex:none; color:var(--text-3) }
 .chat-task > span { flex:1; min-width:0 }
 .chat-task-group .chat-leaf { margin-left:14px }
+/* 一个任务只有一条会话：整行就是这条会话，任务名只出现一次（作为标题或小字说明）。 */
+.chat-item.chat-leaf.task { margin-left:0; gap:7px }
+.chat-item.chat-leaf.task > .icon { width:13px; height:13px; flex:none; color:var(--text-3) }
+.chat-item.chat-leaf.task .chat-item-main { flex:1; min-width:0 }
+.chat-leaf-task { display:block; font-size:11px; line-height:1.3; color:var(--text-3) }
 /* 叶子项目整行也是可点击的按钮（新建会话），鼠标悬停时与普通项目行一致。 */
 .chat-tree-node.leaf .chat-proj-toggle { font-weight:600 }
 .chat-tree-node.leaf .chat-proj-caret { visibility:hidden }
@@ -2174,15 +2185,3 @@ dialog.login-dialog footer { padding:14px 24px }
   .chat-typing i, .chat-caret, .chat-item-state.running i, .chat-state.running i, .login-state.running i { animation:none }
 }
 
-/* R&D pilot: read-only ZenTao business directory, separate from code workspace profiles. */
-.work-index-page { display: flex; flex-direction: column; gap: 16px; }
-.work-index-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
-.work-index-group { padding: 16px 20px; }
-.work-index-group h3 { margin: 0 0 10px; }
-.work-index-group h3 small, .work-index-child summary small { font-size: 12px; color: var(--muted); font-weight: normal; margin-left: 8px; }
-.work-index-child { border-top: 1px solid var(--border); padding: 10px 0; }
-.work-index-child summary { cursor: pointer; font-weight: 600; margin-bottom: 6px; }
-.work-index-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface); margin-top: 6px; }
-.work-index-row > div:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.work-index-row .actions { flex-wrap: wrap; justify-content: flex-end; }
-@media (max-width: 760px) { .work-index-row { align-items: flex-start; flex-direction: column; } }

@@ -1,6 +1,7 @@
 """Read-only ownership grouping: explicit references only, no duplicate work."""
 import unittest
 
+from ai_work_tasks.domain.work_index import merge_work_into_profiles
 from ai_work_tasks.integrations.workspace_work_index import assigned_work
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 
@@ -112,3 +113,76 @@ assert.equal(TaskScope.openCount([{status:'wait'},{status:'done'},{status:'cance
                 raise ZenTaoError('unavailable')
         with self.assertRaises(ZenTaoError):
             assigned_work(Unavailable())
+
+
+class MergeIntoProfilesTests(unittest.TestCase):
+    """ZenTao product → main project, project / execution → sub project, matched by remote ID."""
+    GROUPS = [
+        {'id': '59', 'name': 'Product A', 'url': 'http://z/product-browse-59.html', 'projects': [
+            {'id': '831', 'execution_id': '', 'name': 'Project A', 'item_keys': ['task:18', 'bug:18'],
+             'url': 'http://z/project-view-831.html', 'begin': '', 'end': ''},
+            {'id': '', 'execution_id': '900', 'name': 'Sprint 900', 'item_keys': ['bug:21'],
+             'url': 'http://z/execution-task-900.html', 'begin': '2026-12-01', 'end': '2026-12-31'}]},
+        {'id': '', 'name': '待归类', 'projects': [{'id': '', 'execution_id': '', 'name': '未关联项目',
+                                                    'item_keys': ['task:19']}]},
+        {'id': '7', 'name': 'Other', 'projects': [{'id': '', 'execution_id': '', 'name': '待确认项目',
+                                                    'item_keys': ['task:20']}]},
+    ]
+
+    def setUp(self):
+        self.counter = iter(range(100, 200))
+        self.serial = lambda: f'p{next(self.counter)}'
+
+    def test_creates_product_and_nodes_once_and_never_twice(self):
+        profiles = {}
+        created_products, created_nodes, skipped = merge_work_into_profiles(profiles, self.GROUPS, self.serial)
+        self.assertEqual(len(created_products), 2)
+        # Project 831 and execution 900 become nodes;「待确认项目」(a product / project conflict) and
+        #「待归类」are never guessed into a node.
+        self.assertEqual(len(created_nodes), 2)
+        self.assertEqual(sorted(skipped), ['task:19', 'task:20'])
+        product = next(p for p in profiles.values() if p['product_id'] == '59')
+        self.assertEqual(product['project'], 'Product A')
+        self.assertTrue(product['auto'])
+        self.assertEqual(product['origin'], 'zentao')
+        self.assertEqual(product['zentao_url'], 'http://z/product-browse-59.html')
+        node = next(p for p in profiles.values() if p.get('zentao_id') == '831')
+        self.assertEqual((node['parent_id'], node['project'], node['zentao_kind']), (product['id'], 'Project A', 'project'))
+        sprint = next(p for p in profiles.values() if p.get('zentao_id') == '900')
+        self.assertEqual((sprint['zentao_kind'], sprint['start'], sprint['end']), ('execution', '2026-12-01', '2026-12-31'))
+        # A second sync with the same remote data adds nothing and keeps every local field.
+        product.update(project='本地改名', local_path='/repo/x', stack='Vue', repositories=[{'id': 'fe-1'}])
+        before = {k: dict(v) for k, v in profiles.items()}
+        again = merge_work_into_profiles(profiles, self.GROUPS, self.serial)
+        self.assertEqual(again, ([], [], ['task:19', 'task:20']))
+        self.assertEqual(len(profiles), 4)
+        after = next(p for p in profiles.values() if p['product_id'] == '59')
+        self.assertEqual((after['project'], after['local_path'], after['stack']), ('本地改名', '/repo/x', 'Vue'))
+        self.assertEqual(after['repositories'], [{'id': 'fe-1'}])
+        self.assertEqual(after['zentao_name'], 'Product A')
+        for ident, profile in before.items():
+            self.assertEqual(profiles[ident]['revision'], profile['revision'])
+
+    def test_matches_user_created_profiles_by_remote_id_without_rewriting_them(self):
+        user_product = {'id': 'mine', 'project': '我的产品', 'product_id': '59', 'parent_id': '', 'revision': 'r1',
+                        'local_path': '/code', 'repositories': [], 'stories': []}
+        user_node = {'id': 'mynode', 'project': '我的节点', 'parent_id': 'mine', 'zentao_id': '831', 'revision': 'r2'}
+        profiles = {'mine': user_product, 'mynode': user_node}
+        created_products, created_nodes, skipped = merge_work_into_profiles(profiles, self.GROUPS, self.serial)
+        # Only product #7 (not bound by the user) is created; #59 and node 831 are matched by remote ID.
+        self.assertEqual(len(created_products), 1)
+        self.assertEqual(len(created_nodes), 1)
+        self.assertEqual(profiles['mine']['project'], '我的产品')
+        self.assertNotIn('auto', profiles['mine'])
+        self.assertEqual(profiles['mine']['zentao_name'], 'Product A')
+        self.assertEqual(profiles['mynode']['project'], '我的节点')
+        # The new execution still lands under the user's own product.
+        sprint = next(p for p in profiles.values() if p.get('zentao_id') == '900')
+        self.assertEqual(sprint['parent_id'], 'mine')
+
+    def test_create_false_only_reports(self):
+        profiles = {}
+        self.assertEqual(merge_work_into_profiles(profiles, self.GROUPS, self.serial, create=False),
+                         ([], [], ['task:18', 'bug:18', 'bug:21', 'task:19', 'task:20']))
+        # Order is not part of the contract; what matters is that every unplaceable key is reported.
+        self.assertEqual(profiles, {})

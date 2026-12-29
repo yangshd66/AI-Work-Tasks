@@ -216,8 +216,12 @@ def run(root, test=False, daily=False, update_ticket=''):
                     if not wait_until("typeof window.AIW === 'object' && typeof window.flatpickr === 'function'"):
                         failed.append('组件库没有加载（web/vendor 可能没有打进应用包）')
                         return
-                    if getattr(sys, 'frozen', False) and not wait_until("typeof window.AIWFrontend?.mountWorkIndex === 'function'"):
+                    if getattr(sys, 'frozen', False) and not wait_until("typeof window.AIWFrontend?.fetchWorkIndex === 'function'"):
                         failed.append('Vue 前端模块没有从应用包加载')
+                        return
+                    # The standalone「禅道工作」menu must not come back; its grouping lives in the project tree now.
+                    if window.run_js("!!document.querySelector('[data-action=nav][data-id=workindex]')"):
+                        failed.append('侧栏不应再出现「禅道工作」独立入口')
                         return
                     # Shoelace registers on demand: dropping a <sl-dropdown> into the page makes
                     # the autoloader import its module, which only works if vendor/ is complete.

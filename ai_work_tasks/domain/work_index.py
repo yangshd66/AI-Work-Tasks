@@ -38,7 +38,12 @@ def normalize_work_item(kind: str, row: Mapping[str, Any]) -> Optional[dict]:
         'project_name': row.get('project') or '',
         'execution_id': positive_id(row.get('execution_id')),
         'execution_name': row.get('execution_name') or '',
+        'execution_begin': str(row.get('execution_begin') or '')[:10],
+        'execution_end': str(row.get('execution_end') or '')[:10],
         'url': row.get('url') or '',
+        'product_url': row.get('product_url') or '',
+        'project_url': row.get('project_url') or '',
+        'execution_url': row.get('execution_url') or '',
     }
 
 
@@ -91,8 +96,14 @@ def group_work(rows: Iterable[Mapping[str, Any]], product_names: Mapping[str, st
             if not label:
                 label = '待确认项目' if conflict else '未关联项目'
             child = group['projects'].setdefault(child_key, {'id': group_pid, 'execution_id': execution_id,
-                                                               'name': label, 'item_keys': []})
+                                                               'name': label, 'item_keys': [],
+                                                               'url': row.get('execution_url') or row.get('project_url') or '',
+                                                               'begin': row.get('execution_begin') or '',
+                                                               'end': row.get('execution_end') or ''})
             child['item_keys'].append(row['key'])
+            # Product link: any verified member's product URL (all rows of a group share the product).
+            if row.get('product_url') and not group.get('url'):
+                group['url'] = row['product_url']
 
     result_groups = []
     for group in sorted(groups.values(), key=lambda g: (not bool(g['id']), g['name'])):
@@ -101,3 +112,104 @@ def group_work(rows: Iterable[Mapping[str, Any]], product_names: Mapping[str, st
         group['count'] = len({key for child in children for key in child['item_keys']})
         result_groups.append(group)
     return ordered, result_groups, warnings
+
+
+AUTO_ORIGIN = 'zentao'
+"""``origin`` value of a profile the project sync created; a profile the user created never carries it."""
+
+# Keys of a profile's flat configuration (release / local_path / branch / stack / …). The project
+# tree reads the same keys as core.project_settings.PROFILE; spelled out here so the domain layer
+# stays free of any storage or core import. Every one starts empty: the user binds repositories,
+# stack and branches himself once, and nodes inherit them.
+PROFILE_FIELDS = ('release', 'local_path', 'branch', 'gitlab', 'stack', 'ide', 'rules', 'model', 'tool')
+
+
+def _blank_profile():
+    values = {key: '' for key in PROFILE_FIELDS}
+    return values
+
+
+def merge_work_into_profiles(profiles, groups, serial, *, create=True):
+    """Mirror the verified ZenTao hierarchy into the local project tree.
+
+    A ZenTao *product* (an entry of ``groups``) becomes a main project; the *project /
+    execution* a work item belongs to (``projects`` inside the group) becomes a sub project
+    under it. Matching is by remote ID only — ``product_id`` on a main project, ``zentao_id``
+    on a sub project — so nothing is ever bound twice and a renamed local project keeps its
+    binding. Existing profiles are never rewritten apart from the remote names and links
+    (``zentao_name`` / ``zentao_url``), which the local tree does not own; repositories,
+    stack, branches and conventions stay exactly as the user configured them.
+
+    Returns ``(created_products, created_executions, skipped)``. Entries that the grouping
+    could not verify (no product, conflicting product / project, placeholder groups such as
+    待归类 / 待确认项目) are skipped instead of being guessed into a project.
+    """
+    created_products, created_executions, skipped = [], [], []
+    products = {str(p.get('product_id') or ''): p for p in profiles.values()
+                if not p.get('parent_id') and p.get('product_id')}
+    executions = {str(p.get('zentao_id') or ''): p for p in profiles.values()
+                  if p.get('parent_id') and p.get('zentao_id')}
+    for group in groups:
+        product_id = str(group.get('id') or '')
+        if not product_id:
+            skipped.extend(key for child in group.get('projects', []) for key in child.get('item_keys', []))
+            continue
+        product = products.get(product_id)
+        if product is None:
+            if not create:
+                skipped.extend(key for child in group.get('projects', []) for key in child.get('item_keys', []))
+                continue
+            ident = serial()
+            product = {'id': ident, 'project': group.get('name') or f'产品 #{product_id}',
+                       'product_id': product_id, 'parent_id': '', 'zentao_id': '', 'execution_id': '',
+                       'release': '', 'start': '', 'end': '', 'status': '', 'stories': [],
+                       'sides': ['frontend'], 'repositories': [], 'backend': {}, 'revision': serial(),
+                       'origin': AUTO_ORIGIN, 'auto': True, 'zentao_name': group.get('name') or '',
+                       'zentao_url': group.get('url') or ''}
+            product.update(_blank_profile())
+            profiles[ident] = product
+            products[product_id] = product
+            created_products.append(ident)
+        _refresh_remote(product, group.get('name'), group.get('url'))
+        for child in group.get('projects', []):
+            execution_id = str(child.get('execution_id') or '')
+            # A child keyed by ``id`` alone is the ZenTao *project* (pre-execution builds). Sub
+            # projects bind executions; a project with no execution is still a usable node.
+            node_id = execution_id or str(child.get('id') or '')
+            if not node_id:
+                skipped.extend(child.get('item_keys', []))
+                continue
+            node = executions.get(node_id)
+            if node is None:
+                if not create:
+                    skipped.extend(child.get('item_keys', []))
+                    continue
+                ident = serial()
+                node = {'id': ident, 'project': child.get('name') or f'节点 #{node_id}', 'release': '',
+                        'parent_id': product['id'], 'zentao_id': node_id, 'execution_id': execution_id,
+                        'product_id': '', 'start': child.get('begin') or '', 'end': child.get('end') or '',
+                        'status': '', 'stories': [], 'sides': list(product.get('sides') or ['frontend']),
+                        'repositories': [], 'backend': {}, 'revision': serial(), 'origin': AUTO_ORIGIN,
+                        'auto': True, 'zentao_name': child.get('name') or '', 'zentao_url': child.get('url') or '',
+                        'zentao_kind': 'execution' if execution_id else 'project'}
+                node.update(_blank_profile())
+                profiles[ident] = node
+                executions[node_id] = node
+                created_executions.append(ident)
+            else:
+                # Keep pointing at the product ZenTao says this execution belongs to. A node the user
+                # moved on purpose (different parent) is left where it is.
+                if not node.get('parent_id') or node.get('auto'):
+                    node['parent_id'] = product['id']
+            _refresh_remote(node, child.get('name'), child.get('url'))
+    return created_products, created_executions, skipped
+
+
+def _refresh_remote(profile, name, url):
+    """Record the remote names / links the local tree does not own; never touch local fields."""
+    if name and profile.get('zentao_name') != name:
+        profile['zentao_name'] = name
+        if profile.get('auto') and profile.get('project') != name:
+            profile['project'] = name
+    if url and profile.get('zentao_url') != url:
+        profile['zentao_url'] = url

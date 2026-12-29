@@ -293,10 +293,20 @@ function folderSuggestions() {
 function showProfiles() {
   openedProject='';
   $('.page-head h1').textContent=isAdmin() ? '产品' : '项目';
-  $('.page-head .actions').innerHTML=isAdmin() ? button('nav','刷新工作流','sync','quiet',data('overview')) : button('profile','新建产品','plus','primary');
+  $('.page-head .actions').innerHTML=isAdmin() ? button('nav','刷新工作流','sync','quiet',data('overview'))
+    : button('project-sync','同步禅道归属','sync','quiet',`data-role="${h(currentRole())}" data-tip="按本人禅道任务与 Bug 自动补齐产品和节点；只读取禅道，不改已有配置"`)+button('profile','新建产品','plus','primary');
   $('#content').innerHTML=`<div class="page"><div class="between">${search('搜索产品、节点、版本或技术栈')}
     ${isAdmin() ? `<small class="hint">这里是本工作台绑定过的产品和节点。禅道的完整产品树在「项目总览」。</small>` : `<span class="actions">${button('nav','本机工作区','code','quiet',data('settings')+' data-section="workspace"')}${button('nav','Skills 仓库','books','quiet',data('settings')+' data-section="skills"')}</span>`}</div><div class="stack" id="project-list"></div></div>`;
   projectList();
+}
+/* 禅道归属标记：产品显示「禅道产品 #id」，节点显示「节点 #id」；自动补齐的条目再加「自动」小标。 */
+function zentaoBadge(p) {
+  const isNode=!!p.parent_id;
+  const ident=isNode ? p.zentao_id : p.product_id;
+  if (!ident) return '';
+  const url=p.zentao_url || '';
+  const label=(isNode?'禅道节点 #':'禅道产品 #')+h(ident);
+  return `<small class="zentao-badge${p.auto?' auto':''}">${icon('link')}${url?`<a href="${h(url)}" target="_blank" rel="noopener">${label}</a>`:label}${p.auto?'<i>自动</i>':''}</small>`;
 }
 function projectCard(p) {
   const rows=projectTasks(p), config=inherited(p);
@@ -312,7 +322,7 @@ function projectCard(p) {
     <div class="between project-head"><i>${icon(archived?'archive':'folder')}</i>
       <span class="project-meta">${h(p.release)}${archived?' · 已归档':''}<b class="tool-chip" title="默认使用的 AI 工具">${h(tools[config.tool])}</b>
         ${gear}</span></div>
-    <h3>${h(p.project)}</h3><p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
+    <h3>${h(p.project)}</h3>${zentaoBadge(p)}<p>${h(p.start || p.end ? projectPeriod(p) : '未设置周期')}</p>
     <div class="repo-chips">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${chips}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
@@ -335,7 +345,7 @@ function timelineMarkup(parent, subs) {
       const done=s.status==='done';
       return `<div class="sub-project${done?' done':''}" data-action="project-open" ${data(s.id)} role="button" tabindex="0">
         <i>${icon(done?'check':'branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
-          <small>${h(s.release || '未设版本')}${s.zentao_id?' · 节点 #'+h(s.zentao_id):''} · ${rows.length} 项任务${s.start||s.end?' · '+h(projectPeriod(s)):' · 未设周期'}</small></span>
+          <small>${h(s.release || '未设版本')}${s.zentao_id?' · 节点 #'+h(s.zentao_id)+(s.auto?' · 自动':''):''} · ${rows.length} 项任务${s.start||s.end?' · '+h(projectPeriod(s)):' · 未设周期'}</small></span>
         <span class="tl-track"><span class="tl-bar${s.start||s.end?'':' unset'}" style="left:${left.toFixed(1)}%;width:${Math.max(width,3).toFixed(1)}%"></span></span>
         <span class="actions"><span class="dot-host"${s.missing?.length ? ` data-tip="${h('待完善：' + s.missing.join('、'))}"` : ''}>${mini('profile','节点设置','settings',data(s.id))}${s.missing?.length ? '<i class="dot"></i>' : ''}</span>
           ${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结节点',done?'back':'check',data(s.id))}</span></div>`;
@@ -415,10 +425,10 @@ function showProject(id) {
     done:'该子项目已完结。重新开启后可继续新建任务。'}[status];
   $('#content').innerHTML=`<div class="page project-page">
     ${banner?`<p class="status-banner">${icon(status==='done'?'check':'archive')}${h(banner)}</p>`:''}
-    <section class="settings stack small-gap"><div class="between"><h2>${h(projectLabel(p))}</h2>
+    <section class="settings stack small-gap"><div class="between"><h2>${h(projectLabel(p))} ${zentaoBadge(p)}</h2>
       <small>${h(p.start || p.end ? projectPeriod(p) : '')}</small></div>
       ${parent?`<p class="parent-line">${icon('folder')}所属主项目
-        <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button>${parent.product_id ? ` <small>· 禅道产品 #${h(parent.product_id)}</small>` : ''}</p>`:''}
+        <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button> ${zentaoBadge(parent)}</p>`:''}
       ${projectSummary(p, cfg)}</section>
     <section class="settings stack small-gap"><div class="between"><h2>任务 · ${rows.length}</h2>
        <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="project-status-filter" aria-label="按任务状态查看"><option value="open">未完成</option><option value="done">已完成</option><option value="cancelled">已取消</option><option value="all">全部</option></select><select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
@@ -837,6 +847,22 @@ async function projectAction(action,id,el) {
     return;
   }
   if (action==='project-bind') return editProfile('',state.tasks.find(t=>t.key===id));
+  if (action==='project-sync') {
+    if (el) { el.disabled=true; el.innerHTML=icon('sync')+'正在同步…'; }
+    try {
+      const result=await post('project-sync',{role:currentRole()});
+      state=await load();
+      projectList();
+      const created=(result.created_products||[]).length+(result.created_nodes||[]).length;
+      const warnings=(result.warnings||[]).length+(result.skipped||[]).length;
+      notice(`已按禅道归属整理：新增 ${created} 个${created?'':'（已有项目和节点按禅道编号对应，未重复创建）'}，${(result.linked||[]).length} 项任务归入节点。`+(warnings?` 另有 ${warnings} 条提示。`:''), !created && warnings ? true : false);
+    } catch (error) {
+      notice(error.message,true);
+    } finally {
+      if (el?.isConnected) { el.disabled=false; el.innerHTML=icon('sync')+'同步禅道归属'; }
+    }
+    return;
+  }
   if (action==='profile') return editProfile(id);
   if (action==='profile-sub') return editProfile('',{parent_id:id});
   if (action==='profile-finish' || action==='profile-archive' || action==='profile-reopen') {

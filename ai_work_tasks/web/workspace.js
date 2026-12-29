@@ -36,7 +36,7 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', workindex:'禅道工作', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
 /* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
@@ -255,12 +255,6 @@ let expandedAgents = new Set();
 let chatState = null, chatSession = null, chatTimer = 0, chatEpoch = 0, chatPollFailures = 0, chatSending = false;
 /* chatNew：正在准备一条新会话（还没有 session，但已经可以输入首条消息）。 */
 let chatNew = false;
-let workIndex = null, workIndexLoading = false, workIndexError = '', workIndexScope = 'open';
-let workIndexVueView = null, workIndexVueHost = null;
-function unmountWorkIndex() {
-  if (workIndexVueView) workIndexVueView.unmount();
-  workIndexVueView = workIndexVueHost = null;
-}
 /* 会话侧栏：本地项目目录树的折叠状态（按路径记在内存里，未记录时按子节点数量默认展开）。 */
 const chatTreeState = new Map();
 let chatDraft = {text:'', images:[], agent:'', model:'', account:'', cwd:'', mode:'agent', task_key:'', task_name:''};
@@ -858,9 +852,6 @@ function statusbar() {
   </footer>`;
 }
 function shell() {
-  // The transitional Vue feature must unmount before the legacy shell replaces
-  // its DOM; otherwise old subscriptions outlive navigation.
-  unmountWorkIndex();
   const role = currentRole();
   if (!role || page === 'roles') return rolePicker();
   if (!state.setup?.ready) return setupPage();
@@ -873,7 +864,6 @@ function shell() {
   const headerActions = {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
-    workindex:button('work-index-refresh', workIndexLoading ? '正在同步…' : '刷新归类','sync','quiet',workIndexLoading?'disabled':''),
     archive:button('nav','我的任务','back','',data('tasks')),
     bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
     sessions:'',
@@ -893,7 +883,6 @@ function shell() {
     </nav>` : `<nav>
       <small>工作台</small>
       ${nav('home','home')}
-      ${role === 'dev' ? nav('workindex','folder') : ''}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('bugs','bug')}
       ${nav('profiles','folder')}
@@ -982,14 +971,6 @@ async function navigate(next, key='', creating=false) {
       return;
     }
     return showScore();
-  }
-  if (page === 'workindex') {
-    if (currentRole() !== 'dev') return navigate('home');
-    workIndex = null;
-    workIndexError = '';
-    workIndexScope = 'open';
-    showWorkIndex();
-    return loadWorkIndex();
   }
   if (page === 'bugs') return showBugs();
   if (page === 'sessions') return showSessions(key);
@@ -2393,117 +2374,6 @@ async function loadBugs(force = true) {
   const sub = $('#bug-sub');
   if (sub) sub.innerHTML = bugSubtitleHTML();
 }
-/* Read-only pilot: the business directory comes from ZenTao, independent of
-   local repository profiles. Entering this view automatically fetches my work. */
-function showWorkIndex() {
-  if (page !== 'workindex') return;
-  const host = $('#content');
-  if (!host) return;
-  // The migrated renderer consumes exactly the same data, actions and theme
-  // tokens. Source-only Python runs retain the original view as fallback.
-  const bridge = window.AIWFrontend;
-  if (bridge?.mountWorkIndex) {
-    const snapshot = {result: workIndex, loading: workIndexLoading, error: workIndexError,
-      scope: workIndexScope, role: currentRole()};
-    if (workIndexVueHost !== host || !workIndexVueView) {
-      unmountWorkIndex();
-      workIndexVueView = bridge.mountWorkIndex(host, snapshot,
-        {arrow: icons.arrow, notes: icons.notes, external: icons.external, sync: icons.sync});
-      workIndexVueHost = host;
-    } else {
-      workIndexVueView.update(snapshot);
-    }
-    return;
-  }
-  const result = workIndex;
-  if (!result && workIndexLoading) {
-    host.innerHTML = loading('正在同步本人任务、Bug 与禅道归属…');
-    return;
-  }
-  if (!result) {
-    host.innerHTML = blank('无法读取禅道工作', h(workIndexError || '进入页面后会自动同步。'), button('work-index-refresh','重新同步','sync','primary'));
-    return;
-  }
-  const byKey = new Map((result.items || []).map(row => [row.key,row]));
-  const completionOf = row => row.completion || (row.closed ? 'done' : 'open');
-  const visible = row => row && (workIndexScope === 'all' || completionOf(row) === workIndexScope);
-  const counts = {open:0, done:0, cancelled:0, all:byKey.size};
-  for (const row of byKey.values()) counts[completionOf(row)] += 1;
-  const all = [...byKey.values()].filter(visible);
-  const count = kind => all.filter(row => row.kind === kind).length;
-  const groups = (result.groups || []).map(group => {
-    const children = (group.projects || []).map(child => {
-      const rows = child.item_keys.map(key => byKey.get(key)).filter(visible);
-      if (!rows.length) return '';
-      return `<details class="work-index-child" open><summary>${h(child.name)} <small>${rows.length} 项</small></summary>
-        ${rows.map(row => `<article class="work-index-row">
-          <div><div class="meta"><span class="tag">${row.kind === 'bug' ? 'Bug' : '任务'} #${h(row.id)}</span><span class="status ${h(row.status)}">${h(completionOf(row) === 'cancelled' ? '已取消' : (row.kind === 'task' ? statusNames[row.status] || row.status_label : row.status_label) || '未知状态')}</span>${row.relationship === 'conflict' ? '<span class="warning">归属待确认</span>' : ''}</div>
-          <strong>${h(row.title || '未命名')}</strong></div>
-          <div class="actions">${row.kind === 'task'
-            ? button('work-index-open','进入任务','arrow','quiet',data(row.id))
-            : button('bug-detail-open','查看 Bug','notes','quiet',data(row.id))}
-          ${row.url ? `<a class="button text" href="${h(row.url)}" target="_blank" rel="noopener">${icon('external')}禅道</a>` : ''}</div>
-        </article>`).join('')}</details>`;
-    }).join('');
-    if (!children) return '';
-    const distinct = new Set((group.projects || []).flatMap(c => c.item_keys).filter(k => visible(byKey.get(k))));
-    return `<section class="card work-index-group"><h3>${h(group.name)} <small>${distinct.size} 项</small></h3>${children}</section>`;
-  }).join('');
-  const warnings = [...(result.warnings || []), ...(workIndexError ? [workIndexError] : [])];
-  host.innerHTML = `<div class="page work-index-page"><div class="between">
-    <div><h2>自动归类 · 本人的禅道工作</h2><p class="hint">按禅道产品、项目、执行与工作项展示。代码仓库仍按需选择；同步只读取，不写回禅道。</p></div>
-    <div class="scopes">${[['open','未完成'],['done','已完成'],['cancelled','已取消'],['all','全部']].map(([id,label]) =>
-      button('work-index-scope',label+' '+counts[id],'',workIndexScope === id?'current':'',data(id))).join('')}</div>
-  </div><div class="work-index-meta"><strong>${count('task')} 条任务 · ${count('bug')} 条 Bug</strong><span class="hint">${h(result.fetched_at?.slice(0,19).replace('T',' ') || '')} · 多产品归属按工作项去重计数${workIndexLoading?' · 正在刷新':''}</span></div>
-    ${warnings.length ? `<details class="source"><summary class="warning">有 ${warnings.length} 条同步提示（未知关系不猜测）</summary>${warnings.map(w=>`<p>${h(w)}</p>`).join('')}</details>` : ''}
-    ${groups || '<div class="nothing">当前没有匹配的禅道工作项。</div>'}</div>`;
-}
-async function loadWorkIndex() {
-  if (workIndexLoading) return;
-  workIndexLoading = true;
-  workIndexError = '';
-  workIndex = null;
-  showWorkIndex();
-  const header = $('.page-head [data-action=work-index-refresh]');
-  if (header) { header.disabled = true; header.innerHTML = icon('sync')+'正在同步…'; }
-  try {
-    workIndex = await (window.AIWFrontend?.fetchWorkIndex
-      ? window.AIWFrontend.fetchWorkIndex(post) : post('work-index'));
-  } catch (error) {
-    // Do not display stale work items after a failed/changed account refresh.
-    workIndex = null;
-    workIndexError = error.message || '读取禅道工作失败。';
-  } finally {
-    workIndexLoading = false;
-    if (header?.isConnected) { header.disabled = false; header.innerHTML = icon('sync')+'刷新归类'; }
-    showWorkIndex();
-  }
-}
-async function openIndexedTask(id) {
-  if (!/^\d+$/.test(String(id))) throw new Error('任务编号无效。');
-  const key = 'zt-' + id;
-  let row = state.tasks.find(t => t.key === key && !t.archived);
-  if (!row) {
-    // Import to the local working set on demand without asking the developer
-    // to manually enter product/project/repository binding. Remote stays read-only.
-    const result = await post('sync', {links: String(id)});
-    if (!(result.keys || []).includes(key)) throw new Error((result.warnings || []).join('；') || '任务同步失败。');
-    state.tasks = (await load()).tasks;
-    row = state.tasks.find(t => t.key === key && !t.archived);
-  }
-  if (!row) throw new Error('任务已归档，请从原归档入口恢复后再处理。');
-  if (leave()) {
-    resetFilters();
-    viewWeek = taskWeekOf(row) || state.week;
-    await navigate('tasks', key);
-    if (task?.key !== key && page === 'tasks') {
-      scope = '';
-      if ($('.filters')) $('.filters').outerHTML = listControls();
-      refreshList();
-      await openTask(key);
-    }
-  }
-}
 async function openBugDetail(id) {
   const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {};
   pop(`Bug #${id} 详情`, `<div class="bug-detail"><div class="score-loading"><span class="spinner"></span><span>正在读取禅道 Bug 详情…</span></div></div>`,
@@ -2824,67 +2694,72 @@ function chatsNav() {
   const count = brief.running ? `<b class="chip-run" title="${brief.running} 个会话执行中">${brief.count || ''}</b>` : `<b id="chat-count">${brief.count || ''}</b>`;
   return `<button type="button" data-action="nav" ${data('sessions')} class="nav ${page === 'sessions' ? 'active' : ''}">${icon('terminal')}会话${count}</button>`;
 }
-/* 会话侧栏目录树：产品 → 节点（子项目）→ 任务 → 会话，三层，不再把 git 子模块当子项目。
+/* 会话侧栏目录树：产品 → 节点（子项目）→ 任务 → 会话，**从实际会话反向构建**。
+   先把每条会话落到它所属的路径（会话.task_key → 任务 → profile_id / 禅道节点 → 产品；没有任务的会话按 cwd
+   落到产品），再只渲染这些路径上有会话的节点：空产品、空节点、没有会话的任务一律不显示。
    产品 = 产品树里有代码目录的顶层条目（state.profiles, parent_id 为空）；节点 = 挂在产品下的子项目
-   （parent_id 指向产品，zentao_id 即禅道 execution）；任务按 profile_id / project_id 落到节点下；
-   会话按 cwd 落到产品下，再按 task_key 挂到任务下。没登记进产品树、但确实是 git 仓库的代码目录
-   仍然列出来（chatState.projects），保证任何目录都能开会话。 */
+   （parent_id 指向产品，zentao_id 即禅道 execution）。没登记进产品树、但确实是 git 仓库的代码目录上的会话
+   归入「其他会话」并标注目录名。 */
 const chatProjects = () => (chatState?.projects || []).slice();
 function chatProjectTree() {
-  const profiles = (state?.profiles || []).filter(p => !p.parent_id);
+  const profiles = (state?.profiles || []).filter(p => !p.parent_id && p.local_path);
   const nodes = (state?.profiles || []).filter(p => p.parent_id);
   const folders = new Map();
-  // 1) every registered product with a code folder is a root
   for (const p of profiles) {
-    if (!p.local_path) continue;
     folders.set(p.local_path, {id: p.id, name: p.project || p.local_path.split('/').pop(), path: p.local_path,
-      branch: '', parent: '', profile: p, children: [], tasks: [], sessions: [], registered: true});
+      branch: '', profile: p, children: [], tasks: [], sessions: [], registered: true});
   }
-  // 2) git checkouts directly under the registered roots that are not a product themselves stay
-  //    reachable (so any repo can host a session). The root folder itself — e.g. ~/company-in,
-  //    which merely contains the products — is not a project and is skipped.
+  // Git checkouts under the registered roots that are not products themselves: sessions there are
+  // listed under「其他会话」, not as a product row.
+  const extra = [];
   for (const q of chatProjects()) {
-    if (!q.nested || [...folders.keys()].some(path => path === q.path)) continue;
-    folders.set(q.path, {id: q.id, name: q.name, path: q.path, branch: q.branch || '', parent: '',
-      profile: null, children: [], tasks: [], sessions: [], registered: false});
+    if (!q.nested || folders.has(q.path)) continue;
+    extra.push({id: q.id, name: q.name, path: q.path, sessions: []});
   }
-  const roots = [...folders.values()].filter(r => r.registered);
-  // Repos under the roots that are not registered products: still usable for sessions, but kept
-  // apart from the product tree so the sidebar reads 产品 → 子项目 → 任务 and nothing else.
-  const extra = [...folders.values()].filter(r => !r.registered);
+  const roots = [...folders.values()];
   const owner = path => {
     if (!path) return null;
     const hit = list => list.find(p => path === p.path || path.startsWith(p.path + '/'));
     return hit(roots) || hit(extra) || null;
   };
-  // nodes (sub projects) under their product; they carry no folder of their own
   for (const n of nodes) {
     const parent = roots.find(r => r.profile && r.profile.id === n.parent_id);
     if (parent) parent.children.push({id: n.id, name: n.project || n.zentao_id || '子项目', zentao_id: n.zentao_id, tasks: [], sessions: []});
   }
-  const byPath = new Map(roots.map(r => [r.path, r]));
-  const other = [];
-  for (const s of chatSessions()) {
-    const root = owner(s.cwd || '');
-    if (root) root.sessions.push(s); else other.push(s);
-  }
-  const boundKeys = new Set(chatSessions().map(s => s.task_key).filter(Boolean));
+  const byKey = new Map((state?.tasks || []).filter(t => !t.archived).map(t => [t.key, t]));
   const nodeById = new Map(nodes.map(n => [n.id, n]));
-  for (const task of (state?.tasks || [])) {
-    if (task.archived) continue;
+  // Which product / node a task belongs to, read from the task's own binding (profile_id first, then
+  // the ZenTao execution id), falling back to its checkout folder.
+  const place = task => {
+    const profile = (state?.profiles || []).find(p => p.id === task.profile_id);
+    if (profile) {
+      const root = profile.parent_id ? roots.find(r => r.profile && r.profile.id === profile.parent_id) : roots.find(r => r.profile && r.profile.id === profile.id);
+      const node = profile.parent_id ? root?.children.find(c => c.id === profile.id) : null;
+      if (root) return {root, node};
+    }
     const root = owner(task.local_path || '');
-    if (!root) continue;
-    const openTask = !['done', 'closed', 'cancel'].includes(task.status || '') || boundKeys.has(task.key);
-    if (!openTask) continue;
-    // A task belongs to a node when its profile (or ZenTao execution) names one; otherwise to the product.
-    let node = root.children.find(c => c.id === task.profile_id)
-      || root.children.find(c => c.zentao_id && c.zentao_id === String(task.project_id || ''));
-    (node || root).tasks.push(task);
-  }
-  // Sessions filed under a non-product repo are listed in「其他会话」with the repo name, not as a
-  // top-level product row.
-  for (const repo of extra) {
-    for (const s of repo.sessions) other.push({...s, _repo: repo.name});
+    if (!root) return null;
+    const node = root.children.find(c => c.zentao_id && c.zentao_id === String(task.project_id || ''));
+    return {root, node};
+  };
+  const tasksByRoot = new Map(), other = [];
+  // Walk the sessions, not the profiles: only paths that actually carry a session are kept.
+  for (const s of chatSessions()) {
+    const task = s.task_key ? byKey.get(s.task_key) : null;
+    const home = task ? place(task) : null;
+    const root = home?.root || owner(s.cwd || '');
+    if (!root) { other.push(s); continue; }
+    if (!root.registered) { other.push({...s, _repo: root.name}); continue; }
+    if (!home?.node && !task) { root.sessions.push(s); continue; }
+    const host = home?.node || root;
+    let entry = host.tasks.find(t => t.key === (task?.key || s.task_key));
+    if (!entry) {
+      // A session whose task is no longer in the local list still shows under its task name.
+      entry = {key: task?.key || s.task_key || '', name: task?.name || s.task_name || s.task_key || '任务',
+        project: task?.project || '', deadline: task?.deadline || '', bound: []};
+      host.tasks.push(entry);
+    }
+    entry.bound.push(s);
   }
   return {roots, other};
 }
@@ -2897,33 +2772,30 @@ function chatLeafHTML(s) {
     ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
   </button>`;
 }
-function chatTaskGroupHTML(task, bound) {
+/* One task with its sessions. With a single session the task name is shown once — as the leaf's
+   caption — instead of a task row followed by a session row that repeats the same words. */
+function chatTaskGroupHTML(task) {
+  const tip = [task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · ');
+  if (task.bound.length === 1) {
+    const s = task.bound[0];
+    const active = chatSession?.id === s.id;
+    const running = s.status === 'running';
+    const sameTitle = !s.title || s.title === '新会话' || s.title === task.name;
+    return `<div class="chat-task-group"><button type="button" class="chat-item chat-leaf task${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)} data-tip="${h(tip)}">
+      ${icon('tasks')}<span class="chat-item-main"><span class="chat-item-title clip">${h(sameTitle ? task.name : s.title)}</span>${sameTitle ? '' : `<small class="chat-leaf-task clip">${h(task.name)}</small>`}</span>
+      ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
+    </button></div>`;
+  }
   return `<div class="chat-task-group">
-      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h([task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · '))}">
+      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h(tip)}">
         ${icon('tasks')}<span class="clip">${h(task.name || task.key)}</span>
       </button>
-      ${bound.map(chatLeafHTML).join('')}</div>`;
+      ${task.bound.map(chatLeafHTML).join('')}</div>`;
 }
-function chatSessionsFor(node, sorted, withLoose = true) {
-  const taken = new Set();
-  const tasks = node.tasks.map(task => {
-    const bound = sorted.filter(s => s.task_key === task.key);
-    bound.forEach(s => taken.add(s.id));
-    return {task, bound};
-  });
-  // Sessions are filed by cwd (a folder), so only a product row — never a node — lists loose ones.
-  return {tasks, loose: withLoose ? sorted.filter(s => !taken.has(s.id)) : []};
-}
-/* A node (sub project) row: name + its tasks. Nodes have no folder, so there is no「+」here. */
-function chatNodeChildHTML(node, sorted) {
-  const {tasks} = chatSessionsFor(node, sorted, false);
-  const content = tasks.map(({task, bound}) => chatTaskGroupHTML(task, bound)).join('');
+/* A node (sub project) row: name + the tasks that carry sessions. Nodes have no folder, so no「+」here. */
+function chatNodeChildHTML(node) {
+  const content = node.tasks.map(chatTaskGroupHTML).join('');
   const open = chatTreeState.has('node:' + node.id) ? chatTreeState.get('node:' + node.id) : true;
-  if (!content) {
-    return `<div class="chat-tree-node sub leaf" data-node="${h(node.id)}">
-      <div class="chat-proj-row"><div class="chat-proj-static"><span class="chat-proj-caret"></span>${icon('layer')}<span class="chat-proj-name clip">${h(node.name)}</span></div></div>
-    </div>`;
-  }
   return `<div class="chat-tree-node sub" data-node="${h(node.id)}">
     <div class="chat-proj-row">
       <button type="button" class="chat-proj-toggle" data-action="chat-node-toggle" data-node="${h(node.id)}" aria-expanded="${open}" data-tip="${h(node.name)}">
@@ -2934,28 +2806,13 @@ function chatNodeChildHTML(node, sorted) {
   </div>`;
 }
 function chatNodeHTML(node) {
-  const sorted = node.sessions.slice().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
-  const children = node.children.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh'));
-  // Sessions bound to a node's task must not also appear as「loose」on the product row.
-  const nodeKeys = new Set(children.flatMap(c => c.tasks.map(t => t.key)));
-  const productSessions = sorted.filter(s => !(s.task_key && nodeKeys.has(s.task_key)));
-  const {tasks, loose} = chatSessionsFor(node, productSessions);
-  // Product: its own tasks/sessions first, then the sub projects (nodes) beneath.
-  const content = `${tasks.map(({task, bound}) => chatTaskGroupHTML(task, bound)).join('')}${loose.map(chatLeafHTML).join('')}${children.map(c => chatNodeChildHTML(c, sorted)).join('')}`;
+  // Product: tasks with sessions first (own tasks and sessions bound straight to the product), then
+  // the sub projects (nodes) beneath.
+  const content = `${node.tasks.map(chatTaskGroupHTML).join('')}${node.sessions.map(chatLeafHTML).join('')}${node.children.map(chatNodeChildHTML).join('')}`;
   const folder = `${icon('folder')}
         <span class="chat-proj-name clip">${h(node.name)}</span>
         ${node.branch ? `<small class="chat-proj-branch clip" data-tip="${h('分支：' + node.branch)}">${h(node.branch)}</small>` : ''}`;
   const add = `<button type="button" class="mini chat-proj-add" data-action="chat-new-in" data-path="${h(node.path)}" aria-label="在 ${h(node.name)} 新建会话" data-tip="在 ${h(node.name)} 新建会话">${icon('plus')}</button>`;
-  // 叶子产品（没有子项目、任务和会话）整行就是「在它目录里新建会话」，和右侧 + 一样。
-  if (!content) {
-    return `<div class="chat-tree-node leaf" data-path="${h(node.path)}">
-      <div class="chat-proj-row">
-        <button type="button" class="chat-proj-toggle" data-action="chat-new-in" data-path="${h(node.path)}" data-tip="在 ${h(node.name)} 新建会话">
-          <span class="chat-proj-caret"></span>${folder}
-        </button>${add}
-      </div>
-    </div>`;
-  }
   // 顶层目录始终展开。
   const open = chatTreeState.has(node.path) ? chatTreeState.get(node.path) : true;
   return `<div class="chat-tree-node" data-path="${h(node.path)}">
@@ -2970,14 +2827,19 @@ function chatNodeHTML(node) {
 function chatListBodyHTML() {
   if (!chatState) return '';
   const {roots, other} = chatProjectTree();
-  const projectHTML = roots.sort((a, b) => a.name.localeCompare(b.name, 'zh')).map(chatNodeHTML).join('');
+  // Only products that carry something: a session of their own, a task with sessions, or a node that does.
+  const live = roots.filter(r => r.sessions.length || r.tasks.length || r.children.some(c => c.tasks.length));
+  const latest = s => String(s.updated || '');
+  const stamp = r => [...r.sessions, ...r.tasks.flatMap(t => t.bound), ...r.children.flatMap(c => c.tasks.flatMap(t => t.bound))].map(latest).sort().pop() || '';
+  live.sort((a, b) => stamp(b).localeCompare(stamp(a)) || a.name.localeCompare(b.name, 'zh'));
+  const projectHTML = live.map(chatNodeHTML).join('');
   const otherHTML = other.length
     ? `<div class="chat-group"><div class="chat-group-title"><span>其他会话</span><b>${other.length}</b></div>
-        ${other.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || ''))).map(chatLeafHTML).join('')}</div>` : '';
+        ${other.sort((a, b) => latest(b).localeCompare(latest(a))).map(chatLeafHTML).join('')}</div>` : '';
   if (!projectHTML && !otherHTML) {
-    return `<div class="chat-tree-empty"><p>还没有本地项目。</p>
-      <p class="hint">在「设置 → 本机工作区」登记代码目录后，这里会列出本机的项目与子项目。</p>
-      ${button('nav','打开本机工作区','code','quiet',data('settings') + ' data-section="workspace"')}</div>`;
+    return `<div class="chat-tree-empty"><p>还没有会话。</p>
+      <p class="hint">点「新会话」选一个工作区开始；之后会话会按 产品 → 节点 → 任务 整理在这里。</p>
+      ${button('chat-new','新建会话','plus','quiet')}</div>`;
   }
   return `<div class="chat-tree">${projectHTML}</div>${otherHTML}`;
 }
@@ -4916,9 +4778,6 @@ async function dispatch(b) {
     }
     case 'chat-open-task': if (leave()) await navigate('tasks', id); break;
     case 'task-chat': await openChatForTask(id || b.dataset.key || ''); break;
-    case 'work-index-refresh': await loadWorkIndex(); break;
-    case 'work-index-scope': workIndexScope = ['open','done','cancelled','all'].includes(id) ? id : 'open'; showWorkIndex(); break;
-    case 'work-index-open': await openIndexedTask(id); break;
     case 'bugs-refresh': await loadBugs(); break;
     case 'bug-scope':
       bugsScope = ['active', 'resolved', 'closed'].includes(id) ? id : 'active';
@@ -5264,7 +5123,7 @@ async function dispatch(b) {
     }
     case 'branches': await branches(b.closest('form')); break;
     case 'defaults-save':
-    case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind':
+    case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind': case 'project-sync':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
     case 'backend-repo-add': case 'backend-repo-remove': case 'sub-branches':
