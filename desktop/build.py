@@ -50,6 +50,13 @@ def build(output, product='tasks'):
         # PWA icons live in a subfolder; PyInstaller keeps the relative path only if we pass it.
         for icon_asset in sorted((web / 'icons').glob('*.png')):
             args += ['--add-data', str(icon_asset) + os.pathsep + os.path.join('ai_work_tasks', 'web', 'icons')]
+        # Third-party libraries (Shoelace / flatpickr) are vendored under web/vendor and import each
+        # other by relative path, so the folder structure must survive inside the bundle.
+        vendor = web / 'vendor'
+        if vendor.is_dir():
+            for lib_asset in sorted(p for p in vendor.rglob('*') if p.is_file()):
+                relative = lib_asset.relative_to(web).parent
+                args += ['--add-data', str(lib_asset) + os.pathsep + os.path.join('ai_work_tasks', 'web', *relative.parts)]
         if mac:
             args += ['--osx-bundle-identifier', spec['bundle'], '--hidden-import', 'webview.platforms.cocoa']
         else:

@@ -78,7 +78,7 @@ const icons = {
   terminal:'m5 8 4 4-4 4m6 0h6', account:'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 20a8 8 0 0 1 16 0',
   key:'M15 9a5 5 0 1 0-4.7 5L12 16l2 2h3v-3l-2-2-2-2',
   stop:'M7 7h10v10H7z', filter:'M4 6h16M7 12h10M10 18h4', image:'M4 5h16v14H4zM8 11l3 3 2-2 3 3M9 8h.01',
-  more:'M6 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm6 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm6 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z',
+  more:'M5 12a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm7 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm7 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z',
 };
 const adminArt = `<svg class="art" aria-hidden="true" viewBox="0 0 148 114">
   <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -103,6 +103,11 @@ const PRODUCT_NAME = {tasks: 'AI Work Tasks', manage: 'AI Work Manage'};
 const brand = () => `<div class="brand">${art('mark')}<span>${PRODUCT_NAME[state?.app] || 'AI Work'}<small>${state?.app === 'manage' ? '管理端' : '工作台'}</small></span></div>`;
 function button(action, text, symbol='', style='', attrs='') {
   return `<button type="button" class="${style}" data-action="${action}" ${attrs}>${symbol ? icon(symbol) : ''}${h(text)}</button>`;
+}
+/* A menu entry inside <sl-dropdown>: carries the same data-action as button(), so the global click
+   dispatcher handles it identically. style='danger' turns the row red. */
+function menuItem(action, text, symbol='', style='', attrs='') {
+  return `<sl-menu-item type="normal" data-action="${action}"${style ? ` data-tone="${style}"` : ''} ${attrs}>${symbol ? icon(symbol) : ''}${h(text)}</sl-menu-item>`;
 }
 const mini = (action, text, symbol, attrs='') => button(action, '', symbol, 'mini', `data-tip="${h(text)}" aria-label="${h(text)}" ${attrs}`);
 const data = (id) => `data-id="${h(id)}"`;
@@ -501,6 +506,8 @@ function pop(title, body, actions, type='', wide=false) {
     <form id="dialog-body">${body}</form><footer><div class="warning" role="alert"></div><div class="actions">${actions}</div></footer>`;
   modalDirty = false;
   wireSearchSelects(modal);
+  // Date inputs inside the dialog become the shared date picker (components.js); idempotent.
+  if (window.AIW && window.AIW.mount) window.AIW.mount(modal);
   if (!modal.open) modal.showModal();
 }
 function closeModal(force=false) {
@@ -812,8 +819,10 @@ function statusbar() {
   // Live vendor windows first (Codex「5h 16% · 本周 3%」like Antumi's status bar); the manual「本月」
   // number only when there is nothing to read from the vendor.
   const liveWindows = (account?.live?.windows || []).slice().sort((x, y) => (WINDOW_ORDER[x.kind] ?? 9) - (WINDOW_ORDER[y.kind] ?? 9));
+  // Status bar: one compact「label ▬▬ N%」per live window, like Antumi's status menu.
+  const liveHTML = liveWindows.map(w => `${h(WINDOW_LABEL[w.kind] || w.kind)}${meterHTML(w.used_percent, 'thin')}<b>${Math.round(w.used_percent)}%</b>`).join('<span class="sb-sep" aria-hidden="true"></span>');
   const liveText = liveWindows.map(w => `${WINDOW_LABEL[w.kind] || w.kind} <b>${Math.round(w.used_percent)}%</b>`).join(' · ');
-  const accountUsageHTMLStatus = liveText || `本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b>`;
+  const accountUsageHTMLStatus = liveHTML || `${meterHTML(accountPct ?? 0, 'thin')}本月 <b>${accountPct === null ? '未统计' : accountPct + '%'}</b>`;
   const monthPct = monthPercent(state.today);
   const tip = account ? usageTip(account) : null;
   const accountTip = account
@@ -826,7 +835,7 @@ function statusbar() {
     <div class="sb-items">
       <button type="button" class="sb-item" data-action="day-open" data-id="${h(state.today)}" data-tip="${h(`今日已记 ${fmtHours(usage.today)}h · 点击打开今日工时`)}"><i class="sb-dot"></i>今日 <b>${h(fmtHours(usage.today))}h</b></button>
       <button type="button" class="sb-item" data-action="nav" data-id="tasks" data-tip="${h(`本周累计 ${fmtHours(usage.week)}h · 点击打开我的任务`)}">本周 <b>${h(fmtHours(usage.week))}h</b></button>
-      <span class="sb-item" data-tip="${h(monthTip)}"><span class="sb-meter" aria-hidden="true"><i style="width:${monthPct}%"></i></span>本月 <b>${monthPct}%</b><small>（${h(fmtHours(usage.month))}h）</small></span>
+      <span class="sb-item" data-tip="${h(monthTip)}">${meterHTML(monthPct)}本月 <b>${monthPct}%</b><small>（${h(fmtHours(usage.month))}h）</small></span>
       <span class="sb-sep" aria-hidden="true"></span>
       <button type="button" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" data-tip="${h(accountTip)}">
         ${icon('account')}账号 <b>${h(accountLabel)}</b> ${accountUsageHTMLStatus}</button>
@@ -3730,12 +3739,21 @@ const WINDOW_ORDER = {session: 0, daily: 1, weekly: 2, monthly: 3};
 /* One vendor usage window →「5h ▬▬▬ 0%」+ reset line, like Antumi's usage popover. */
 function liveWindowRow(w) {
   const label = WINDOW_LABEL[w.kind] || w.kind;
+  const pct = Math.round(Number(w.used_percent) || 0);
   return `<div class="usage-window">
     <div class="usage-window-head"><span class="usage-window-label">${h(label)}</span>
-      <span class="sb-meter" aria-hidden="true"><i style="width:${Number(w.used_percent) || 0}%"></i></span>
-      <b>${Math.round(Number(w.used_percent) || 0)}%</b></div>
+      ${meterHTML(pct)}<b>${pct}%</b></div>
     ${w.reset_at ? `<div class="usage-window-reset">${relativeReset(w.reset_at)}</div>` : ''}
   </div>`;
+}
+/* 通用进度条：状态栏 / 账号卡 / 悬停卡共用一个组件。按用量自动取色：<60 主色、<85 警告、其余危险。 */
+function meterTone(pct) {
+  return pct >= 85 ? 'danger' : pct >= 60 ? 'warn' : '';
+}
+function meterHTML(pct, extra='') {
+  const n = Math.max(0, Math.min(100, Number(pct) || 0));
+  const tone = meterTone(n);
+  return `<span class="meter${extra ? ' ' + extra : ''}"${tone ? ` data-tone="${tone}"` : ''} role="progressbar" aria-valuenow="${Math.round(n)}" aria-valuemin="0" aria-valuemax="100" aria-hidden="true"><i style="width:${n}%"></i></span>`;
 }
 function relativeReset(text) {
   const at = new Date(text.replace(' ', 'T'));
@@ -3761,7 +3779,7 @@ function accountUsageHTML(a) {
   }
   const pct = typeof a.usage?.percent === 'number' ? a.usage.percent : null;
   const manual = pct !== null || a.usage?.reset_at
-    ? `<p class="account-usage" data-tip="${h(usageRowTip(a))}"><span class="sb-meter" aria-hidden="true"><i style="width:${pct ?? 0}%"></i></span> 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>`
+    ? `<p class="account-usage" data-tip="${h(usageRowTip(a))}">${meterHTML(pct ?? 0)} 本月已用 <b>${pct === null ? '未统计' : pct + '%'}</b>${a.usage?.reset_at ? ` · 重置 ${h(a.usage.reset_at)}` : ''}${a.usage?.updated_at ? ` · 更新于 ${h(String(a.usage.updated_at).slice(0, 16).replace('T', ' '))}` : ''}</p>`
     : '';
   const why = live?.reason ? `<p class="account-usage-note">${h(live.reason)}</p>` : '';
   return manual + why;
@@ -3804,18 +3822,18 @@ function accountRow(a) {
       ${accountUsageHTML(a)}
     </div>
     <div class="account-actions">
-      <details class="menu account-menu">
-        <summary class="menu-trigger" aria-label="账号操作" title="更多操作">${icon('more')}</summary>
-        <div class="menu-list" role="menu">
-          ${a.agent !== 'custom' && (a.login === 'in' || virtual) ? button('account-usage-refresh', '刷新用量', 'sync', '', `data-agent="${h(a.agent)}"`) : ''}
-          ${canLogin ? button('agent-login-start', '重新登录', 'key', '', `data-agent="${h(a.agent)}"`) : ''}
-          ${button('account-rename', '改名', 'edit', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
-          ${button('account-usage-open', '记录用量', 'chart', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
-          ${virtual ? '' : button('account-edit', '编辑', 'settings', '', data(a.id) + ` data-agent="${h(a.agent)}"`)}
-          ${a.active || virtual ? '' : button('account-use', '设为当前', 'check', '', data(a.id))}
-          ${virtual ? '' : button('account-delete', '删除', 'trash', 'danger', data(a.id))}
-        </div>
-      </details>
+      <sl-dropdown class="menu account-menu" placement="bottom-end" distance="6" hoist>
+        <button type="button" slot="trigger" class="menu-trigger" aria-label="账号操作" title="更多操作">${icon('more')}</button>
+        <sl-menu>
+          ${a.agent !== 'custom' && (a.login === 'in' || virtual) ? menuItem('account-usage-refresh', '刷新用量', 'sync', '', `data-agent="${h(a.agent)}"`) : ''}
+          ${canLogin ? menuItem('agent-login-start', '重新登录', 'key') : ''}
+          ${menuItem('account-rename', '改名', 'edit', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
+          ${menuItem('account-usage-open', '记录用量', 'chart', '', data(a.id) + (virtual ? ` data-agent="${h(a.agent)}"` : ''))}
+          ${virtual ? '' : menuItem('account-edit', '编辑', 'settings', '', data(a.id) + ` data-agent="${h(a.agent)}"`)}
+          ${a.active || virtual ? '' : menuItem('account-use', '设为当前', 'check', '', data(a.id))}
+          ${virtual ? '' : menuItem('account-delete', '删除', 'trash', 'danger', data(a.id))}
+        </sl-menu>
+      </sl-dropdown>
     </div>
   </div>`;
 }
@@ -5190,9 +5208,9 @@ document.addEventListener('click',event=>{
   const b=event.target.closest('[data-action], [data-role]');
   if (!b || b.disabled || busy) return;
   const action=b.dataset.action;
-  // Picking an item from a menu closes it before the action runs.
-  const menu = b.closest('details.menu');
-  if (menu) menu.open = false;
+  // Picking an item from a menu (Shoelace dropdown or legacy <details>) closes it before the action runs.
+  const menu = b.closest('sl-dropdown, details.menu');
+  if (menu) { if (menu.tagName === 'SL-DROPDOWN') menu.hide(); else menu.open = false; }
   if (action==='sync' || action==='sync-links') {
     if (!state.connections.zentao_ready) return guarded(connectFirst,b);
     const explicit=action==='sync-links';

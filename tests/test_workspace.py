@@ -1889,6 +1889,46 @@ sys.exit(1)
             bound = call('admin-overview')
             self.assertEqual(bound['products'][0]['bound_profile'], 'p1')
 
+    def test_vendor_assets_are_served_only_from_vendor_folder(self):
+        """Third-party libraries live under web/vendor and are served by prefix, with the path
+        confined to that folder. The page itself must be able to load every file it references."""
+        from ai_work_tasks.workbench import workspace
+        page = workspace.read_asset('workspace.html').decode('utf-8')
+        referenced = [line.split('href="')[1].split('"')[0] for line in page.splitlines() if 'href="/' in line]
+        referenced += [line.split('src="')[1].split('"')[0] for line in page.splitlines() if 'src="/' in line]
+        for url in referenced:
+            with self.subTest(url=url):
+                self.assertTrue(url in workspace.ASSETS or url.startswith('/vendor/'), url)
+                if url.startswith('/vendor/'):
+                    payload, mime = workspace.vendor_asset(url)
+                    self.assertTrue(payload and mime, url)
+        # A vendor file: right MIME, and JS gets a charset.
+        payload, mime = workspace.vendor_asset('/vendor/flatpickr/flatpickr.min.js')
+        self.assertTrue(payload.startswith(b'/*') or b'flatpickr' in payload)
+        self.assertTrue(mime.startswith('text/javascript'))
+        # Icons are images, so no charset suffix.
+        self.assertEqual(workspace.vendor_asset('/vendor/shoelace/assets/icons/x-lg.svg')[1], 'image/svg+xml')
+        # Anything outside the vendor folder, or missing, is not served.
+        self.assertIsNone(workspace.vendor_asset('/vendor/nope.js'))
+        self.assertIsNone(workspace.vendor_asset('/workspace.js'))
+        with self.assertRaises(ValueError):
+            workspace.vendor_asset('/vendor/../workspace.css')
+        # The CSP forbids remote scripts, which is why the libraries are vendored in the first place.
+        with serving(TaskServer(0, self.root / 'client')) as server:
+            def get(path):
+                with urlopen(server.address + path, timeout=3) as reply:
+                    return reply.status, dict(reply.headers)
+            status, headers = get('/workspace')
+            self.assertEqual(status, 200)
+            self.assertIn("default-src 'self'", headers['Content-Security-Policy'])
+            self.assertEqual(get('/vendor/shoelace/shoelace-autoloader.js')[0], 200)
+            self.assertEqual(get('/vendor/flatpickr/l10n/zh.js')[0], 200)
+            self.assertEqual(get('/vendor/shoelace/assets/icons/x-lg.svg')[1]['Content-Type'], 'image/svg+xml')
+            # A traversal attempt is not a vendor file, so the server answers 404 rather than a file.
+            with self.assertRaises(HTTPError) as error:
+                get('/vendor/shoelace/..%2F..%2Fworkspace.css')
+            self.assertEqual(error.exception.code, 404)
+
 
 if __name__ == '__main__':
     unittest.main()

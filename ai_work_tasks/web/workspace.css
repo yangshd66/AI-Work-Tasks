@@ -512,7 +512,7 @@ summary { color:var(--green); cursor:pointer; margin-bottom:14px }
 .settings h2 { font-size:16px }
 dialog { color:inherit; background:var(--card); padding:0; border:none; border-radius:var(--r-xl); box-shadow:var(--shadow-dialog); width:min(520px,95vw); max-height:90vh; --pad:24px }
 dialog.wide { width:min(720px,95vw) }
-dialog[open] { display:flex; flex-direction:column }
+dialog[open] { display:flex; flex-direction:column; overflow:visible }
 dialog::backdrop { background:var(--backdrop) }
 dialog header { padding:18px var(--pad); border-bottom:1px solid var(--line) }
 #dialog-body { padding:22px var(--pad); overflow:auto; gap:16px }
@@ -1803,30 +1803,47 @@ details.stories[open] summary { margin-bottom:12px }
 .account-meta { margin:0; color:var(--text-muted); font-size:12px; line-height:1.5; overflow-wrap:anywhere }
 .account-usage { display:flex; align-items:center; gap:6px; margin:2px 0 0; color:var(--text-muted); font-size:12px; flex-wrap:wrap }
 .account-usage b { color:var(--text) }
+/* ---------- 通用进度条 .meter（任何作用域可用；状态栏 / 卡片 / 悬停卡共用） ----------
+   用法：<span class="meter" data-tone="warn"><i style="width:64%"></i></span>
+   不写 data-tone 时按百分比自动取色：<60 主色、<85 警告色、其余危险色（JS 里由 meterHTML 赋值）。 */
+.meter { position:relative; display:inline-block; width:100%; min-width:48px; height:6px; border-radius:999px; background:var(--fill-2); overflow:hidden; flex:none; vertical-align:middle }
+.meter > i { display:block; height:100%; border-radius:inherit; background:var(--accent); transition:width .35s ease }
+.meter[data-tone='warn'] > i { background:var(--warning) }
+.meter[data-tone='danger'] > i { background:var(--danger) }
+.meter[data-tone='done'] > i { background:var(--status-done) }
+.meter.thin { height:4px; min-width:34px }
+/* 状态栏里的进度条：与 sb-item 等高对齐 */
+.statusbar .meter { width:44px; height:5px }
+/* 用量窗口行（Antumi 式）：「5 小时 ▬▬▬▬ 17%」 */
+.usage-window-head .meter { flex:1; min-width:60px; width:auto }
 /* Live vendor windows (Antumi-style):「5 小时 ▬▬▬ 0%」+ reset line, one per window. */
-.account-usage.live { display:grid; gap:4px; margin-top:4px; color:var(--text-muted); font-size:12px }
-.usage-windows { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:6px 22px }
-.usage-window { display:grid; gap:3px; min-width:0 }
+.account-usage.live { display:grid; gap:8px; margin-top:8px; color:var(--text-muted); font-size:12px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-muted) }
+.usage-windows { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px 22px }
+.usage-window { display:grid; gap:4px; min-width:0 }
 .usage-window-head { display:flex; align-items:center; gap:8px; white-space:nowrap }
 .usage-window-label { min-width:38px; color:var(--text); font-weight:600; font-size:12px }
-.usage-window-head .sb-meter { flex:1; min-width:60px }
-.usage-window-head b { color:var(--text); min-width:34px; text-align:right }
+.usage-window-head b { color:var(--text); min-width:34px; text-align:right; font-variant-numeric:tabular-nums }
 .usage-window-reset { font-size:11px; color:var(--text-muted) }
 .usage-foot { font-size:11px; color:var(--text-muted) }
 .account-usage-note { margin:2px 0 0; font-size:12px; color:var(--text-muted) }
-/* The「…」trigger must not inherit the global green summary style or grow a marker. */
-summary.menu-trigger { display:inline-flex; margin:0; color:var(--text-muted) }
-summary.menu-trigger::-webkit-details-marker, summary.menu-trigger::marker { display:none; content:'' }
+/* ---------- 「…」菜单：Shoelace sl-dropdown（定位 / 翻转 / 外点关闭 / 键盘由组件负责） ---------- */
 .account-actions { display:flex; align-items:center; gap:4px; flex:none; flex-wrap:wrap; justify-content:flex-end }
 .account-actions button { min-height:28px; padding:3px 8px; font-size:12px }
-/* Antumi-style「…」menu: a native <details> popover, closed on outside click / Esc. */
+.menu-trigger { display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; border-radius:8px; border:1px solid transparent; background:transparent; color:var(--text-muted); cursor:pointer; list-style:none; transition:background .15s, color .15s }
+.menu-trigger:hover, .menu-trigger:focus-visible, sl-dropdown[open] .menu-trigger { background:var(--chip); color:var(--text) }
+.menu-trigger .icon { width:18px; height:18px }
+sl-dropdown.menu { --pad:4px; --show:140ms }
+sl-dropdown.menu::part(menu) { min-width:168px; padding:4px; border-radius:10px; border:1px solid var(--border); background:var(--surface); box-shadow:var(--shadow-menu) }
+sl-dropdown.menu sl-menu-item { --color:var(--text); --font-size:13px; min-height:32px; border-radius:7px; padding:0 10px }
+sl-dropdown.menu sl-menu-item::part(base) { gap:8px }
+sl-dropdown.menu sl-menu-item:hover, sl-dropdown.menu sl-menu-item:focus-visible { background:var(--chip) !important; outline:none }
+sl-dropdown.menu sl-menu-item[data-tone='danger'] { --color:var(--danger) }
+sl-dropdown.menu sl-menu-item .icon { width:14px; height:14px; color:inherit; opacity:.8 }
+/* 兼容旧的手写 <details class="menu">（其他页面若仍存在）：浮窗改为不透明 */
 details.menu { position:relative }
-.menu-trigger { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border-radius:8px; border:1px solid var(--border); background:var(--canvas); color:var(--text-muted); cursor:pointer; list-style:none; transition:background .15s, border-color .15s }
-.menu-trigger::-webkit-details-marker { display:none }
-.menu-trigger:hover, details[open] > .menu-trigger { background:var(--chip); color:var(--text); border-color:var(--border-2) }
-.menu-trigger .icon { width:16px; height:16px }
-.menu-list { position:absolute; right:0; top:calc(100% + 6px); z-index:40; min-width:148px; padding:4px; border-radius:10px; border:1px solid var(--border); background:var(--canvas); box-shadow:0 8px 24px rgba(0,0,0,.14); display:flex; flex-direction:column }
-/* Near the bottom of the window the list opens upwards instead of being cut off. */
+details.menu > summary { display:inline-flex; margin:0; color:var(--text-muted) }
+details.menu > summary::-webkit-details-marker, details.menu > summary::marker { display:none; content:'' }
+.menu-list { position:absolute; right:0; top:calc(100% + 6px); z-index:40; min-width:168px; padding:4px; border-radius:10px; border:1px solid var(--border); background:var(--surface); box-shadow:var(--shadow-menu); display:flex; flex-direction:column }
 details.menu.open-up > .menu-list { top:auto; bottom:calc(100% + 6px) }
 .menu-list button { display:flex; align-items:center; gap:8px; width:100%; min-height:32px; padding:0 10px; border:0; border-radius:7px; background:transparent; color:var(--text); font-size:13px; text-align:left; cursor:pointer }
 .menu-list button:hover { background:var(--chip) }

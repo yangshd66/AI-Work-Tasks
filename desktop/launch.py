@@ -175,6 +175,18 @@ def run(root, test=False, daily=False):
                     if not wait_until("document.querySelectorAll('[data-role]').length >= 1"):
                         failed.append('角色选择页没有出现')
                         return
+                    # 1b. The vendored component library must load from inside the bundle
+                    #     (web/vendor); a missing folder would silently downgrade the UI.
+                    if not wait_until("typeof window.AIW === 'object' && typeof window.flatpickr === 'function'"):
+                        failed.append('组件库没有加载（web/vendor 可能没有打进应用包）')
+                        return
+                    # Shoelace registers on demand: dropping a <sl-dropdown> into the page makes
+                    # the autoloader import its module, which only works if vendor/ is complete.
+                    window.run_js("const probe = document.createElement('sl-dropdown'); probe.id = 'selftest-probe'; document.body.appendChild(probe)")
+                    if not wait_until("typeof customElements.get('sl-dropdown') === 'function'"):
+                        failed.append('Shoelace 组件没有从应用包里加载')
+                        return
+                    window.run_js("document.getElementById('selftest-probe')?.remove()")
                     wanted = 4 if app == 'tasks' else 1
                     if window.run_js(f"document.querySelectorAll('[data-role]').length") != wanted:
                         failed.append(f'角色数量应为 {wanted}')

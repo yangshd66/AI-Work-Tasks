@@ -98,6 +98,9 @@ class Handler(BaseHTTPRequestHandler):
                 asset, mime = workspace.ASSETS[url.path]
                 charset = '' if mime.startswith('image/') else '; charset=utf-8'
                 return self.send(200, workspace.read_asset(asset), mime + charset)
+            vendor = workspace.vendor_asset(url.path)
+            if vendor:
+                return self.send(200, *vendor)
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
                 return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))

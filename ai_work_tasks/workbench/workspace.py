@@ -46,6 +46,8 @@ ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
           '/workspace.css': ('workspace.css', 'text/css'),
+          '/components.js': ('components.js', 'text/javascript'),
+          '/components.css': ('components.css', 'text/css'),
           '/theme.js': ('theme.js', 'text/javascript'),
           '/task-scope.js': ('task-scope.js', 'text/javascript'),
           '/pwa.js': ('pwa.js', 'text/javascript'),
@@ -62,6 +64,33 @@ def read_asset(relative):
     if not path.is_relative_to(WEB.resolve()):
         raise ValueError('资源路径无效。')
     return path.read_bytes()
+
+
+# Third-party libraries kept under web/vendor (see docs/components.md). Unlike ASSETS, these are
+# many files with relative imports between them, so they are served by prefix instead of by name.
+VENDOR = WEB / 'vendor'
+VENDOR_MIME = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
+               '.svg': 'image/svg+xml', '.json': 'application/json', '.woff2': 'font/woff2',
+               '.woff': 'font/woff', '.map': 'application/json', '.txt': 'text/plain'}
+
+
+def vendor_asset(url_path):
+    """Map ``/vendor/<lib>/<file>`` to a file under web/vendor; refuse anything outside it.
+
+    Returns ``(bytes, mime)`` or ``None`` when the path is not a vendor path / does not exist.
+    Only this folder is exposed: the rest of the web folder still goes through ASSETS.
+    """
+    if not url_path.startswith('/vendor/'):
+        return None
+    relative = url_path[len('/vendor/'):]
+    if not relative or '..' in relative.split('/'):
+        raise ValueError('资源路径无效。')
+    path = (VENDOR / relative).resolve()
+    if not path.is_relative_to(VENDOR.resolve()) or not path.is_file():
+        return None
+    mime = VENDOR_MIME.get(path.suffix.lower(), 'application/octet-stream')
+    charset = '' if mime.startswith('image/') or mime.startswith('font/') else '; charset=utf-8'
+    return path.read_bytes(), mime + charset
 
 
 def field(body, key, size):
