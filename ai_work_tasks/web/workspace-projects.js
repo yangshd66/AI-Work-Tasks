@@ -290,14 +290,34 @@ function folderSuggestions() {
   for (const p of knownPaths()) { const parts=p.split('/'); parts.pop(); set.add(parts.join('/') || '/'); }
   return [...set];
 }
+/* The project list is rendered by the Vue bundle (frontend/src/features/projects). The shell
+   keeps the page chrome and the dialogs: it mounts Vue on #content, feeds it the snapshot and
+   lets its own dispatcher handle every data-action the Vue buttons carry. When the bundle is
+   missing the legacy markup below still renders, so the page never goes blank. */
+let projectsMount = null;
+function projectsSnapshot() {
+  return {profiles:state.profiles, tasks:state.tasks, defaults:state.defaults || {},
+    toolOrder:(state.connections?.tool_order || Object.keys(tools)), week:state.week, role:currentRole(), tools};
+}
 function showProfiles() {
   openedProject='';
   $('.page-head h1').textContent=isAdmin() ? '产品' : '项目';
   $('.page-head .actions').innerHTML=isAdmin() ? button('nav','刷新工作流','sync','quiet',data('overview'))
-    : button('project-sync','同步禅道归属','sync','quiet',`data-role="${h(currentRole())}" data-tip="按本人禅道任务与 Bug 自动补齐产品和节点；只读取禅道，不改已有配置"`)+button('profile','新建产品','plus','primary');
+    // No data-role here: the global click dispatcher treats any [data-role] as a role picker.
+    // post() already sends the current role and the server verifies it.
+    : button('project-sync','同步禅道归属','sync','quiet','data-tip="按本人禅道任务与 Bug 自动补齐产品和节点；只读取禅道，不改已有配置"')+button('profile','新建产品','plus','primary');
+  if (window.AIWFrontend?.mountProjects) {
+    $('#content').innerHTML='';
+    unmountProjects();
+    projectsMount=window.AIWFrontend.mountProjects($('#content'), icons, projectsSnapshot());
+    return;
+  }
   $('#content').innerHTML=`<div class="page"><div class="between">${search('搜索产品、节点、版本或技术栈')}
     ${isAdmin() ? `<small class="hint">这里是本工作台绑定过的产品和节点。禅道的完整产品树在「项目总览」。</small>` : `<span class="actions">${button('nav','本机工作区','code','quiet',data('settings')+' data-section="workspace"')}${button('nav','Skills 仓库','books','quiet',data('settings')+' data-section="skills"')}</span>`}</div><div class="stack" id="project-list"></div></div>`;
   projectList();
+}
+function unmountProjects() {
+  if (projectsMount) { try { projectsMount.unmount(); } catch {} projectsMount=null; }
 }
 /* 禅道归属标记：产品显示「禅道产品 #id」，节点显示「节点 #id」；自动补齐的条目再加「自动」小标。 */
 function zentaoBadge(p) {
@@ -352,6 +372,8 @@ function timelineMarkup(parent, subs) {
     }).join('')}`;
 }
 function projectList() {
+  // Vue owns the list when mounted: just hand it the fresh snapshot (search stays in its store).
+  if (projectsMount) { projectsMount.update(projectsSnapshot()); return; }
   const unmatched=new Map();
   for (const t of state.tasks) {
     if (!t.profile_id && !t.archived && t.project) unmatched.set(t.project_id || t.project,t);

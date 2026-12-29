@@ -1,10 +1,9 @@
 /** Entry of the Vue 3 bundle the legacy shell loads as ``AIWFrontend``.
  *
- *  The standalone「禅道工作」page is gone: its grouping now feeds the project tree
- *  (product → execution) directly from the backend. What stays is the base every later
- *  page migration builds on — the typed API client, the shared visual components and the
- *  work-index feature module (types / selectors / store). The bundle exposes the feature
- *  client so the shell never decodes upstream payloads itself.
- */
+ *  The project list (产品 / 项目 page) is the first screen rendered by Vue: the shell mounts it
+ *  on ``#content`` through ``mountProjects`` and keeps feeding it the workspace snapshot. The
+ *  ZenTao work-index feature stays as the typed client + selectors the shell consumes. */
+export { mountProjects, type ProjectsMount } from '../features/projects/mount'
+export type { ProjectsSnapshot } from '../features/projects/store'
 export { fetchWorkIndex } from '../features/work-index/api'
 export { buildWorkIndexView } from '../features/work-index/selectors'

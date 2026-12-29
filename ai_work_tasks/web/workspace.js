@@ -732,6 +732,7 @@ async function saveSetup(b) {
     if (state.setup.ready) {
       notice('配置完成，正在进入工作台。');
       await navigate('home');
+      autoSyncAfterLogin();
     } else {
       // Saved, but a credential is still missing. That is progress, not an error: say what is
       // left in the words the cards use, so the user knows which box to fill next.
@@ -922,6 +923,8 @@ async function navigate(next, key='', creating=false) {
   markDirty(false);
   // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
   discardTaskDrawer();
+  // The Vue project list is torn down before the shell re-renders #content.
+  unmountProjects();
   if (next !== 'sessions' && modal.dataset.type === 'login') closeModal(true);
   shell();
   // Before the first-run setup is complete there is nothing to navigate to.
@@ -2761,6 +2764,9 @@ function chatProjectTree() {
     }
     entry.bound.push(s);
   }
+  // Drop sub projects that ended up without a session: the tree is built from sessions, so a node
+  // nothing hangs on must not render as an empty row.
+  for (const r of roots) r.children = r.children.filter(c => c.tasks.length);
   return {roots, other};
 }
 function chatLeafHTML(s) {
@@ -4413,6 +4419,27 @@ async function chooseRole(role) {
   // Next step is always the ZenTao + GitLab setup (or straight in when they are already configured).
   page = '';
   await navigate(state.setup?.ready ? 'home' : 'settings');
+  if (state.setup?.ready) autoSyncAfterLogin();
+}
+/* After a successful login (role chosen / connections saved / a ready workspace opened) the
+   ZenTao side is brought up to date in the background: project ownership first, then the
+   account's own tasks and Bugs. One job at a time — a second call while one runs is ignored —
+   and nothing is awaited by navigation, so the page never blocks on the VPN. The manual
+   「同步禅道」/「同步禅道归属」/「刷新 Bug」buttons stay and share the same guards. */
+let autoSyncJob = null;
+function autoSyncAfterLogin() {
+  // Personal workbench only: the admin console has its own 「刷新工作流」 and no personal task list.
+  if (autoSyncJob || isAdmin() || !state.setup?.ready || !state.connections?.zentao_ready) return autoSyncJob;
+  autoSyncJob = (async () => {
+    try {
+      if (!syncing) await synchronize();
+      try { await post('project-sync',{}); state = await load(); } catch { /* manual button reports */ }
+      await loadBugs(false);
+      if (page === 'profiles' && typeof projectList === 'function') projectList();
+    } catch { /* background: stay quiet, the manual buttons surface errors */ }
+    finally { autoSyncJob = null; }
+  })();
+  return autoSyncJob;
 }
 async function taskAction(action,id,b) {
   switch (action) {
@@ -4641,7 +4668,9 @@ async function taskAction(action,id,b) {
 
 async function dispatch(b) {
   const {action,id,role}=b.dataset;
-  if (role) {
+  // Only the role picker's own buttons (.choice, no data-action) select a role. Other buttons
+  // must never carry data-role, but a stray one should still run its action instead of hijacking the picker.
+  if (role && !action) {
     selectedRole=role;
     $$('[data-role]').forEach(item=>item.setAttribute('aria-pressed',String(item===b)));
     $('[data-action=choose-role]').disabled=false;
@@ -5389,6 +5418,8 @@ document.addEventListener('input',event=>{
     return;
   }
   if (el.id==='search') {
+    // The Vue project list owns its own search box (v-model → store); only the legacy pages read it here.
+    if (el.dataset.vue) return;
     query=el.value;
     if (isList()) applyFilters();
     else if (page==='profiles') projectList();
@@ -5552,6 +5583,8 @@ async function initialize() {
     }
     if (state.app_update?.enabled && state.app_update.automatic) void checkAppUpdate();
     if (state.runs.length) await updateRuns();
+    // Opening an already configured workspace counts as a login too: refresh ZenTao in the background.
+    autoSyncAfterLogin();
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');
   }
