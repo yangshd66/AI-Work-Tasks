@@ -8,21 +8,25 @@ process a turn may use and for how long:
   one: the pool keys on both, so switching the signed-in account or the working directory
   starts a fresh process instead of resuming the wrong thread.
 - ``AppServerSession`` opens (or resumes) exactly one thread on that client, starts one
-  turn, and pumps notifications until ``turn/completed``. Stream deltas are bound to that
-  thread/turn through ``AppServerTurnEvents`` so late or foreign events never leak in.
+  turn, and pumps only the notifications bound to that thread/turn (``subscribe``), so
+  several AI Work sessions can share one resident process without stealing each other's
+  deltas. ``AppServerTurnEvents`` keeps the text, the tool steps and the token usage.
 - Server-initiated requests (approvals, questions) are never auto-approved. A headless turn
   cannot wait for a person, so each is answered ``decline`` / cancelled, which the server
   treats as "not allowed" and the turn ends or continues without that action.
 
+Timing: ``startup_ms`` covers process acquisition + ``initialize`` + thread open/resume
+(measured from the caller's ``began``), ``first_token_ms`` the first streamed text after
+``turn/start``, and ``turn_ms`` the whole turn.
+
 Nothing here touches the session store, the browser or model quota by itself.
 """
 import queue
-import subprocess
 import threading
 import time
 from typing import Optional
 
-from ai_work_tasks.integrations.agent_runtime.app_server import AppServerClient, AppServerError, AppServerTurnEvents
+from ai_work_tasks.integrations.agent_runtime.app_server import AppServerClient, AppServerError, AppServerTurnEvents, thread_of
 from ai_work_tasks.integrations.agent_runtime.commands import build_app_server_command
 
 INIT_TIMEOUT = 60          # codex app-server cold start can take a few seconds; allow more
@@ -31,6 +35,7 @@ TURN_START_TIMEOUT = 30    # turn/start acknowledgement
 IDLE_TTL = 1800            # an unused resident process is stopped after this many seconds
 MAX_RESIDENT = 4           # and at most this many stay resident at once
 CANCEL_GRACE = 10          # seconds to wait for turn/completed after turn/interrupt
+ACTIVE_TIMEOUT = 0.2       # pump wait when the turn is running
 
 
 class TurnNotStarted(AppServerError):
@@ -41,6 +46,10 @@ class TurnCancelled(AppServerError):
     """The user interrupted the turn."""
 
 
+def is_server_request(message):
+    return isinstance(message, dict) and 'id' in message and isinstance(message.get('method'), str)
+
+
 class AppServerPool:
     """Resident, initialized app-server clients keyed by (identity, cwd)."""
 
@@ -48,6 +57,8 @@ class AppServerPool:
         self._spawn = spawn or self._spawn_default
         self._lock = threading.Lock()
         self._clients = {}  # key -> dict(client, touched)
+        self._spawning = {}  # key -> Event, so concurrent first turns wait for one process
+        self._busy = {}  # key -> set of active turn owners (diagnostics only)
 
     @staticmethod
     def _spawn_default(exe, cwd, env):
@@ -58,28 +69,49 @@ class AppServerPool:
         return (str(identity or ''), str(cwd or ''))
 
     def acquire(self, exe, cwd, env, identity):
-        """An initialized client for this identity and workspace, starting one if needed."""
+        """An initialized client for this identity and workspace, starting one if needed.
+
+        Returns ``(client, fresh_process)``. Two sends on the same key that race each other
+        both wait for the one process being started instead of each spawning their own.
+        """
         key = self.key(identity, cwd)
-        with self._lock:
-            self._reap()
-            entry = self._clients.get(key)
-            if entry is not None and entry['client'].alive():
-                entry['touched'] = time.monotonic()
-                return entry['client'], False
-            if entry is not None:
-                self._drop(entry)
-                self._clients.pop(key, None)
+        began = time.monotonic()
+        while True:
+            with self._lock:
+                self._reap()
+                entry = self._clients.get(key)
+                if entry is not None and entry['client'].alive():
+                    entry['touched'] = time.monotonic()
+                    return entry['client'], False
+                if entry is not None:
+                    self._drop(entry)
+                    self._clients.pop(key, None)
+                if key in self._spawning:
+                    waiter = self._spawning[key]
+                else:
+                    waiter = threading.Event()
+                    self._spawning[key] = waiter
+                    break
+            # Someone else is starting this process: wait for it and retry.
+            waiter.wait(INIT_TIMEOUT + 5)
+        try:
             client = self._spawn(exe, cwd, env)
             entry = dict(client=client, touched=time.monotonic())
-            self._clients[key] = entry
-        try:
-            client.initialize(timeout=INIT_TIMEOUT)
-        except AppServerError:
             with self._lock:
-                self._drop(entry)
-                self._clients.pop(key, None)
-            raise
-        return client, True
+                self._clients[key] = entry
+            try:
+                client.initialize(timeout=INIT_TIMEOUT)
+            except AppServerError:
+                with self._lock:
+                    self._drop(entry)
+                    self._clients.pop(key, None)
+                raise
+            return client, True
+        finally:
+            with self._lock:
+                self._spawning.pop(key, None)
+            waiter.set()
+            _ = began
 
     def invalidate(self, identity=None, cwd=None):
         """Forget clients for one key (both given) or for one side of the key."""
@@ -124,9 +156,13 @@ POOL = AppServerPool()
 
 
 class AppServerSession:
-    """One turn on a resident client: thread open/resume, turn start, event pump, cancel."""
+    """One turn on a resident client: thread open/resume, turn start, event pump, cancel.
 
-    def __init__(self, client, *, identity, cwd, thread, model, mode, fresh):
+    ``on_event(kind, payload)`` is called (from the pump thread) for every meaningful
+    frame so the owner can push increments to a stream instead of being polled.
+    """
+
+    def __init__(self, client, *, identity, cwd, thread, model, mode, fresh, began=None):
         self.client = client
         self.identity = identity
         self.cwd = cwd
@@ -139,11 +175,15 @@ class AppServerSession:
         self.usage = {}
         self.stream = None
         self.timing = dict(startup_ms=0, first_token_ms=0, turn_ms=0)
+        self._began = began if began is not None else time.monotonic()
         self._started = False
         self._turn_at = 0.0
         self._first_token_at = 0.0
         self._cancel = threading.Event()
         self._lock = threading.Lock()
+        self._inbox = None
+        self._unsubscribe = None
+        self.on_event = None
 
     # ----------------------------------------------------------------- thread
     def open_thread(self):
@@ -166,8 +206,23 @@ class AppServerSession:
         return thread_id
 
     # ------------------------------------------------------------------- turn
+    def _emit(self, kind, payload=None):
+        if self.on_event is not None:
+            try:
+                self.on_event(kind, payload if payload is not None else {})
+            except Exception:  # noqa: BLE001 - a listener failure must not end the turn
+                pass
+
     def start(self, prompt):
-        """Hand the prompt to the thread. Once this returns, the turn is running server-side."""
+        """Hand the prompt to the thread. Once this returns, the turn is running server-side.
+
+        The caller keeps owning ``prompt``: it is only consumed here, and only after the
+        turn/start acknowledgement, so a rejection can still fall back with the original text.
+        """
+        # Subscribe *before* turn/start so a fast server's turn/started or first delta
+        # cannot slip past us. Thread-level frames (no turn id) are accepted until the
+        # turn id is known; afterwards only this turn's frames.
+        self._inbox, self._unsubscribe = self.client.subscribe(self._accepts)
         self._turn_at = time.monotonic()
         params = dict(threadId=self.thread_id, input=[{'type': 'text', 'text': prompt, 'text_elements': []}])
         result = self.client.request('turn/start', params, timeout=TURN_START_TIMEOUT)
@@ -175,6 +230,16 @@ class AppServerSession:
         self.turn_id = str((turn or {}).get('id') or '') if isinstance(turn, dict) else ''
         self.stream = AppServerTurnEvents(self.thread_id, self.turn_id)
         self._started = True
+        self._emit('started', dict(turn_id=self.turn_id))
+
+    def _accepts(self, message):
+        """Subscriber predicate: frames of this thread (any turn until the id is known)."""
+        if is_server_request(message):
+            return True
+        if self.stream is not None:
+            return self.stream.matches(message)
+        thread_id, _params = thread_of(message)
+        return bool(thread_id) and thread_id == self.thread_id
 
     def cancel(self):
         """Interrupt the running turn; the pump still waits for the terminal event."""
@@ -194,39 +259,49 @@ class AppServerSession:
 
     # ------------------------------------------------------------------- pump
     def pump(self, job_update, timeout, is_cancelled=None):
-        """Consume notifications until this turn ends. ``job_update(text, phase)`` mirrors text
-        to the job for polling; ``is_cancelled`` lets the owner (the chat job) request an
-        interrupt. Returns the terminal state: finished / stopped / error."""
+        """Consume this turn's notifications until it ends. ``job_update(text, phase)``
+        mirrors text to the job; ``is_cancelled`` lets the owner request an interrupt.
+        Returns the terminal state: finished / stopped / error."""
         deadline = time.monotonic() + timeout
         cancel_deadline = None
-        while True:
-            if time.monotonic() > deadline:
-                self.cancel()
-                raise AppServerError('超过等待时间仍未结束，已停止。')
-            if is_cancelled is not None and is_cancelled() and not self._cancel.is_set():
-                self.cancel()
-            if self._cancel.is_set() and cancel_deadline is None:
-                # The server confirms an interrupt with turn/completed; if it never does,
-                # stop waiting after a short grace period and report what was streamed.
-                cancel_deadline = time.monotonic() + CANCEL_GRACE
-            if cancel_deadline is not None and time.monotonic() > cancel_deadline:
-                break
-            try:
-                event = self.client.next_event(timeout=0.2)
-            except AppServerError as error:
-                if self._cancel.is_set():
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    self.cancel()
+                    raise AppServerError('超过等待时间仍未结束，已停止。')
+                if is_cancelled is not None and is_cancelled() and not self._cancel.is_set():
+                    self.cancel()
+                if self._cancel.is_set() and cancel_deadline is None:
+                    # The server confirms an interrupt with turn/completed; if it never does,
+                    # stop waiting after a short grace period and report what was streamed.
+                    cancel_deadline = time.monotonic() + CANCEL_GRACE
+                if cancel_deadline is not None and time.monotonic() > cancel_deadline:
                     break
-                # The process died mid-turn. The turn may or may not have run; the caller
-                # must not re-run it blindly (see TurnNotStarted for the safe case).
-                raise AppServerError(f'智能体连接中断：{error}') from error
-            if event is None:
-                if self._cancel.is_set() and self.stream is not None and self.stream.terminal:
+                try:
+                    event = self._inbox.get(timeout=ACTIVE_TIMEOUT) if self._inbox is not None else None
+                except queue.Empty:
+                    event = None
+                if event is None:
+                    if self._cancel.is_set() and self.stream is not None and self.stream.terminal:
+                        break
+                    continue
+                if isinstance(event, AppServerError):
+                    if self._cancel.is_set():
+                        break
+                    # The process died mid-turn. The turn may or may not have run; the caller
+                    # must not re-run it blindly (see TurnNotStarted for the safe case).
+                    raise AppServerError(f'智能体连接中断：{event}') from event
+                self._handle(event, job_update)
+                if self.stream is not None and self.stream.terminal:
                     break
-                continue
-            self._handle(event, job_update)
-            if self.stream is not None and self.stream.terminal:
-                break
+        finally:
+            if self._unsubscribe is not None:
+                self._unsubscribe()
+                self._unsubscribe = None
         self._mark_turn_end()
+        if self.stream is not None:
+            self.usage = dict(self.stream.usage)
+            self._steps = list(self.stream.steps)
         terminal = self.stream.terminal if self.stream else ''
         if terminal == 'stopped' or (self._cancel.is_set() and terminal != 'finished'):
             return 'stopped'
@@ -240,7 +315,7 @@ class AppServerSession:
         method = event.get('method')
         # Server-initiated requests carry an id: approvals and questions. A headless turn
         # cannot wait for a person, so decline rather than silently allow.
-        if 'id' in event and method:
+        if is_server_request(event):
             self._answer_server_request(event)
             return
         if self.stream is None:
@@ -256,6 +331,9 @@ class AppServerSession:
         if self.stream.apply(event):
             if not self._first_token_at and (self.stream.text or '').strip():
                 self._first_token_at = time.monotonic()
+            self._emit('delta', dict(text=self.stream.text, steps=list(self.stream.steps),
+                                     usage=dict(self.stream.usage), terminal=self.stream.terminal,
+                                     error=self.stream.error))
             job_update(self.stream.text, '')
         elif method == 'error':
             params = event.get('params') or {}
@@ -263,6 +341,7 @@ class AppServerSession:
                 return
             err = params.get('error') or {}
             message = str(err.get('message') or '智能体回合执行出错。') if isinstance(err, dict) else '智能体回合执行出错。'
+            self._emit('error', dict(message=message))
             job_update(None, message)
 
     def _answer_server_request(self, event):
@@ -285,6 +364,14 @@ class AppServerSession:
         if self._first_token_at and self._turn_at:
             self.timing['first_token_ms'] = int((self._first_token_at - self._turn_at) * 1000)
 
+    def mark_ready(self):
+        """Call once the thread is open: startup is everything before the turn started.
+
+        A pre-warmed resident process makes this sub-millisecond; clamp to 1ms so
+        callers can always tell "measured" (``> 0``) apart from "never measured".
+        """
+        self.timing['startup_ms'] = max(1, int((time.monotonic() - self._began) * 1000))
+
     @property
     def text(self):
         return self.stream.text if self.stream else ''
@@ -292,3 +379,7 @@ class AppServerSession:
     @property
     def error(self):
         return self.stream.error if self.stream else ''
+
+    @property
+    def steps(self):
+        return list(self.stream.steps) if self.stream else []

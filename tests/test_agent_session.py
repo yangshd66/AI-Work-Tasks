@@ -59,7 +59,7 @@ for line in sys.stdin:
         if mode == 'reject':
             send({'id': ident, 'error': {'code': -32000, 'message': 'thread busy'}})
             continue
-        turn = 'turn-' + str(os.getpid()) + '-' + str(thread_seq) + '-' + str(len(text))
+        turn = 'turn-' + str(os.getpid()) + '-' + str(tid) + '-' + str(len(text))
         send({'id': ident, 'result': {'turn': {'id': turn}}})
         if mode == 'die':
             time.sleep(0.05)
@@ -69,9 +69,9 @@ for line in sys.stdin:
             # Stay responsive: the main loop keeps reading; turn/interrupt ends it below.
             pending_turn = (tid, turn)
             continue
-        pieces = ['你好', '，', '这是', '流式', '回复'] if mode == 'stream' else ['完整回复']
+        pieces = ['你好', '，', '这是', '流式', '回复'] if mode in ('stream', 'slow') else ['完整回复']
         for i, piece in enumerate(pieces):
-            time.sleep(0.02)
+            time.sleep(0.25 if mode == 'slow' else 0.02)
             send({'method': 'item/agentMessage/delta', 'params': {'threadId': tid, 'turnId': turn, 'itemId': 'm1', 'delta': piece}})
         send({'method': 'item/completed', 'params': {'threadId': tid, 'turnId': turn, 'item': {'type': 'agentMessage', 'id': 'm1', 'text': ''.join(pieces)}}})
         send({'method': 'thread/tokenUsage/updated', 'params': {'threadId': tid, 'turnId': turn, 'tokenUsage': {'last': {'totalTokens': 7, 'inputTokens': 5, 'outputTokens': 2}}}})
@@ -333,3 +333,181 @@ sys.stdin.read()
             self.assertEqual(message['runtime'], 'app-server')
             self.assertFalse(any(r['kind'] == 'cli_rerun' for r in read_log(self.log)), 'a started turn must never be re-run by the CLI')
             self.assertEqual(sum(1 for r in read_log(self.log) if r['kind'] == 'turn_start'), 1)
+
+
+class EventIsolationTests(FakeServerMixin, unittest.TestCase):
+    """Two AI Work sessions on the same identity + workspace share one resident process.
+    Their deltas must be routed by thread/turn so neither session sees the other's text."""
+
+    def test_two_threads_on_one_process_keep_their_deltas(self):
+        cwd = self.folder / 'ws-shared'
+        cwd.mkdir()
+        pool = self.make_pool(extra_env={'FAKE_MODE': 'slow'})
+        client, _fresh = pool.acquire('', str(cwd), self.env, 'me')
+        one = AppServerSession(client, identity='me', cwd=str(cwd), thread='', model='', mode='agent', fresh=True)
+        two = AppServerSession(client, identity='me', cwd=str(cwd), thread='', model='', mode='agent', fresh=True)
+        one.open_thread()
+        two.open_thread()
+        self.assertNotEqual(one.thread_id, two.thread_id)
+        one.start('第一条')
+        two.start('第二条')
+        seen = {}
+        errors = {}
+
+        def run(sess, key):
+            try:
+                seen[key] = sess.pump(lambda text, _e: None, 20)
+            except AppServerError as error:
+                errors[key] = str(error)
+
+        workers = [threading.Thread(target=run, args=(one, 'one'), daemon=True),
+                   threading.Thread(target=run, args=(two, 'two'), daemon=True)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(20)
+        self.assertFalse(errors, errors)
+        self.assertEqual(seen, {'one': 'finished', 'two': 'finished'})
+        self.assertEqual(one.text, '你好，这是流式回复')
+        self.assertEqual(two.text, '你好，这是流式回复')
+        self.assertEqual(len(self.pids()), 1)
+        # Each turn only ever bound its own turn id.
+        self.assertNotEqual(one.turn_id, two.turn_id)
+
+    def test_usage_and_steps_are_parsed(self):
+        cwd = self.folder / 'ws-usage'
+        cwd.mkdir()
+        client, _fresh = self.make_pool().acquire('', str(cwd), self.env, 'me')
+        sess = AppServerSession(client, identity='me', cwd=str(cwd), thread='', model='', mode='agent', fresh=True)
+        sess.open_thread()
+        sess.mark_ready()
+        sess.start('用量')
+        sess.pump(lambda text, _e: None, 10)
+        self.assertEqual(sess.usage.get('last', {}).get('inputTokens'), 5)
+        self.assertEqual(sess.usage.get('last', {}).get('outputTokens'), 2)
+        self.assertGreater(sess.timing['startup_ms'], 0)
+        self.assertGreater(sess.timing['first_token_ms'], 0)
+        self.assertGreaterEqual(sess.timing['turn_ms'], sess.timing['first_token_ms'])
+
+
+class StreamingEventTests(FakeServerMixin, unittest.TestCase):
+    """The job keeps a cursor-addressed event log (SSE source) and the HTTP handler streams it."""
+
+    def setUp(self):
+        super().setUp()
+        from ai_work_tasks.runtime import atomic, json_text
+        from ai_work_tasks.workbench.workspace import Workspace
+        from ai_work_tasks.integrations.workspace_ai import Runs
+        self.root = self.folder / 'data'
+        self.root.mkdir()
+        self.ws = Workspace(self.root, Runs())
+        self.addCleanup(self.ws.runs.cancel)
+        self.ws.action('role', {'role': 'dev'})
+        (self.root / 'login.md').write_text('## 登录地址\nhttp://zentao.example.test\n\n## 账号\na\n\n## 密码\nb\n', encoding='utf-8')
+        (self.root / 'token.txt').write_text('t\n', encoding='utf-8')
+        atomic(self.root / 'local.json', json_text({
+            'zentao_url': 'http://zentao.example.test', 'zentao_account': 'a', 'zentao_login_file': 'login.md',
+            'gitlab_url': 'http://gitlab.example.test', 'gitlab_account': 'a', 'gitlab_token_file': 'token.txt',
+            'agents': {'codex': True}}))
+        from ai_work_tasks.integrations import workspace_chat as chat
+        self.chat = chat
+        self.addCleanup(runtime.POOL.close)
+
+    def patched(self, **extra):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(patch.object(self.chat, 'APP_SERVER_ENABLED', True))
+        stack.enter_context(patch.object(self.chat, '_usable_agent', return_value={}))
+        stack.enter_context(patch.object(self.chat, '_exe', return_value=sys.executable))
+        stack.enter_context(patch.object(self.chat.usage_readings, 'identity', return_value='me@example.com'))
+        stack.enter_context(patch.object(runtime, 'POOL', self.make_pool(extra_env=extra.get('env'))))
+        return stack
+
+    def test_events_log_and_cursor(self):
+        with self.patched():
+            sent = self.ws.action('chat-send', dict(role='dev', text='流式', agent='codex', model='gpt-test', cwd=str(self.root)))
+            sid = sent['session']['id']
+            deadline = time.monotonic() + 10
+            cursor, kinds = 0, []
+            while time.monotonic() < deadline:
+                batch = self.ws.action('chat-events', dict(role='dev', id=sid, cursor=cursor))
+                for row in batch['events']:
+                    kinds.append(row['kind'])
+                cursor = batch['cursor']
+                if 'done' in kinds:
+                    break
+                time.sleep(0.02)
+            self.assertIn('queued', kinds)
+            self.assertIn('delta', kinds)
+            self.assertEqual(kinds[-1], 'done')
+            # A cursor past the end yields nothing new.
+            tail = self.ws.action('chat-events', dict(role='dev', id=sid, cursor=cursor))
+            self.assertEqual(tail['events'], [])
+            self.assertEqual(tail['cursor'], cursor)
+
+    def test_regenerate_reruns_last_user_turn(self):
+        with self.patched():
+            sent = self.ws.action('chat-send', dict(role='dev', text='重新生成', agent='codex', model='gpt-test', cwd=str(self.root)))
+            sid = sent['session']['id']
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                view = self.ws.action('chat-open', dict(role='dev', id=sid))['session']
+                if view.get('status') != 'running' and len(view['messages']) == 2:
+                    break
+                time.sleep(0.03)
+            reply = view['messages'][-1]
+            result = self.chat.regenerate(self.root, sid, reply['id'])
+            self.assertEqual(result['session']['messages'][0]['text'], '重新生成')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                view = self.ws.action('chat-open', dict(role='dev', id=sid))['session']
+                if view.get('status') != 'running' and len(view['messages']) == 2:
+                    break
+                time.sleep(0.03)
+            self.assertEqual(len(view['messages']), 2)
+            self.assertEqual(view['messages'][0]['text'], '重新生成')
+            self.assertEqual(view['messages'][1]['role'], 'assistant')
+
+    def test_pin_keeps_updated_and_survives_reload(self):
+        with self.patched():
+            sent = self.ws.action('chat-send', dict(role='dev', text='置顶', agent='codex', model='gpt-test', cwd=str(self.root)))
+            sid = sent['session']['id']
+            before = self.ws.action('chat-open', dict(role='dev', id=sid))['session']
+            self.chat.pin(self.root, sid, True)
+            after = self.ws.action('chat-open', dict(role='dev', id=sid))['session']
+            self.assertTrue(after['pinned'])
+            self.assertEqual(after['updated'], before['updated'])
+            self.chat.pin(self.root, sid, False)
+            self.assertFalse(self.ws.action('chat-open', dict(role='dev', id=sid))['session'].get('pinned'))
+
+    def test_sse_endpoint_requires_token_and_streams(self):
+        """The SSE feed is token-gated, resumes by cursor and ends with ``done``."""
+        import json as _json
+        import urllib.error
+        import urllib.request
+        from ai_work_tasks import __main__ as main
+        with self.patched(env={'FAKE_MODE': 'slow'}):
+            server = main.TaskServer(0, self.root)
+            self.addCleanup(server.server_close)
+            server.workspace = self.ws
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            base = server.address
+            sent = self.ws.action('chat-send', dict(role='dev', text='SSE', agent='codex', model='gpt-test', cwd=str(self.root)))
+            sid = sent['session']['id']
+            try:
+                urllib.request.urlopen(f'{base}/api/workspace/chat-events?id={sid}&token=wrong', timeout=5)
+                self.fail('a wrong token must be refused')
+            except urllib.error.HTTPError as error:
+                self.assertEqual(error.code, 403)
+            with urllib.request.urlopen(f'{base}/api/workspace/chat-events?id={sid}&token={server.token}', timeout=10) as response:
+                self.assertIn('text/event-stream', response.headers.get('Content-Type', ''))
+                body = response.read().decode('utf-8')
+            events = [line[len('event: '):] for line in body.splitlines() if line.startswith('event: ')]
+            self.assertIn('delta', events)
+            self.assertEqual(events[-1], 'done')
+            data = [_json.loads(line[len('data: '):]) for line in body.splitlines() if line.startswith('data: ')]
+            self.assertEqual(data[-1]['state'], 'finished')
+            self.assertEqual(data[-1]['text'], '你好，这是流式回复')
+            self.assertEqual(data[-1]['usage']['input_tokens'], 5)
+            self.assertGreater(data[-1]['timing']['startup_ms'], 0)

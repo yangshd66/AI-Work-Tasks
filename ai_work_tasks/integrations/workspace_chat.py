@@ -99,13 +99,29 @@ def _run_app_server(root, job, session, cwd, exe):
     sess = app_server_session.AppServerSession(
         client, identity=key_identity, cwd=cwd, thread=session.get('thread') or '',
         model=job.get('_model') or '', mode=session.get('mode') or 'agent',
-        fresh=not job.get('_first_done'))
+        fresh=not job.get('_first_done'), began=began)
+    # Every meaningful frame is mirrored to the job's event stream so the browser can render
+    # increments as they arrive (SSE) instead of polling the job text.
+    def on_event(kind, payload):
+        _job_event(job, kind, payload)
+        if kind == 'delta':
+            if payload.get('steps') and payload['steps'] != job.get('_steps'):
+                job['_steps'] = list(payload['steps'])
+            if payload.get('usage'):
+                job['_live_usage'] = dict(payload['usage'])
+            if payload.get('error') and not job.get('_err'):
+                job['_err'] = str(payload['error'])[:2000]
+
+    sess.on_event = on_event
     try:
         sess.open_thread()
-        timing['startup_ms'] = int((time.monotonic() - began) * 1000)
+        sess.mark_ready()
         job['_phase'] = 'thinking'
         job['_phase_hint'] = ''
-        sess.start(job.pop('_prompt'))
+        # The prompt stays on the job: only a turn the server accepted consumes it, so a
+        # rejection here still lets the caller fall back with the original message.
+        sess.start(job['_prompt'])
+        job.pop('_prompt', None)
     except (AppServerError, OSError, subprocess.SubprocessError, ValueError) as error:
         # Nothing has been handed to the model yet: safe to fall back.
         app_server_session.POOL.invalidate(key_identity, cwd)
@@ -124,7 +140,7 @@ def _run_app_server(root, job, session, cwd, exe):
         state = sess.pump(mirror, TURN_TIMEOUT, is_cancelled=lambda: bool(job.get('_cancel')))
     except AppServerError as error:
         app_server_session.POOL.invalidate(key_identity, cwd)
-        return 'error', str(error) or '智能体连接中断。', {}, dict(sess.timing)
+        return 'error', str(error) or '智能体连接中断。', _public_usage(sess.usage), dict(sess.timing)
     finally:
         job.pop('_session', None)
     text = sess.text
@@ -133,10 +149,83 @@ def _run_app_server(root, job, session, cwd, exe):
     if sess.thread_id:
         job['_thread'] = sess.thread_id
     if state == 'stopped':
-        return 'stopped', '已停止。', sess.usage, dict(sess.timing)
+        return 'stopped', '已停止。', _public_usage(sess.usage), dict(sess.timing)
     if state == 'error':
-        return 'error', sess.error or job.get('_err') or '智能体回合执行失败。', sess.usage, dict(sess.timing)
-    return 'finished', '', sess.usage, dict(sess.timing)
+        return 'error', sess.error or job.get('_err') or '智能体回合执行失败。', _public_usage(sess.usage), dict(sess.timing)
+    return 'finished', '', _public_usage(sess.usage), dict(sess.timing)
+
+
+def _public_usage(usage):
+    """Codex app-server reports ``tokenUsage.last`` (and a thread total); the UI and the
+    CLI path both use ``input_tokens`` / ``output_tokens``. Normalize, keep the raw total."""
+    if not isinstance(usage, dict) or not usage:
+        return {}
+    last = usage.get('last') if isinstance(usage.get('last'), dict) else usage
+    total = usage.get('total') if isinstance(usage.get('total'), dict) else {}
+    if not isinstance(last, dict) or not last:
+        return {}
+
+    def pick(source, camel, snake):
+        for key in (camel, snake):
+            value = source.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return int(value)
+        return 0
+    out = dict(input_tokens=pick(last, 'inputTokens', 'input_tokens') or pick(total, 'inputTokens', 'input_tokens'),
+               output_tokens=pick(last, 'outputTokens', 'output_tokens') or pick(total, 'outputTokens', 'output_tokens'))
+    cached = pick(last, 'cachedInputTokens', 'cached_input_tokens')
+    reasoning = pick(last, 'reasoningOutputTokens', 'reasoning_output_tokens')
+    if cached:
+        out['cached_input_tokens'] = cached
+    if reasoning:
+        out['reasoning_output_tokens'] = reasoning
+    out['total_tokens'] = pick(last, 'totalTokens', 'total_tokens') or (out['input_tokens'] + out['output_tokens'])
+    return out
+
+
+def _job_event(job, kind, payload):
+    """Append a streaming event to the running job (consumed by the SSE endpoint)."""
+    if not isinstance(job, dict):
+        return
+    stream = job.get('_events')
+    if stream is None:
+        stream = job['_events'] = []
+    stream.append(dict(kind=kind, at=time.time(), **(payload if isinstance(payload, dict) else {})))
+    # Keep the in-memory log bounded; the SSE reader polls it with a cursor and only
+    # the tail matters for a reconnect. ``_events_dropped`` keeps cursors absolute.
+    if len(stream) > 400:
+        dropped = len(stream) - 200
+        del stream[:dropped]
+        job['_events_dropped'] = int(job.get('_events_dropped') or 0) + dropped
+
+
+class _StreamMirror:
+    """Mirror CLI stdout deltas to the job event stream (SSE) without changing the parser.
+
+    The parser keeps writing ``job['text']``; this compares before/after each line and
+    emits a ``delta`` only when the text grew, so a browser sees increments as they arrive.
+    Tool-use blocks (Claude / CodeBuddy stream-json) become ``steps``.
+    """
+
+    def __init__(self, job):
+        self.job = job
+        self.last = job.get('text') or ''
+        self._seen_tools = set()
+
+    def mirror(self, before):
+        job = self.job
+        text = job.get('text') or ''
+        if text != before or text != self.last:
+            self.last = text
+            _job_event(job, 'delta', dict(text=text, terminal=job.get('_terminal') or ''))
+        for step in job.get('_steps') or []:
+            if step.get('id') in self._seen_tools:
+                continue
+            self._seen_tools.add(step.get('id'))
+            _job_event(job, 'step', dict(step=step))
+        if job.get('_err') and not job.get('_err_notified'):
+            job['_err_notified'] = True
+            _job_event(job, 'error', dict(message=job['_err']))
 
 
 def _store_path(root):
@@ -177,18 +266,41 @@ def _summary(session, job=None):
                 task_key=session.get('task_key') or '', task_name=session.get('task_name') or '',
                 mode=session.get('mode') or 'agent', thread=session.get('thread') or '',
                 created=session.get('created') or '', updated=session.get('updated') or '',
+                pinned=bool(session.get('pinned')),
                 count=len(session.get('messages') or []), status='running' if running else 'idle')
-    if job:
+    if job and job.get('state') == 'running':
         view['pending'] = _public_job(job)
     return view
 
 
 def _public_job(job):
-    return dict(id=job.get('id') or '', state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
+    view = dict(id=job.get('id') or '', state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
                 started=job.get('started') or '', agent=job.get('agent') or '', model=job.get('model') or '',
-                usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0,
+                usage=_public_usage(job.get('_live_usage')) or dict(job.get('usage') or {}), duration_ms=job.get('duration_ms') or 0,
                 phase=job.get('_phase') or '', phase_hint=job.get('_phase_hint') or '',
-                runtime=job.get('_runtime') or '', fallback=job.get('_fallback') or '')
+                runtime=job.get('_runtime') or '', fallback=job.get('_fallback') or '',
+                steps=list(job.get('_steps') or [])[:60], thread=job.get('_thread') or '')
+    return view
+
+
+def events_since(root, sid, cursor):
+    """Streaming events of a session's job after ``cursor`` (SSE source; polled fallback).
+
+    Returns ``(events, next_cursor, pending)``. ``events`` is a bounded tail so a slow or
+    reconnected browser catches up without replaying thousands of deltas.
+    """
+    sid = str(sid or '')
+    with _lock:
+        job = _JOBS.get(sid)
+        if not job:
+            return [], int(cursor or 0), None
+        stream = job.get('_events') or []
+        # The list is trimmed from the front; keep the cursor absolute via ``_events_dropped``.
+        base = int(job.get('_events_dropped') or 0)
+        start = max(0, int(cursor or 0) - base)
+        rows = stream[start:start + 500]
+        pending = _public_job(job) if job.get('state') == 'running' else None
+        return rows, base + start + len(rows), pending
 
 
 def _warm(ident):
@@ -260,7 +372,9 @@ def _detail(root, sid):
         if not session:
             raise ValueError('会话不存在，可能已被删除。')
         job = _JOBS.get(sid)
-        if job and job.get('state') != 'running':
+        if job and job.get('state') != 'running' and time.time() - float(job.get('_done_at') or 0) > 60:
+            # Finished jobs linger briefly so a reconnecting stream can still read the
+            # final ``done`` event; after that the persisted message is the truth.
             _JOBS.pop(sid, None)
             job = None
         view = _summary(session, job)
@@ -596,10 +710,13 @@ def _run(root, sid, job, session):
     started = time.monotonic()
     proc, threads = None, []
     early_terminal = False
+    _job_event(job, 'queued', dict(agent=job.get('agent') or '', model=job.get('_model') or ''))
     try:
         if job['agent'] == 'custom':
             job['_phase'] = 'thinking'
-            _run_custom(root, job, session, job.pop('_prompt'))
+            _job_event(job, 'phase', dict(phase='thinking'))
+            _run_custom(root, job, session, job['_prompt'])
+            job.pop('_prompt', None)
         else:
             exe = _exe(job['agent'])
             cwd = session.get('cwd') or str(root)
@@ -611,12 +728,14 @@ def _run(root, sid, job, session):
                 job['_phase'] = 'starting'
                 job['_phase_hint'] = ''
                 job['_phase_at'] = started
+                _job_event(job, 'phase', dict(phase='starting'))
                 try:
                     state, error, usage, timing = _run_app_server(root, job, session, cwd, exe)
                     runtime = 'app-server'
                 except app_server_session.TurnNotStarted as fallback:
                     job['_fallback'] = str(fallback)[:200]
                     runtime = 'cli'
+                    _job_event(job, 'fallback', dict(reason=job['_fallback']))
             if runtime == 'cli':
                 args = build_chat_command(job['agent'], session, job.get('_model') or '', cwd,
                                           session.get('mode') or 'agent', not job.get('_first_done'), exe=exe)
@@ -624,6 +743,7 @@ def _run(root, sid, job, session):
                 job['_phase'] = 'starting'
                 job['_phase_hint'] = COLD_START_HINT.get(job['agent'], '')
                 job['_phase_at'] = started
+                _job_event(job, 'phase', dict(phase='starting', hint=job['_phase_hint']))
                 proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(),
                                         start_new_session=os.name != 'nt', text=True, encoding='utf-8',
@@ -631,11 +751,13 @@ def _run(root, sid, job, session):
                 job['_process'] = proc
                 parser = PARSERS[job['agent']]
                 stderr_lines = []
+                prompt_text = job['_prompt']
 
                 def feed():
                     try:
-                        proc.stdin.write(job.pop('_prompt'))
+                        proc.stdin.write(prompt_text)
                         proc.stdin.close()
+                        job['_prompt_done'] = True
                     except (OSError, ValueError):
                         pass
 
@@ -647,12 +769,18 @@ def _run(root, sid, job, session):
                             stderr_lines[-1] = line.rstrip()
 
                 terminal_event = threading.Event()
+                stream = _StreamMirror(job)
 
                 def read_out():
-                    for line in proc.stdout:
-                        _parse_line(job, parser, line)
-                        if job.get('_terminal'):
-                            terminal_event.set()
+                    try:
+                        for line in proc.stdout:
+                            before = (job.get('text') or '')
+                            _parse_line(job, parser, line)
+                            stream.mirror(before)
+                            if job.get('_terminal'):
+                                terminal_event.set()
+                    except (OSError, ValueError):
+                        pass
 
                 threads = [threading.Thread(target=feed, daemon=True),
                            threading.Thread(target=read_out, daemon=True),
@@ -661,6 +789,7 @@ def _run(root, sid, job, session):
                     thread.start()
                 deadline = started + TURN_TIMEOUT
                 timed_out = False
+                prompt_sent = False
                 while True:
                     if job.get('_cancel'):
                         _stop_process(proc)
@@ -681,11 +810,20 @@ def _run(root, sid, job, session):
                                                             or (job.get('text') or '').strip()):
                         job['_phase'] = 'thinking'
                         job['_phase_hint'] = ''
+                        _job_event(job, 'phase', dict(phase='thinking'))
+                    if not prompt_sent and job['_prompt_done']:
+                        # The prompt reached the CLI's stdin: from here on a failure must be
+                        # reported, never retried (the message may already be executing).
+                        prompt_sent = True
+                        job.pop('_prompt', None)
+                        if not timing:
+                            timing = dict(startup_ms=int((time.monotonic() - started) * 1000), first_token_ms=0, turn_ms=0)
                     terminal_event.wait(timeout=0.15)
                 if not early_terminal:
                     proc.wait()
                     for thread in threads[1:]:
                         thread.join(timeout=2)
+                job.pop('_prompt', None)
                 code = proc.returncode or 0
                 if job.get('_cancel'):
                     state = 'stopped'
@@ -700,6 +838,8 @@ def _run(root, sid, job, session):
                 elif not (job.get('text') or '').strip():
                     state, error = 'error', '工具没有返回文本内容。'
                 usage = job.get('usage') or {}
+                if timing and not timing.get('first_token_ms') and job.get('_first_token_at'):
+                    timing['first_token_ms'] = int((job['_first_token_at'] - started) * 1000) - timing.get('startup_ms', 0)
             _warm(job['agent'])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         state, error = 'error', str(exc) or '运行失败，请检查工具安装、登录状态与模型设置。'
@@ -732,6 +872,8 @@ def _run(root, sid, job, session):
                 message['runtime'] = job.get('_runtime') or ('cli' if proc is not None else '')
                 if timing:
                     message['timing'] = dict(timing, total_ms=duration)
+                if job.get('_steps'):
+                    message['steps'] = list(job['_steps'])[:60]
                 if job.get('_fallback'):
                     message['fallback'] = job['_fallback']
                 session.setdefault('messages', []).append(message)
@@ -743,6 +885,9 @@ def _run(root, sid, job, session):
             job.update(state=state, error=error if state in ('error', 'stopped') else '', duration_ms=duration,
                        usage=usage, text=text)
             job.pop('_process', None)
+            job['_done_at'] = time.time()
+            _job_event(job, 'done', dict(state=state, error=job['error'], text=text, usage=usage,
+                                         duration_ms=duration, timing=timing, steps=job.get('_steps') or []))
         # The final reply and session/thread ID are already durable and the next
         # send is unblocked. Keep cleanup local to this old process/job only.
         try:
@@ -873,7 +1018,10 @@ def send(root, body):
                    _cancel=False, _first_done=bool(_valid_thread(session.get('thread'))),
                    _prompt=_prompt_text(text, files), _model=session.get('model') or '')
         _JOBS[sid] = job
-        for old in [key for key in _JOBS if key != sid and _JOBS[key].get('state') != 'running']:
+        # Finished jobs of other sessions linger for a minute (their ``done`` event may still
+        # be unread by a stream); only really old ones are dropped here.
+        for old in [key for key in _JOBS if key != sid and _JOBS[key].get('state') != 'running'
+                    and time.time() - float(_JOBS[key].get('_done_at') or 0) > 60]:
             _JOBS.pop(old, None)
     threading.Thread(target=_run, args=(root, sid, job, dict(session)), daemon=True).start()
     return dict(session=_detail(root, sid), brief=brief(root))
@@ -932,6 +1080,59 @@ def rename(root, sid, title):
         session['updated'] = now().isoformat(timespec='seconds')
         _write(root, sessions)
     return dict(session=_detail(root, sid), brief=brief(root))
+
+
+def pin(root, sid, pinned):
+    """Pin or unpin a session. Pinning is a display preference only and never touches the
+    conversation, the thread or the project binding; ``updated`` is left alone so pinning
+    does not reorder the session by recency."""
+    with _lock:
+        sessions = _read(root)
+        session = _find(sessions, sid)
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        if pinned:
+            session['pinned'] = True
+        else:
+            session.pop('pinned', None)
+        _write(root, sessions)
+    return dict(session=_summary(session, _JOBS.get(sid)), brief=brief(root))
+
+
+def regenerate(root, sid, message_id):
+    """Re-run the last user turn: drop the assistant reply (and everything after it) and
+    send the same user message again. Nothing is re-sent while a turn is running."""
+    with _lock:
+        sessions = _read(root)
+        session = _find(sessions, sid)
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        if _JOBS.get(sid, {}).get('state') == 'running':
+            raise ValueError('当前会话正在回复中，请等待结束或先停止。')
+        messages = list(session.get('messages') or [])
+        index = next((i for i, m in enumerate(messages) if m.get('id') == message_id), -1)
+        if index < 0:
+            raise ValueError('要重新生成的回复不存在。')
+        target = messages[index]
+        if target.get('role') != 'assistant':
+            raise ValueError('只能重新生成智能体的回复。')
+        # The user turn this reply answered is the latest user message before it.
+        user_index = next((i for i in range(index - 1, -1, -1) if messages[i].get('role') == 'user'), -1)
+        if user_index < 0:
+            raise ValueError('找不到对应的提问。')
+        user = messages[user_index]
+        text = str(user.get('text') or '')
+        if not text.strip() and not user.get('images'):
+            raise ValueError('原来的提问为空，无法重新生成。')
+        body = dict(id=sid, text=text, agent=session.get('agent') or '', model=session.get('model') or '',
+                    account=session.get('account') or '', cwd=session.get('cwd') or '',
+                    mode=session.get('mode') or 'agent', task_key=session.get('task_key') or '',
+                    task_name=session.get('task_name') or '')
+        # Trim the history first (under the same lock), then let send() append the user
+        # turn again. send() re-reads and re-validates under its own lock.
+        session['messages'] = messages[:user_index]
+        _write(root, sessions)
+    return send(root, body)
 
 
 def remove(root, sid):
@@ -1311,10 +1512,19 @@ def action(root, name, body):
         return send(root, body)
     if name == 'chat-poll':
         return poll(root, body.get('id'))
+    if name == 'chat-events':
+        # Polled fallback for browsers without EventSource / behind a proxy: same cursor
+        # protocol as the SSE feed, one batch at a time.
+        rows, cursor, pending = events_since(root, body.get('id'), body.get('cursor') or 0)
+        return dict(id=str(body.get('id') or ''), events=rows, cursor=cursor, pending=pending)
     if name == 'chat-stop':
         return stop(root, body.get('id'))
     if name == 'chat-rename':
         return rename(root, str(body.get('id') or ''), body.get('title'))
+    if name == 'chat-pin':
+        return pin(root, str(body.get('id') or ''), bool(body.get('pinned')))
+    if name == 'chat-regenerate':
+        return regenerate(root, str(body.get('id') or ''), str(body.get('message') or ''))
     if name == 'chat-delete':
         return remove(root, str(body.get('id') or ''))
     if name == 'chat-files':

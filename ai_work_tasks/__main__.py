@@ -4,6 +4,7 @@ import json
 import secrets
 import shutil
 import threading
+import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,6 +100,68 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             shutil.copyfileobj(source, self.wfile)
 
+    STREAM_IDLE_SECONDS = 90
+    STREAM_MAX_SECONDS = 16 * 60
+
+    def stream_chat_events(self, sid, cursor):
+        """Long-lived SSE feed of one session's turn: ``event: delta|step|phase|error|done``.
+
+        Each frame carries ``id: <cursor>`` so a reconnecting EventSource resumes after the
+        last frame it saw (``Last-Event-ID``). The feed ends after ``done`` or after the
+        session's job disappears; a comment heartbeat every 15 s keeps proxies from idling out.
+        """
+        from ai_work_tasks.integrations import workspace_chat
+        sid = str(sid or '')
+        if not sid:
+            return self.send(400, {'error': '缺少会话编号。'})
+        try:
+            cursor = int(cursor or 0)
+        except (TypeError, ValueError):
+            cursor = 0
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        began = time.monotonic()
+        beat = began
+        try:
+            while True:
+                rows, cursor, pending = workspace_chat.events_since(self.server.root, sid, cursor)
+                for row in rows:
+                    kind = str(row.get('kind') or 'delta')
+                    body = {k: v for k, v in row.items() if k not in ('kind', 'at')}
+                    if kind == 'done' and pending is None:
+                        body.setdefault('state', 'finished')
+                    self.wfile.write(f'id: {cursor}\nevent: {kind}\ndata: '.encode('utf-8'))
+                    self.wfile.write(json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+                    self.wfile.write(b'\n\n')
+                self.wfile.flush()
+                if any(row.get('kind') == 'done' for row in rows):
+                    return
+                now = time.monotonic()
+                if now - began > self.STREAM_MAX_SECONDS:
+                    # Bound the feed; the client reconnects and resumes by cursor.
+                    self.wfile.write(b': keep-alive\n\n')
+                    self.wfile.flush()
+                    return
+                if pending is None and now - began > 2:
+                    # No running job (never started, or already finished and reaped): the
+                    # client falls back to a fresh chat-open snapshot.
+                    self.wfile.write(b'event: end\ndata: {}\n\n')
+                    self.wfile.flush()
+                    return
+                if now - beat >= 15:
+                    self.wfile.write(b': keep-alive\n\n')
+                    self.wfile.flush()
+                    beat = now
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
     def local_host(self):
         return self.headers.get('Host') == f'127.0.0.1:{self.server.server_port}'
 
@@ -132,6 +195,14 @@ class Handler(BaseHTTPRequestHandler):
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path, mime = self.server.workspace.chat_image(query.get('sid', ''), query.get('name', ''))
                 return self.send(200, path.read_bytes(), mime)
+            if url.path == '/api/workspace/chat-events':
+                # Server-sent events for one chat session's running turn. EventSource cannot
+                # set headers, so the local token travels in the query string and is checked
+                # the same way as X-Notebook-Token; the Host check above already pins loopback.
+                query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
+                if query.get('token') != self.server.token:
+                    return self.send(403, {'error': '事件流未获本地授权，请刷新页面。'})
+                return self.stream_chat_events(query.get('id', ''), query.get('cursor', self.headers.get('Last-Event-ID', '0')))
             if url.path == '/api/workspace/attachment':
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path = self.server.workspace.attachment(query.get('key', ''), query.get('id', ''))

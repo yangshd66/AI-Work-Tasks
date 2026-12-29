@@ -251,16 +251,10 @@ let state, task, library, selectedRole, preview, page='home', tab='', query='', 
 let settingsSection = 'appearance', agentsState = null, accountsState = null;
 let appUpdate = null, appUpdateChecking = false, appUpdateInstalling = false;
 let expandedAgents = new Set();
-/* 会话（仿 Antumi）：侧栏会话列表、当前会话与运行轮询、输入框草稿、模型/智能体弹层、登录控制台。 */
-let chatState = null, chatSession = null, chatTimer = 0, chatEpoch = 0, chatPollFailures = 0, chatSending = false;
-/* chatNew：正在准备一条新会话（还没有 session，但已经可以输入首条消息）。 */
-let chatNew = false;
-/* 会话侧栏：本地项目目录树的折叠状态（按路径记在内存里，未记录时按子节点数量默认展开）。 */
-const chatTreeState = new Map();
-let chatDraft = {text:'', images:[], agent:'', model:'', account:'', cwd:'', mode:'agent', task_key:'', task_name:''};
-let chatPop = '', chatPopTab = '', chatPopQuery = '', chatFiles = null;
-let chatSuggest = {kind:'', items:[], list:[], index:0, start:0, query:''};
-const chatNotifiedErrors = new Set();
+/* 会话页由 Vue 渲染（frontend/src/features/chat）：流式线程、会话树、输入区都在 bundle 里。
+   壳层只保留：挂载点、导航、CSRF token、登录控制台和「会话设置」弹窗。 */
+let chatMount = null;
+let chatPendingKey = '';   // 进入会话页时要打开的会话 id / 'new' / 'task:<key>:<name>'
 let loginAgent = '', loginJob = null, loginTimer = 0, loginNotified = false;
 const LOGIN_AGENTS = ['codex', 'claude', 'cursor'];
 /* Bug 二级页面：读取指派给当前账号的禅道 Bug，绑定到任务 → 解决 → 记工时一条路。 */
@@ -485,6 +479,8 @@ const load = async () => {
   const result = await request('/api/workspace?summary=1');
   // Keep the viewed week in sync on first load / after a reload (e.g. the week rolled over).
   if (!viewWeek || !page) viewWeek = result.week;
+  // The mounted chat sidebar groups sessions by the product tree / task list: keep it current.
+  queueMicrotask(refreshChatContext);
   return result;
 };
 function notice(text, error=false) {
@@ -514,6 +510,8 @@ function pop(title, body, actions, type='', wide=false) {
 function closeModal(force=false) {
   if (!force && modal.dataset.type==='import' && syncing) return;
   if (!force && modalDirty && !confirm('放弃未保存的输入？')) return;
+  // A pending「会话设置」dialog resolves as cancelled so the Vue composer never awaits forever.
+  if (chatContextResolve && modal.dataset.type === 'chat-context') { chatContextResolve(null); chatContextResolve = null; chatContextCurrent = null; }
   if (modal.dataset.type === 'login') {
     clearTimeout(loginTimer);
     loginAgent = '';
@@ -883,6 +881,7 @@ function shell() {
   // Every shell rebuild replaces the DOM: drop the Vue instances that lived in it first.
   unmountAccounts();
   unmountUsage();
+  unmountChat();
   if (!role || page === 'roles') return rolePicker();
   if (!state.setup?.ready) return setupPage();
   const active = openTaskCount(state.week);
@@ -903,7 +902,7 @@ function shell() {
     competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
     company:button('connections-save','保存公司设置','check','primary'),
   };
-  app.innerHTML = `<div class="shell"><aside>${brand()}
+  app.innerHTML = `<div class="shell${navFolded() ? ' folded' : ''}"><aside>${brand()}
     ${isAdmin() ? `<nav>
       <small>管理视角</small>
       ${nav('overview','tasks')}
@@ -942,11 +941,8 @@ async function navigate(next, key='', creating=false) {
   clearTimeout(searchTimer);
   generation++;
   const previous = page;
-  if (page !== next && next !== 'sessions') {
-    clearTimeout(chatTimer);
-    chatNew = false;
-    chatPop = '';
-  }
+  // The Vue chat screen is torn down before the shell re-renders #content (it detaches its stream).
+  if (page === 'sessions' && next !== 'sessions') unmountChat();
   if (page !== next) resetFilters(true);
   page = next;
   if (next === 'settings' && settingsTitle[key]) settingsSection = key;
@@ -956,6 +952,7 @@ async function navigate(next, key='', creating=false) {
   discardTaskDrawer();
   // The Vue project list is torn down before the shell re-renders #content.
   unmountProjects();
+  unmountChat();
   if (next !== 'sessions' && modal.dataset.type === 'login') closeModal(true);
   shell();
   // Before the first-run setup is complete there is nothing to navigate to.
@@ -2721,984 +2718,100 @@ function agentsSection() {
    后端在 ai_work_tasks/integrations/workspace_chat.py：每个会话绑定一个本机智能体（或自定义模型），
    首轮之后用 thread 续聊；运行期间前端轮询 chat-poll 取流式文本。 */
 const CHAT_AGENT_ICON = id => id === 'custom' ? 'key' : agentIcon(id);
-const chatProvider = id => (chatState?.providers || []).find(p => p.id === id) || null;
-const chatSessions = () => (chatState?.sessions || []).slice();
 function chatsNav() {
-  const brief = chatState?.brief || state.chats || {count: 0, running: 0};
+  const brief = state.chats || {count: 0, running: 0};
   const count = brief.running ? `<b class="chip-run" title="${brief.running} 个会话执行中">${brief.count || ''}</b>` : `<b id="chat-count">${brief.count || ''}</b>`;
   return `<button type="button" data-action="nav" ${data('sessions')} class="nav ${page === 'sessions' ? 'active' : ''}">${icon('terminal')}会话${count}</button>`;
 }
-/* 会话侧栏目录树：产品 → 节点（子项目）→ 任务 → 会话，**从实际会话反向构建**。
-   先把每条会话落到它所属的路径（会话.task_key → 任务 → profile_id / 禅道节点 → 产品；没有任务的会话按 cwd
-   落到产品），再只渲染这些路径上有会话的节点：空产品、空节点、没有会话的任务一律不显示。
-   产品 = 产品树里有代码目录的顶层条目（state.profiles, parent_id 为空）；节点 = 挂在产品下的子项目
-   （parent_id 指向产品，zentao_id 即禅道 execution）。没登记进产品树、但确实是 git 仓库的代码目录上的会话
-   归入「其他会话」并标注目录名。 */
-const chatProjects = () => (chatState?.projects || []).slice();
-function chatProjectTree() {
-  const profiles = (state?.profiles || []).filter(p => !p.parent_id && p.local_path);
-  const nodes = (state?.profiles || []).filter(p => p.parent_id);
-  const folders = new Map();
-  for (const p of profiles) {
-    folders.set(p.local_path, {id: p.id, name: p.project || p.local_path.split('/').pop(), path: p.local_path,
-      branch: '', profile: p, children: [], tasks: [], sessions: [], registered: true});
-  }
-  // Git checkouts under the registered roots that are not products themselves: sessions there are
-  // listed under「其他会话」, not as a product row.
-  const extra = [];
-  for (const q of chatProjects()) {
-    if (!q.nested || folders.has(q.path)) continue;
-    extra.push({id: q.id, name: q.name, path: q.path, sessions: []});
-  }
-  const roots = [...folders.values()];
-  const owner = path => {
-    if (!path) return null;
-    const hit = list => list.find(p => path === p.path || path.startsWith(p.path + '/'));
-    return hit(roots) || hit(extra) || null;
+/* ---- 会话页：Vue 挂载点 --------------------------------------------------------------------
+   渲染、流式（SSE + 轮询降级）、会话树、草稿都在 frontend/src/features/chat 里；壳层提供：
+   - transport（post，带 CSRF token 与当前角色）；
+   - SSE 地址与 token（同源 /api/workspace/chat-events）；
+   - 导航：回到任务、打开外部智能体设置；
+   - 「会话设置」弹窗（工作区 / 任务绑定），由 Vue 通过 openContext 回调唤起。
+   bundle 缺失时只显示一条提示，不再回退到旧的轮询实现。 */
+/* 主侧栏折叠（⌘B / Ctrl+B）：会话页里把更多宽度让给线程；记在本机。 */
+const NAV_FOLD_KEY = 'aiw.nav.folded';
+const navFolded = () => { try { return localStorage.getItem(NAV_FOLD_KEY) === '1'; } catch { return false; } };
+function toggleNavFolded() {
+  const next = !navFolded();
+  try { localStorage.setItem(NAV_FOLD_KEY, next ? '1' : '0'); } catch {}
+  const shellEl = $('.shell');
+  if (shellEl) shellEl.classList.toggle('folded', next);
+}
+function chatRuntime() {
+  return {
+    transport: (action, body) => post(action, body),
+    stream: {token: state.token, url: path => path},
+    openTask: async key => { if (leave()) await navigate('tasks', key); },
+    openSettings: section => { if (leave()) navigate('settings', section); },
+    openContext: current => new Promise(resolve => {
+      chatContextResolve = resolve;
+      chatContextCurrent = current;
+      pop('会话设置', chatContextHTML(current), button('close', '取消', '', 'quiet') + button('chat-context-save', '保存', 'check', 'primary'), 'chat-context');
+    }),
+    notify: (message, error) => notice(message, !!error)
   };
-  for (const n of nodes) {
-    const parent = roots.find(r => r.profile && r.profile.id === n.parent_id);
-    if (parent) parent.children.push({id: n.id, name: n.project || n.zentao_id || '子项目', zentao_id: n.zentao_id, tasks: [], sessions: []});
-  }
-  const byKey = new Map((state?.tasks || []).filter(t => !t.archived).map(t => [t.key, t]));
-  const nodeById = new Map(nodes.map(n => [n.id, n]));
-  // Which product / node a task belongs to, read from the task's own binding (profile_id first, then
-  // the ZenTao execution id), falling back to its checkout folder.
-  const place = task => {
-    const profile = (state?.profiles || []).find(p => p.id === task.profile_id);
-    if (profile) {
-      const root = profile.parent_id ? roots.find(r => r.profile && r.profile.id === profile.parent_id) : roots.find(r => r.profile && r.profile.id === profile.id);
-      const node = profile.parent_id ? root?.children.find(c => c.id === profile.id) : null;
-      if (root) return {root, node};
-    }
-    const root = owner(task.local_path || '');
-    if (!root) return null;
-    const node = root.children.find(c => c.zentao_id && c.zentao_id === String(task.project_id || ''));
-    return {root, node};
-  };
-  const tasksByRoot = new Map(), other = [];
-  // Walk the sessions, not the profiles: only paths that actually carry a session are kept.
-  for (const s of chatSessions()) {
-    const task = s.task_key ? byKey.get(s.task_key) : null;
-    const home = task ? place(task) : null;
-    const root = home?.root || owner(s.cwd || '');
-    if (!root) { other.push(s); continue; }
-    if (!root.registered) { other.push({...s, _repo: root.name}); continue; }
-    if (!home?.node && !task) { root.sessions.push(s); continue; }
-    const host = home?.node || root;
-    let entry = host.tasks.find(t => t.key === (task?.key || s.task_key));
-    if (!entry) {
-      // A session whose task is no longer in the local list still shows under its task name.
-      entry = {key: task?.key || s.task_key || '', name: task?.name || s.task_name || s.task_key || '任务',
-        project: task?.project || '', deadline: task?.deadline || '', bound: []};
-      host.tasks.push(entry);
-    }
-    entry.bound.push(s);
-  }
-  // Drop sub projects that ended up without a session: the tree is built from sessions, so a node
-  // nothing hangs on must not render as an empty row.
-  for (const r of roots) r.children = r.children.filter(c => c.tasks.length);
-  return {roots, other};
 }
-function chatLeafHTML(s) {
-  const active = chatSession?.id === s.id;
-  const running = s.status === 'running';
-  const tip = [s.agent_name || s.agent, s.task_name ? '任务：' + s.task_name : '', s._repo ? '目录：' + s._repo : '', s.updated ? relativeTime(s.updated) : ''].filter(Boolean).join(' · ');
-  return `<button type="button" class="chat-item chat-leaf${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)} data-tip="${h(tip)}">
-    <span class="chat-item-main">${s._repo ? `<small class="chat-leaf-repo clip">${h(s._repo)}</small>` : ''}<span class="chat-item-title clip">${h(s.title || '新会话')}</span></span>
-    ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
-  </button>`;
-}
-/* One task with its sessions. With a single session the task name is shown once — as the leaf's
-   caption — instead of a task row followed by a session row that repeats the same words. */
-function chatTaskGroupHTML(task) {
-  const tip = [task.name, task.project, task.deadline ? '截止 ' + task.deadline : ''].filter(Boolean).join(' · ');
-  if (task.bound.length === 1) {
-    const s = task.bound[0];
-    const active = chatSession?.id === s.id;
-    const running = s.status === 'running';
-    const sameTitle = !s.title || s.title === '新会话' || s.title === task.name;
-    return `<div class="chat-task-group"><button type="button" class="chat-item chat-leaf task${active ? ' selected' : ''}" data-action="chat-open" ${data(s.id)} data-tip="${h(tip)}">
-      ${icon('tasks')}<span class="chat-item-main"><span class="chat-item-title clip">${h(sameTitle ? task.name : s.title)}</span>${sameTitle ? '' : `<small class="chat-leaf-task clip">${h(task.name)}</small>`}</span>
-      ${running ? '<span class="chat-item-state running" aria-label="执行中"><i></i></span>' : ''}
-    </button></div>`;
-  }
-  return `<div class="chat-task-group">
-      <button type="button" class="chat-task" data-action="chat-task-new" ${data(task.key)} data-tip="${h(tip)}">
-        ${icon('tasks')}<span class="clip">${h(task.name || task.key)}</span>
-      </button>
-      ${task.bound.map(chatLeafHTML).join('')}</div>`;
-}
-/* A node (sub project) row: name + the tasks that carry sessions. Nodes have no folder, so no「+」here. */
-function chatNodeChildHTML(node) {
-  const content = node.tasks.map(chatTaskGroupHTML).join('');
-  const open = chatTreeState.has('node:' + node.id) ? chatTreeState.get('node:' + node.id) : true;
-  return `<div class="chat-tree-node sub" data-node="${h(node.id)}">
-    <div class="chat-proj-row">
-      <button type="button" class="chat-proj-toggle" data-action="chat-node-toggle" data-node="${h(node.id)}" aria-expanded="${open}" data-tip="${h(node.name)}">
-        <span class="chat-proj-caret">${icon('chevron')}</span>${icon('layer')}<span class="chat-proj-name clip">${h(node.name)}</span>
-      </button>
-    </div>
-    <div class="chat-tree-children"${open ? '' : ' hidden'}>${content}</div>
+let chatContextResolve = null, chatContextCurrent = null;
+function chatContextHTML(current) {
+  const roots = knownPaths();
+  const listId = 'chat-cwd-list';
+  const task = current.task_key ? (state.tasks || []).find(t => t.key === current.task_key) : null;
+  return `<div class="stack small-gap">
+    <p><strong>${h(current.task_name || '新会话')}</strong></p>
+    <label>工作区（本机代码目录）
+      <input name="cwd" id="chat-cwd" value="${h(current.cwd || '')}" placeholder="留空使用本机数据目录；也可填写或选择代码目录" list="${listId}" maxlength="2000">
+      <datalist id="${listId}">${roots.map(p => `<option value="${h(p)}">`).join('')}</datalist></label>
+    <p class="hint" style="margin:0">${current.cwd ? '当前工作区：' + h(current.cwd) : '留空时在工作台数据目录里运行。'}</p>
+    ${task ? `<p class="hint" style="margin:0">关联任务：${h(task.name || task.key)}</p>` : (current.task_name ? `<p class="hint" style="margin:0">关联任务：${h(current.task_name)}</p>` : '')}
+    <p class="hint" style="margin:0">切换工作区后，下一条消息会在新目录中运行；换智能体或模型会开始新的对话线程。</p>
   </div>`;
 }
-function chatNodeHTML(node) {
-  // Product: tasks with sessions first (own tasks and sessions bound straight to the product), then
-  // the sub projects (nodes) beneath.
-  const content = `${node.tasks.map(chatTaskGroupHTML).join('')}${node.sessions.map(chatLeafHTML).join('')}${node.children.map(chatNodeChildHTML).join('')}`;
-  const folder = `${icon('folder')}
-        <span class="chat-proj-name clip">${h(node.name)}</span>
-        ${node.branch ? `<small class="chat-proj-branch clip" data-tip="${h('分支：' + node.branch)}">${h(node.branch)}</small>` : ''}`;
-  const add = `<button type="button" class="mini chat-proj-add" data-action="chat-new-in" data-path="${h(node.path)}" aria-label="在 ${h(node.name)} 新建会话" data-tip="在 ${h(node.name)} 新建会话">${icon('plus')}</button>`;
-  // 顶层目录始终展开。
-  const open = chatTreeState.has(node.path) ? chatTreeState.get(node.path) : true;
-  return `<div class="chat-tree-node" data-path="${h(node.path)}">
-    <div class="chat-proj-row">
-      <button type="button" class="chat-proj-toggle" data-action="chat-folder" data-path="${h(node.path)}" aria-expanded="${open}" data-tip="${h([node.name, node.branch ? '分支：' + node.branch : '', node.path].filter(Boolean).join(' · '))}">
-        <span class="chat-proj-caret">${icon('chevron')}</span>${folder}
-      </button>${add}
-    </div>
-    <div class="chat-tree-children"${open ? '' : ' hidden'}>${content}</div>
-  </div>`;
-}
-function chatListBodyHTML() {
-  if (!chatState) return '';
-  const {roots, other} = chatProjectTree();
-  // Only products that carry something: a session of their own, a task with sessions, or a node that does.
-  const live = roots.filter(r => r.sessions.length || r.tasks.length || r.children.some(c => c.tasks.length));
-  const latest = s => String(s.updated || '');
-  const stamp = r => [...r.sessions, ...r.tasks.flatMap(t => t.bound), ...r.children.flatMap(c => c.tasks.flatMap(t => t.bound))].map(latest).sort().pop() || '';
-  live.sort((a, b) => stamp(b).localeCompare(stamp(a)) || a.name.localeCompare(b.name, 'zh'));
-  const projectHTML = live.map(chatNodeHTML).join('');
-  const otherHTML = other.length
-    ? `<div class="chat-group"><div class="chat-group-title"><span>其他会话</span><b>${other.length}</b></div>
-        ${other.sort((a, b) => latest(b).localeCompare(latest(a))).map(chatLeafHTML).join('')}</div>` : '';
-  if (!projectHTML && !otherHTML) {
-    return `<div class="chat-tree-empty"><p>还没有会话。</p>
-      <p class="hint">点「新会话」选一个工作区开始；之后会话会按 产品 → 节点 → 任务 整理在这里。</p>
-      ${button('chat-new','新建会话','plus','quiet')}</div>`;
-  }
-  return `<div class="chat-tree">${projectHTML}</div>${otherHTML}`;
-}
-function chatListHTML() {
-  return `<aside class="chat-side">
-    <header class="chat-side-head">
-      <button type="button" class="chat-new-btn" data-action="chat-new">${icon('plus')}<span>新会话</span></button>
-    </header>
-    <div class="chat-side-list" id="chat-tree">${chatListBodyHTML()}</div>
-  </aside>`;
-}
-function chatDisplayAgent() {
-  const session = chatSession;
-  if (session) return {agent: session.agent, model: session.model || '', account: session.account || '', mode: session.mode || 'agent', cwd: session.cwd || ''};
-  return {agent: chatDraft.agent, model: chatDraft.model || '', account: chatDraft.account || '', mode: chatDraft.mode || 'agent', cwd: chatDraft.cwd || ''};
-}
-/* 什么时候显示“进行中”的对话页：已有会话，或正准备一条新会话。 */
-const chatActive = () => !!(chatSession || chatNew);
-function chatModelLabel(agent, model) {
-  const provider = chatProvider(agent);
-  if (!provider) return model || 'Auto';
-  if (agent === 'custom') {
-    const hit = (provider.models || []).find(m => m.id === model && (!chatDisplayAgent().account || m.account === chatDisplayAgent().account))
-      || (provider.models || []).find(m => m.id === model);
-    return hit ? hit.name : (model || provider.name);
-  }
-  const hit = (provider.models || []).find(m => m.id === model);
-  return hit ? hit.name : (model || 'Auto');
-}
-function chatAvatar(agent) {
-  return `<span class="chat-avatar ${h(agent)}">${icon(CHAT_AGENT_ICON(agent))}</span>`;
-}
-function chatTargetLabel() {
-  const target = chatDisplayAgent();
-  if (target.agent) {
-    const provider = chatProvider(target.agent);
-    return `${provider?.name || target.agent}${target.model ? ' · ' + chatModelLabel(target.agent, target.model) : ''}`;
-  }
-  return '未选择智能体';
-}
-function chatMessageHTML(message, pending = false) {
-  const role = message.role;
-  const time = String(message.time || '').slice(11, 16);
-  if (role === 'user') {
-    const images = (message.images || []).map(img =>
-      `<a class="chat-shot" href="/api/workspace/chat-image?${h(new URLSearchParams({sid: chatSession?.id || '', name: img.file}))}" target="_blank" rel="noopener" title="${h(img.name || '附图')}">
-         <img src="/api/workspace/chat-image?${h(new URLSearchParams({sid: chatSession?.id || '', name: img.file}))}" alt="${h(img.name || '附图')}" loading="lazy"></a>`).join('');
-    return `<div class="chat-msg user">
-      <div class="chat-bubble user">${message.text ? `<p class="chat-text">${h(message.text)}</p>` : ''}${images ? `<div class="chat-shots">${images}</div>` : ''}</div>
-      ${time ? `<small class="chat-stamp">${h(time)}</small>` : ''}
-    </div>`;
-  }
-  const agent = message.agent || chatDisplayAgent().agent || '';
-  const model = message.model || '';
-  const error = message.error ? `<p class="chat-msg-error">${h(message.error)}</p>` : '';
-  const stopped = message.stopped && !message.text ? '<p class="chat-msg-note">已停止。</p>' : '';
-  const text = message.text ? `<div class="chat-text">${h(message.text)}</div>` : '';
-  const foot = [];
-  if (message.stopped) foot.push('已停止');
-  if (message.duration_ms) foot.push(`耗时 ${(message.duration_ms / 1000).toFixed(message.duration_ms < 10000 ? 1 : 0)}s`);
-  // A resident app-server turn reports its own phases: process+thread startup, first streamed
-  // token, and the turn itself. Shown as a hover tip on the duration so the line stays short.
-  const timing = message.timing && typeof message.timing === 'object' ? message.timing : null;
-  const timingTip = timing ? `启动 ${Math.round((timing.startup_ms || 0) / 10) / 10}s · 首字 ${Math.round((timing.first_token_ms || 0) / 10) / 10}s · 回合 ${Math.round((timing.turn_ms || 0) / 10) / 10}s` : '';
-  const runtimeTip = message.runtime === 'app-server' ? '常驻连接' : (message.runtime === 'cli' ? '命令行' : '');
-  const tips = [timingTip, runtimeTip, message.fallback ? `回退：${message.fallback}` : ''].filter(Boolean).join(' · ');
-  if (time) foot.push(time);
-  const usage = message.usage && typeof message.usage === 'object' && Object.keys(message.usage).length ? message.usage : null;
-  const usageLine = pending && usage
-    ? `<small class="chat-usage">${h(usage.input_tokens ? `输入 ${usage.input_tokens}` : '')}${usage.output_tokens ? ` · 输出 ${usage.output_tokens}` : ''}</small>` : '';
-  // While the CLI is still starting (cursor-agent needs ~30 s per cold start) say so, instead of
-  // three anonymous dots that look like a hang. ``phase`` comes from chat-poll.
-  const phase = message.phase || '';
-  const phaseHTML = pending && !text
-    ? (phase === 'starting'
-        ? `<span class="chat-phase"><span class="chat-typing"><i></i><i></i><i></i></span><span class="chat-phase-text">正在启动 ${h(agent ? (chatProvider(agent)?.name || agent) : '智能体')}…${message.phase_hint ? `<small>${h(message.phase_hint)}</small>` : ''}</span></span>`
-        : '<span class="chat-typing"><i></i><i></i><i></i></span>')
-    : '';
-  return `<div class="chat-msg agent${pending ? ' pending' : ''}">
-    ${chatAvatar(agent)}
-    <div class="chat-msg-main">
-      <div class="chat-msg-head"><strong>${h(agent ? (chatProvider(agent)?.name || agent) : 'Agent')}</strong>${model ? `<span>${h(chatModelLabel(agent, model))}</span>` : ''}</div>
-      <div class="chat-bubble agent">${text || (pending ? '' : '<p class="chat-msg-note">（没有返回文本）</p>')}${phaseHTML}${pending && text ? '<span class="chat-caret" aria-hidden="true"></span>' : ''}${error}${stopped}</div>
-      ${usageLine || foot.length ? `<div class="chat-msg-foot"${tips ? ` title="${h(tips)}"` : ''}>${usageLine}${foot.length ? `<small>${h(foot.join(' · '))}</small>` : ''}</div>` : ''}
-    </div>
-  </div>`;
-}
-function chatMessagesHTML() {
-  const session = chatSession;
-  if (!session) return chatEmptyThreadHTML();
-  const messages = session.messages || [];
-  const pending = session.pending;
-  const rows = messages.map(m => chatMessageHTML(m)).join('');
-  const running = chatMessageHTML(pending || {role: 'assistant', text: '', agent: session.agent, model: session.model}, true);
-  const empty = !messages.length && !pending ? chatEmptyThreadHTML() : '';
-  return `<div class="chat-thread" id="chat-thread">
-    <div class="chat-thread-inner">${empty}${rows}${pending ? running : ''}</div>
-  </div>`;
-}
-function chatEmptyThreadHTML() {
-  const target = chatDisplayAgent();
-  const provider = chatProvider(target.agent);
-  const where = chatDraft.task_name
-    ? `<p class="chat-guide-task">${icon('tasks')}${h(chatDraft.task_name)}</p>`
-    : (target.cwd ? `<p class="chat-guide-task">${icon('folder')}${h(target.cwd.split('/').filter(Boolean).pop() || target.cwd)}</p>` : '');
-  const hint = !target.agent || provider?.usable ? '' : '<p class="chat-guide-hint">还没有可用的智能体：先到「设置 → 外部智能体」启用并登录。</p>';
-  return `<div class="chat-guide compact">
-    <h3>有什么可以帮你的？</h3>
-    ${where}${hint}
-  </div>`;
-}
-function chatWelcomeHTML() {
-  return `<div class="chat-guide compact">
-    <h3>开始聊天</h3>
-    <p class="chat-guide-hint">从左侧选一个项目或任务开始，或点「新会话」。</p>
-  </div>`;
-}
-function chatSendButtonsHTML(running, disabled, provider) {
-  return running
-    ? `<button type="button" class="primary chat-send stop" data-action="chat-stop" aria-label="停止">${icon('stop')}<span>停止</span></button>`
-    : `<button type="button" class="primary chat-send" data-action="chat-send" aria-label="发送" ${disabled ? 'disabled' : ''} data-tip="${h(disabled ? (provider?.reason || '请先在设置里启用并登录一个智能体') : '发送（Enter）')}">${icon('arrow-up')}<span>发送</span></button>`;
-}
-function chatComposerHTML() {
-  const target = chatDisplayAgent();
-  const session = chatSession;
-  const running = !!session?.pending;
-  const provider = chatProvider(target.agent);
-  const disabled = !target.agent || !provider?.usable;
-  const modelText = target.agent ? chatModelLabel(target.agent, target.model) : '选择模型';
-  const images = chatDraft.images.map((img, index) => `<span class="chat-attach"><img src="${h(img.preview)}" alt="${h(img.name)}"><button type="button" class="mini" data-action="chat-image-remove" data-id="${index}" aria-label="移除图片" data-tip="移除图片">${icon('close')}</button></span>`).join('');
-  return `<div class="composer" id="composer" data-agent="${h(target.agent)}" data-model="${h(target.model)}" data-mode="${h(target.mode || 'agent')}" data-disabled="${disabled ? '1' : '0'}" data-running="${running ? '1' : '0'}">
-    ${images ? `<div class="composer-images">${images}</div>` : ''}
-    <div class="composer-suggest" id="composer-suggest" hidden></div>
-    <textarea id="chat-input" rows="1" maxlength="20000" placeholder="给 Agent 发消息，Enter 发送，Shift+Enter 换行，/ 选命令，@ 引用文件" aria-label="给 Agent 发消息">${h(chatDraft.text)}</textarea>
-    <div class="composer-bar">
-      <span class="composer-left">
-        <button type="button" class="mini" data-action="chat-image" aria-label="添加图片" data-tip="添加图片（PNG / JPG / GIF / WEBP，单张 ≤ 3MB）">${icon('plus')}</button>
-        <input type="file" id="chat-image-input" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-        <button type="button" class="composer-chip" data-action="chat-pop" data-id="agent" aria-haspopup="true" aria-expanded="${chatPop === 'agent'}" title="选择智能体">
-          ${icon(CHAT_AGENT_ICON(target.agent || 'codex'))}<span>${h(provider?.name || '选择智能体')}</span>${icon('arrow-down')}</button>
-        <button type="button" class="composer-chip model" data-action="chat-pop" data-id="model" aria-haspopup="true" aria-expanded="${chatPop === 'model'}" title="切换模型">
-          <span>${h(modelText)}</span>${icon('arrow-down')}</button>
-      </span>
-      <span class="composer-right">
-        <button type="button" class="composer-chip mode" data-action="chat-mode" title="切换模式（Agent / Plan）">${target.mode === 'plan' ? 'Plan 模式' : 'Agent 模式'}</button>
-        <button type="button" class="mini" data-action="chat-context" aria-label="会话设置" data-tip="工作区与任务设置">${icon('settings')}</button>
-        <span class="composer-send" id="chat-send-slot">${chatSendButtonsHTML(running, disabled, provider)}</span>
-      </span>
-    </div>
-    ${chatPop ? chatPopoverHTML() : ''}
-  </div>`;
-}
-function chatBlockedCard() {
-  const target = chatDisplayAgent();
-  const provider = chatProvider(target.agent);
-  if (!target.agent || provider?.usable) return '';
-  const canLogin = provider && LOGIN_AGENTS.includes(provider.id) && provider.state === 'login';
-  return `<div class="chat-blocked">
-    <p>${h(provider?.reason || '请先选择一个可用的智能体。')}</p>
-    <div class="actions">
-      ${canLogin ? button('agent-login-start', '去登录 ' + provider.name, 'key', 'primary', `data-agent="${h(provider.id)}"`) : ''}
-      ${button('nav', '打开外部智能体设置', 'settings', canLogin ? '' : 'primary', data('settings') + ` data-section="agents"`)}
-    </div>
-  </div>`;
+function unmountChat() {
+  if (chatMount) { try { chatMount.unmount(); } catch {} chatMount = null; }
 }
 function showSessions(key = '') {
   const content = $('#content');
   if (!content) return;
-  if (key === 'new') { ++chatEpoch; clearTimeout(chatTimer); chatNew = true; }
-  content.innerHTML = `<div class="chat-layout">
-    <div id="chat-side">${chatState ? chatListHTML() : `<aside class="chat-side"><div class="agent-loading"><span class="spinner"></span><span>正在读取会话…</span></div></aside>`}</div>
-    <section class="chat-main" id="chat-main">${chatState ? chatMainHTML() : ''}</section>
-  </div>`;
-  if (!chatState) { loadChatState(key); return; }
-  // 首次进入或在本机工作区改了代码目录后，补扫一次本地项目树。
-  if (!(chatState.projects || []).length) {
-    post('chat-projects', {refresh: true}).then(result => {
-      if (page !== 'sessions' || !chatState) return;
-      chatState = {...chatState, projects: result.projects || []};
-      const side = $('#chat-side');
-      if (side) side.innerHTML = chatListHTML();
-    }).catch(() => {});
-  }
-  if (key === 'new') {
-    if (chatSession) chatSession = null;
-    applyChatDefaults();
-    refreshChat({composer: true, side: true});
-    const main = $('#chat-main');
-    if (main && !$('#chat-head')) main.innerHTML = chatMainHTML();
-    const input = $('#chat-input');
-    if (input) { input.focus(); }
+  if (key) chatPendingKey = key;
+  if (!window.AIWFrontend?.mountChat) {
+    content.innerHTML = `<div class="chat-layout"><section class="chat-main"><div class="chat-guide compact"><h3>会话模块未加载</h3>
+      <p class="chat-guide-hint">前端资源（aiw-frontend.js）缺失，请重新打包或刷新页面。</p></div></section></div>`;
     return;
   }
-  if (key && chatSession?.id !== key) { openChat(key); return; }
-  if (!key && !chatSession && !chatNew) {
-    const first = chatSessions().sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
-    if (first) { openChat(first.id); return; }
-  }
-  if (chatSession) scrollChat(true);
-}
-function chatMainHTML() {
-  return `<header class="chat-head" id="chat-head">${chatHeaderHTML()}</header>
-    <div id="chat-blocked-slot">${chatActive() ? chatBlockedCard() : ''}</div>
-    <div class="chat-body" id="chat-body">${chatActive() ? chatMessagesHTML() : chatWelcomeHTML()}</div>
-    <div id="chat-composer-slot">${chatActive() ? chatComposerHTML() : ''}</div>`;
-}
-function chatHeaderHTML() {
-  const session = chatSession;
-  if (!session && !chatNew) {
-    return `<div class="chat-head-main"><h2>会话</h2></div>
-      <div class="chat-head-actions">${button('chat-new', '新会话', 'plus', 'primary')}</div>`;
-  }
-  if (!session) {
-    const target = chatDisplayAgent();
-    const provider = chatProvider(target.agent);
-    const where = chatDraft.task_name || (target.cwd ? (target.cwd.split('/').filter(Boolean).pop() || target.cwd) : '');
-    const cwd = target.cwd ? `<span class="chat-meta-item clip" data-tip="${h(target.cwd)}">${icon('folder')}${h(where)}</span>` : '<span class="chat-meta-item">未指定工作区</span>';
-    return `<div class="chat-head-main">
-      <h2>新会话</h2>
-      <p class="chat-meta">
-        <span class="chat-meta-item">${icon(CHAT_AGENT_ICON(target.agent || 'codex'))}${h(provider?.name || '未选择智能体')}</span>
-        <span class="chat-meta-item">${h(target.agent ? chatModelLabel(target.agent, target.model) : '选择模型')}</span>
-        ${cwd}
-        <span class="chat-state idle"><i></i>空闲</span>
-      </p>
-    </div>
-    <div class="chat-head-actions">
-      ${button('chat-context', target.cwd ? '工作区' : '选择工作区', 'folder', 'quiet')}
-    </div>`;
-  }
-  const provider = chatProvider(session.agent);
-  const model = chatModelLabel(session.agent, session.model);
-  const running = !!session.pending || session.status === 'running';
-  const branch = session.branch ? `<span class="chat-meta-item" data-tip="${h('当前分支：' + session.branch)}">${icon('branch')}${h(session.branch)}</span>` : '';
-  const cwd = session.cwd ? `<span class="chat-meta-item clip" data-tip="${h(session.cwd)}">${icon('folder')}${h(session.workspace || session.cwd)}</span>` : '<span class="chat-meta-item">未指定工作区</span>';
-  const taskLink = session.task_key
-    ? `<button type="button" class="chat-task-link" data-action="chat-open-task" ${data(session.task_key)} data-tip="回到关联任务">${icon('tasks')}${h(session.task_name || session.task_key)}</button>` : '';
-  return `<div class="chat-head-main">
-      <h2 title="${h(session.title || '新会话')}">${h(session.title || '新会话')}</h2>
-      <p class="chat-meta">
-        <span class="chat-meta-item">${icon(CHAT_AGENT_ICON(session.agent))}${h(provider?.name || session.agent_name || session.agent)}</span>
-        <span class="chat-meta-item">${h(model)}</span>
-        ${cwd}${branch}${taskLink}
-        <span class="chat-state ${running ? 'running' : 'idle'}"><i></i>${running ? '执行中' : '空闲'}</span>
-      </p>
-    </div>
-    <div class="chat-head-actions">
-      ${running ? '' : button('chat-context', session.cwd ? session.workspace : '选择工作区', 'folder', 'quiet')}
-      ${mini('chat-rename', '重命名会话', 'edit', data(session.id))}
-      ${mini('chat-delete', '删除会话', 'trash', data(session.id))}
-    </div>`;
-}
-function chatContextHTML() {
-  const session = chatSession;
-  const target = chatDisplayAgent();
-  const roots = knownPaths();
-  const listId = 'chat-cwd-list';
-  const cwd = session ? session.cwd : target.cwd;
-  const task = session?.task_key ? (state.tasks || []).find(t => t.key === session.task_key) : null;
-  return `<div class="stack small-gap">
-    <p><strong>${h(session ? (session.title || '新会话') : '新会话')}</strong></p>
-    <label>工作区（本机代码目录）
-      <input name="cwd" id="chat-cwd" value="${h(cwd || '')}" placeholder="留空使用本机数据目录；也可填写或选择代码目录" list="${listId}" maxlength="2000">
-      <datalist id="${listId}">${roots.map(p => `<option value="${h(p)}">`).join('')}</datalist></label>
-    <p class="hint" style="margin:0">${cwd ? '当前工作区：' + h(cwd) : '留空时在工作台数据目录里运行。'}</p>
-    <p class="hint" style="margin:0">模型：${h(session ? (chatModelLabel(session.agent, session.model)) : chatTargetLabel())} · 模式：${(session?.mode || target.mode) === 'plan' ? 'Plan' : 'Agent'}</p>
-    ${task ? `<p class="hint" style="margin:0">关联任务：${h(task.name || task.key)}</p>` : (session?.task_name ? `<p class="hint" style="margin:0">关联任务：${h(session.task_name)}</p>` : '')}
-    <p class="hint" style="margin:0">切换工作区后，下一条消息会在新目录中运行；换智能体或模型会开始新的对话线程。</p>
-  </div>`;
-}
-/* 运行时只更新会话区（消息、状态、发送/停止按钮），不重建输入框，避免抢走光标和草稿。 */
-function refreshChat(patch = {}) {
-  if (page !== 'sessions') return;
-  const active = document.activeElement?.id === 'chat-input';
-  const head = $('#chat-head');
-  if (head) head.innerHTML = chatHeaderHTML();
-  const slot = $('#chat-blocked-slot');
-  if (slot) slot.innerHTML = chatActive() ? chatBlockedCard() : '';
-  const body = $('#chat-body');
-  if (body) {
-    const wasBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 120;
-    body.innerHTML = chatActive() ? chatMessagesHTML() : chatWelcomeHTML();
-    if (wasBottom || patch.newTurn) scrollChat(!active);
-  }
-  const composerSlot = $('#chat-composer-slot');
-  if (composerSlot) {
-    const composer = $('.composer', composerSlot);
-    const want = chatActive() ? chatComposerHTML() : '';
-    if (patch.composer || !composer) {
-      if (composerSlot.innerHTML !== want) {
-        if (chatPop && !want) chatPop = '';
-        composerSlot.innerHTML = want;
-        const input = $('#chat-input');
-        if (input) {
-          input.value = chatDraft.text;
-          growComposer(input);
-          if (active) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
-        }
-        if (chatPop && want) renderChatPop();
-      }
-    } else {
-      const target = chatDisplayAgent();
-      const running = !!(chatSession && chatSession.pending);
-      const provider = chatProvider(target.agent);
-      const disabled = !target.agent || !provider?.usable;
-      composer.dataset.agent = target.agent;
-      composer.dataset.model = target.model;
-      composer.dataset.mode = target.mode || 'agent';
-      composer.dataset.disabled = disabled ? '1' : '0';
-      composer.dataset.running = running ? '1' : '0';
-      const modeChip = $('.composer-chip.mode', composer);
-      if (modeChip) modeChip.textContent = target.mode === 'plan' ? 'Plan 模式' : 'Agent 模式';
-      const agentChip = $('.composer-chip[data-id="agent"] span', composer);
-      if (agentChip) agentChip.textContent = provider?.name || '选择智能体';
-      const modelChip = $('.composer-chip.model span', composer);
-      if (modelChip) modelChip.textContent = target.agent ? chatModelLabel(target.agent, target.model) : '选择模型';
-      const sendSlot = $('#chat-send-slot');
-      if (sendSlot) sendSlot.innerHTML = chatSendButtonsHTML(running, disabled, provider);
-      const images = $('.composer-images', composer);
-      const imageHTML = chatDraft.images.map((img, index) => `<span class="chat-attach"><img src="${h(img.preview)}" alt="${h(img.name)}"><button type="button" class="mini" data-action="chat-image-remove" data-id="${index}" aria-label="移除图片" data-tip="移除图片">${icon('close')}</button></span>`).join('');
-      if (images) images.outerHTML = imageHTML ? `<div class="composer-images">${imageHTML}</div>` : '';
-      else if (imageHTML) $('.composer-suggest', composer)?.insertAdjacentHTML('afterend', `<div class="composer-images">${imageHTML}</div>`);
-      const suggest = $('#composer-suggest');
-      if (suggest) renderChatSuggest();
-    }
-  }
-  if (!patch.side) {
-    const side = $('#chat-side');
-    if (side) side.innerHTML = chatListHTML();
-  }
-}
-// A poll updates only the currently streaming bubble, never the saved messages,
-// sidebar, composer or attachments. No DOM update is needed for identical polls.
-function refreshChatPending() {
-  if (page !== 'sessions') return;
-  const thread = $('#chat-thread');
-  const pending = thread && $('.chat-msg.pending', thread);
-  if (!thread || !pending || !chatSession?.pending) { refreshChat(); return; }
-  const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120;
-  pending.outerHTML = chatMessageHTML(chatSession.pending, true);
-  if (atBottom) scrollChat(true);
-}
-function scrollChat(instant) {
-  const box = $('#chat-thread');
-  if (!box) return;
-  box.scrollTo({top: box.scrollHeight, behavior: instant ? 'auto' : 'smooth'});
-}
-function growComposer(el) {
-  if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 200) + 'px';
-}
-async function loadChatState(openId = '') {
-  try {
-    chatState = await post('chat-state');
-  } catch (error) {
-    chatState = {sessions: [], providers: [], brief: {count: 0, running: 0}, error: error.message};
-  }
-  if (state) state.chats = chatState.brief || state.chats;
-  if (page !== 'sessions') return;
-  applyChatDefaults(chatState.providers);
-  if (openId === 'new') { chatNew = true; showSessions('new'); return; }
-  const target = openId || chatSession?.id || '';
-  showSessions(target);
-  if (target && target !== 'new') openChat(target);
-}
-function applyChatDefaults(providers) {
-  const list = providers || chatState?.providers || [];
-  const usable = list.filter(p => p.usable);
-  if (!chatDraft.agent || !list.some(p => p.id === chatDraft.agent)) {
-    chatDraft.agent = usable[0]?.id || list[0]?.id || '';
-    chatDraft.model = '';
-    chatDraft.account = '';
-  }
-  const provider = chatProvider(chatDraft.agent);
-  if (provider && chatDraft.agent !== 'custom' && !provider.models.some(m => m.id === chatDraft.model)) chatDraft.model = '';
-  if (!chatDraft.cwd) chatDraft.cwd = (knownPaths()[0] || '');
-}
-async function openChat(id, keepPosition = false) {
-  const epoch = ++chatEpoch;
-  clearTimeout(chatTimer);
-  chatPollFailures = 0;
-  if (!id || id === 'new') {
-    chatSession = null;
-    chatNew = true;
-    chatPop = '';
-    if (page === 'sessions') refreshChat({composer: true});
+  if (chatMount) {
+    // Already mounted (shell re-render on the same page is avoided by keeping #content); just route.
+    if (chatPendingKey) { chatMount.show(chatPendingKey); chatPendingKey = ''; }
     return;
   }
-  chatNew = false;
-  if (chatSession?.id !== id) chatSession = null;
-  if (page !== 'sessions') return;
-  if (!keepPosition) {
-    const main = $('#chat-main');
-    const body = $('.chat-body', main);
-    if (body) body.innerHTML = loading('正在打开会话…');
-  }
-  try {
-    const result = await post('chat-open', {id});
-    if (page !== 'sessions' || epoch !== chatEpoch) return;
-    chatSession = result.session;
-    chatSession.pending = chatSession.pending || null;
-    chatNew = false;
-    chatDraft = {...chatDraft, agent: chatSession.agent, model: chatSession.model || '', account: chatSession.account || '',
-      cwd: chatSession.cwd || chatDraft.cwd, mode: chatSession.mode || 'agent', task_key: chatSession.task_key || '', task_name: chatSession.task_name || ''};
-    applyChatDefaults();
-    chatPop = '';
-    chatFiles = null;
-    showSessions();
-    if (chatSession.status === 'running' || chatSession.pending) scheduleChatPoll();
-  } catch (error) {
-    if (epoch !== chatEpoch) return;
-    chatSession = null;
-    if (page === 'sessions') {
-      refreshChat({composer: true});
-      notice(error.message, true);
-    }
-  }
+  content.innerHTML = '<div id="chat-vue"></div>';
+  chatMount = window.AIWFrontend.mountChat($('#chat-vue'), icons, chatRuntime(), chatPendingKey);
+  chatPendingKey = '';
+  chatMount.update({profiles: state.profiles || [], tasks: state.tasks || []});
 }
-async function pollChatOnce() {
-  if (!chatSession?.id || page !== 'sessions') return;
-  const sid = chatSession.id;
-  const epoch = chatEpoch;
-  const pending = chatSession.pending;
-  const current = () => page === 'sessions' && epoch === chatEpoch && chatSession?.id === sid;
-  try {
-    const result = await post('chat-poll', {id: sid});
-    if (!current()) return;
-    if (pending?.id && chatSession.pending?.id !== pending.id) return;
-    chatPollFailures = 0;
-    if (result.pending) {
-      const changed = JSON.stringify(chatSession.pending) !== JSON.stringify(result.pending);
-      chatSession = {...chatSession, status: 'running', pending: result.pending};
-      if (changed) refreshChatPending();
-      scheduleChatPoll();
-      return;
-    }
-    chatSession = result.session;
-    chatSession.pending = null;
-    chatState.brief = result.brief || chatState.brief;
-    if (state) state.chats = chatState.brief;
-    chatState.sessions = (chatState.sessions || []).map(s => s.id === sid
-      ? {...s, ...result.session, messages: undefined} : s);
-    if (result.brief?.recent) {
-      for (const row of result.brief.recent) {
-        const hit = chatState.sessions.find(s => s.id === row.id);
-        if (hit) Object.assign(hit, row);
-      }
-    }
-    refreshChat();
-    const last = result.session.messages?.[result.session.messages.length - 1];
-    if (last?.error && !chatNotifiedErrors.has(`${last.id}|${last.error}`)) {
-      chatNotifiedErrors.add(`${last.id}|${last.error}`);
-      notice(last.error, true);
-    }
-  } catch (error) {
-    if (!current()) return;
-    chatPollFailures += 1;
-    if (chatPollFailures === 1) notice('会话连接暂时中断，正在自动重试。', true);
-    if (chatSession.pending || chatSession.status === 'running') {
-      scheduleChatPoll(Math.min(5000, 420 * 2 ** Math.min(chatPollFailures, 4)));
-    } else {
-      notice(error.message, true);
-    }
-  }
-}
-function scheduleChatPoll(delay = 420) {
-  clearTimeout(chatTimer);
-  if (!chatSession?.id || page !== 'sessions') return;
-  chatTimer = setTimeout(async () => {
-    await pollChatOnce();
-  }, delay);
-}
-function updateChatDraft() {
-  const input = $('#chat-input');
-  if (input) chatDraft.text = input.value;
-}
-async function chatSend() {
-  if (chatSending) return;
-  updateChatDraft();
-  if (!chatSession && !chatDraft.agent) throw new Error('请先选择一个智能体。');
-  if (!chatDraft.text.trim() && !chatDraft.images.length) throw new Error('请输入消息内容。');
-  if (chatSession && (chatSession.pending || chatSession.status === 'running')) throw new Error('当前会话正在回复中，请等待结束或先停止。');
-  const body = {text: chatDraft.text, agent: chatDraft.agent, model: chatDraft.model, account: chatDraft.account || '',
-    cwd: chatDraft.cwd, mode: chatDraft.mode || 'agent', task_key: chatDraft.task_key || '', task_name: chatDraft.task_name || ''};
-  if (chatSession) body.id = chatSession.id;
-  if (chatDraft.images.length) body.images = chatDraft.images.map(i => ({data: i.data, name: i.name}));
-  const wasNew = !body.id;
-  chatSending = true;
-  const epoch = ++chatEpoch;
-  chatPollFailures = 0;
-  clearTimeout(chatTimer);
-  let result;
-  try {
-    result = await post('chat-send', body);
-  } finally {
-    chatSending = false;
-  }
-  if (epoch !== chatEpoch || page !== 'sessions') return;
-  chatSession = result.session;
-  chatSession.pending = result.session.pending || (result.session.status === 'running'
-    ? {state: 'running', text: '', started: '', agent: body.agent, model: body.model} : null);
-  chatNew = false;
-  chatState.brief = result.brief || chatState.brief;
-  if (state) state.chats = chatState.brief;
-  if (wasNew) {
-    chatState.sessions = [result.session, ...(chatState.sessions || []).filter(s => s.id !== result.session.id)]
-      .map(s => ({...s}));
-  } else {
-    chatState.sessions = (chatState.sessions || []).map(s => s.id === result.session.id ? {...s, ...result.session, messages: undefined} : s);
-  }
-  chatDraft = {...chatDraft, text: '', images: []};
-  chatPop = '';
-  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
-  const input = $('#chat-input');
-  if (input) input.value = '';
-  showSessions();
-  if (chatSession.pending || chatSession.status === 'running') scheduleChatPoll();
-  notice('');
-}
-async function chatStopTurn() {
-  if (!chatSession?.id) return;
-  const sid = chatSession.id;
-  const epoch = ++chatEpoch;
-  clearTimeout(chatTimer);
-  let result;
-  try {
-    result = await post('chat-stop', {id: sid});
-  } catch (error) {
-    if (epoch === chatEpoch && chatSession?.id === sid) scheduleChatPoll();
-    throw error;
-  }
-  if (epoch !== chatEpoch || chatSession?.id !== sid || page !== 'sessions') return;
-  chatSession = result.session;
-  chatSession.pending = result.session.pending || null;
-  chatState.brief = result.brief || chatState.brief;
-  if (state) state.chats = chatState.brief;
-  chatState.sessions = (chatState.sessions || []).map(s => s.id === chatSession.id ? {...s, ...result.session, messages: undefined} : s);
-  refreshChat();
-  if (chatSession.pending || chatSession.status === 'running') scheduleChatPoll();
-}
-function chatRenameDialog() {
-  if (!chatSession) return;
-  pop('重命名会话', `<div class="stack small-gap">${input('title', '会话名称', chatSession.title || '', '输入新的会话名称', 'maxlength="60" required')}
-    <p class="hint" style="margin:0">标题只影响左侧会话列表的显示。</p></div>`,
-    button('close', '取消', '', 'quiet') + button('chat-rename-save', '保存', 'check', 'primary', data(chatSession.id)), 'chat-rename');
-  setTimeout(() => { const el = $('[name=title]', modal); el?.focus(); el?.select(); }, 30);
-}
-async function chatDeleteDialog(id) {
-  const sid = id || chatSession?.id;
-  if (!sid) return;
-  const target = chatSessions().find(s => s.id === sid) || chatSession;
-  if (!confirm(`删除会话「${target?.title || '新会话'}」？会话记录与其中的附图会一并移除，不能恢复。`)) return;
-  const result = await post('chat-delete', {id: sid});
-  chatState.brief = result.brief || chatState.brief;
-  chatState.sessions = (chatState.sessions || []).filter(s => s.id !== sid);
-  if (chatSession?.id === sid) { clearTimeout(chatTimer); chatSession = null; chatDraft.text = ''; chatDraft.images = []; chatNew = false; }
-  if (state) state.chats = chatState.brief;
-  if (page === 'sessions') showSessions();
-  notice('会话已删除。');
+/* After a workspace reload the product tree / task list the sidebar groups by may have changed. */
+function refreshChatContext() {
+  if (chatMount) chatMount.update({profiles: state.profiles || [], tasks: state.tasks || []});
 }
 /* 从任务进入会话：已有绑定该任务的会话就打开最新一条，否则在任务的代码目录里按任务新建会话。 */
 async function openChatForTask(taskKey) {
   const found = (state.tasks || []).find(t => t.key === taskKey);
   if (!found) return;
-  if (!chatState) {
-    try { chatState = await post('chat-state'); } catch (error) { notice(error.message, true); return; }
-  }
-  const existing = (chatState.sessions || [])
-    .filter(s => s.task_key === taskKey)
-    .sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0];
-  if (existing) {
-    if (leave()) await navigate('sessions', existing.id);
-    return;
-  }
-  let cwd = found.local_path || '';
-  if (!cwd) {
-    try { const detail = (await post('detail', {key: taskKey})).task; cwd = detail?.local_path || detail?.profile_path || ''; } catch (error) { /* use default */ }
-  }
+  let existing = null;
+  try {
+    const fresh = await post('chat-state');
+    existing = (fresh.sessions || []).filter(s => s.task_key === taskKey)
+      .sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0] || null;
+  } catch (error) { notice(error.message, true); return; }
+  if (existing) { if (leave()) await navigate('sessions', existing.id); return; }
   if (!leave()) return;
-  chatSession = null;
-  chatNew = true;
-  chatDraft = {text: '', images: [], agent: chatDraft.agent || '', model: chatDraft.model || '', account: chatDraft.account || '',
-    cwd: cwd || chatDraft.cwd || knownPaths()[0] || '', mode: chatDraft.mode || 'agent',
-    task_key: taskKey, task_name: found.name || taskKey};
-  applyChatDefaults();
-  chatPop = '';
-  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
-  await navigate('sessions', 'new');
+  await navigate('sessions', `task:${encodeURIComponent(taskKey)}:${encodeURIComponent(found.name || taskKey)}`);
 }
-/* 新建会话：cwd 可选（从目录树的项目行或某个子项目进来），清空绑定的任务。 */
+/* 新建会话：cwd 可选（从目录树的项目行或某个子项目进来）。 */
 async function openChatForNew(key = '', cwd = '') {
   if (!leave()) return;
-  chatSession = null;
-  chatNew = true;
-  chatDraft = {...chatDraft, text: '', images: [], task_key: '', task_name: ''};
-  if (cwd) chatDraft.cwd = cwd;
-  applyChatDefaults();
-  chatPop = '';
-  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
   await navigate('sessions', key || 'new');
-}
-/* ---- 模型 / 智能体弹层：厂商图标页签 + 搜索 + 列表（当前勾选） ---- */
-function chatPopTabList() {
-  const providers = (chatState?.providers || []).filter(p => p.usable);
-  return providers.map(p => `<button type="button" class="chat-pop-tab${chatPopTab === p.id ? ' active' : ''}" role="tab"
-    aria-selected="${chatPopTab === p.id}" data-action="chat-pop-tab" ${data(p.id)} data-tip="${h(p.name)}">${icon(CHAT_AGENT_ICON(p.id))}</button>`).join('');
-}
-function chatPopModels() {
-  const target = chatDisplayAgent();
-  const provider = chatProvider(chatPopTab || target.agent);
-  const query = chatPopQuery.toLowerCase().trim();
-  const rows = [];
-  if (provider) {
-    if (provider.id !== 'custom') {
-      const auto = provider.models.some(m => m.id === '');
-      rows.push({id: '', name: 'Auto', note: '按工具默认选择', current: !target.model && target.agent === provider.id});
-    }
-    for (const m of provider.models || []) {
-      if (!m.id) continue;
-      rows.push({id: m.id, name: m.name || m.id, note: m.account ? '已绑定账号' : (m.note || ''), account: m.account || '', current: target.agent === provider.id && target.model === m.id && (!m.account || m.account === target.account)});
-    }
-  }
-  const shown = query ? rows.filter(r => (r.name + ' ' + r.id + ' ' + r.note).toLowerCase().includes(query)) : rows;
-  if (!provider) return '<p class="chat-pop-empty">没有可用的智能体。</p>';
-  if (!shown.length) return `<p class="chat-pop-empty">没有匹配的模型。${provider.id === 'custom' ? '可在「设置 → 账号」添加自定义模型。' : ''}</p>`;
-  return shown.map(r => `<button type="button" class="chat-pop-row${r.current ? ' current' : ''}" role="option" aria-selected="${r.current}"
-      data-action="chat-pick-model" data-id="${h(r.id)}" data-account="${h(r.account || '')}" data-agent="${h(provider.id)}" data-name="${h(r.name)}">
-      <span class="chat-pop-row-main"><strong class="clip">${h(r.name)}</strong><small class="clip">${h(r.note || r.id)}</small></span>
-      ${r.current ? icon('check') : ''}</button>`).join('');
-}
-function chatPopAgentRows() {
-  const target = chatDisplayAgent();
-  return (chatState?.providers || []).map(p => `<button type="button" class="chat-pop-row${p.id === target.agent ? ' current' : ''}${p.usable ? '' : ' disabled'}"
-      role="option" aria-selected="${p.id === target.agent}" data-action="chat-pick-agent" data-id="${h(p.id)}" ${p.usable ? '' : 'disabled'}>
-      <span class="chat-pop-row-main"><span class="chat-pop-row-title">${icon(CHAT_AGENT_ICON(p.id))}<strong>${h(p.name)}</strong>${p.usable ? '' : `<small>${h(p.reason || '不可用')}</small>`}</span>
-        <small class="clip">${p.id === 'custom' ? ((p.models || []).map(m => m.id).join(' · ') || '还没有自定义模型') : ((p.models || []).slice(0, 4).map(m => m.name).join(' · ') || '默认模型')}</small></span>
-      ${p.id === target.agent ? icon('check') : ''}</button>`).join('');
-}
-function renderChatPop() {
-  const composer = $('#composer');
-  if (!composer) return;
-  const old = $('#chat-pop', composer);
-  const html = chatPop ? chatPopoverHTML() : '';
-  if (old) old.outerHTML = html || '';
-  else if (html) composer.insertAdjacentHTML('beforeend', html);
-  const bar = $('.composer-bar', composer);
-  if (bar) $$('[data-action=chat-pop]', bar).forEach(b => b.setAttribute('aria-expanded', String(b.dataset.id === chatPop)));
-  if (chatPop === 'model') { const q = $('#chat-pop-query'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
-}
-function chatPopoverHTML() {
-  if (chatPop === 'agent') {
-    const target = chatDisplayAgent();
-    return `<div class="chat-pop chat-pop-agent" id="chat-pop" role="listbox" aria-label="选择智能体">
-      <header><strong>选择智能体</strong><small>来源：本机已启用/已登录的工具与自定义模型</small></header>
-      <div class="chat-pop-list">${chatPopAgentRows()}</div>
-    </div>`;
-  }
-  const target = chatDisplayAgent();
-  const provider = chatProvider(target.agent);
-  if (!chatPopTab) chatPopTab = provider?.usable ? provider.id : ((chatState?.providers || []).find(p => p.usable)?.id || '');
-  return `<div class="chat-pop chat-pop-model" id="chat-pop" role="dialog" aria-label="选择模型">
-    <header><strong>切换模型</strong><small>${h(chatModelLabel(target.agent, target.model))}</small></header>
-    <div class="chat-pop-tabs" role="tablist" aria-label="模型厂商">${chatPopTabList()}</div>
-    <label class="chat-pop-search">${icon('search')}<input type="search" id="chat-pop-query" value="${h(chatPopQuery)}" placeholder="搜索模型…" aria-label="搜索模型"></label>
-    <div class="chat-pop-list" id="chat-pop-list">${chatPopModels()}</div>
-    <footer>${button('nav', '管理账号与自定义模型', 'settings', 'text', data('settings') + ' data-section="accounts"')}</footer>
-  </div>`;
-}
-/* ---- 输入框建议：/ 命令 与 @ 文件（调用 chat-files） ---- */
-const CHAT_COMMANDS = [
-  {id: 'plan', name: '/plan', hint: 'Plan 模式：只分析与计划，不改文件'},
-  {id: 'agent', name: '/agent', hint: 'Agent 模式：允许直接修改工作区文件'},
-  {id: 'cwd', name: '/cwd', hint: '设置或更换当前会话的工作区'},
-  {id: 'clear', name: '/clear', hint: '清空当前输入框与附图'},
-];
-function chatFileList() {
-  const target = chatDisplayAgent();
-  const cwd = chatSession?.cwd || target.cwd || '';
-  const key = `${cwd}`;
-  if (chatFiles?.key === key) return chatFiles;
-  chatFiles = {key, loading: true, items: [], error: ''};
-  post('chat-files', {cwd}).then(result => {
-    chatFiles = {key, loading: false, items: result.items || [], error: '', cwd: result.cwd || cwd};
-    if (chatSuggest.kind === '@') renderChatSuggest();
-  }).catch(error => {
-    chatFiles = {key, loading: false, items: [], error: error.message};
-    if (chatSuggest.kind === '@') renderChatSuggest();
-  });
-  return chatFiles;
-}
-function renderChatSuggest() {
-  const panel = $('#composer-suggest');
-  if (!panel) return;
-  const {kind, index, query} = chatSuggest;
-  if (!kind) { panel.hidden = true; panel.innerHTML = ''; chatSuggest.list = []; return; }
-  let list = [];
-  if (kind === '/') {
-    list = chatSuggestList('/', query);
-  } else {
-    const files = chatFileList();
-    if (files.loading) { panel.hidden = false; panel.innerHTML = `<div class="chat-suggest-note"><span class="spinner"></span>正在读取工作区文件…</div>`; chatSuggest.list = []; return; }
-    if (files.error) { panel.hidden = false; panel.innerHTML = `<div class="chat-suggest-note">${h(files.error)}</div>`; chatSuggest.list = []; return; }
-    list = chatSuggestList('@', query);
-  }
-  chatSuggest.list = list;
-  if (!list.length) { panel.hidden = true; panel.innerHTML = ''; return; }
-  const activeIndex = Math.max(0, Math.min(index, Math.min(list.length, 30) - 1));
-  panel.hidden = false;
-  panel.innerHTML = `<div class="chat-suggest-head"><span>${kind === '/' ? '命令' : '引用工作区文件'}</span><small>↑↓ 选择 · Enter 确认 · Esc 取消</small></div>
-    <div class="chat-suggest-list" role="listbox">${list.slice(0, 30).map((item, i) =>
-      `<button type="button" class="chat-suggest-row${i === activeIndex ? ' active' : ''}" data-action="chat-suggest-pick" data-index="${i}" role="option">
-        ${icon(kind === '/' ? 'terminal' : item.dir ? 'folder' : 'file')}<span class="clip">${h(item.name)}</span><small>${h(item.hint || '')}</small></button>`).join('')}</div>`;
-}
-function detectChatSuggest(input) {
-  const pos = input.selectionStart ?? input.value.length;
-  const before = input.value.slice(0, pos);
-  const slash = /(^|\s)\/([A-Za-z-]*)$/.exec(before);
-  if (slash) {
-    chatSuggest = {kind: '/', items: [], list: [], index: 0, start: pos - slash[2].length - 1, end: pos, query: slash[2]};
-    renderChatSuggest();
-    return;
-  }
-  const at = /(^|\s)@([^\s@]*)$/.exec(before);
-  if (at) {
-    chatSuggest = {kind: '@', items: [], list: [], index: 0, start: pos - at[2].length - 1, end: pos, query: at[2]};
-    renderChatSuggest();
-    return;
-  }
-  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
-  renderChatSuggest();
-}
-function chatSuggestList(kind, query) {
-  if (kind === '/') return CHAT_COMMANDS.filter(c => !query || c.name.includes(query.toLowerCase()));
-  return (chatFiles?.items || []).filter(f => !query || f.path.toLowerCase().includes(query.toLowerCase())).slice(0, 30)
-    .map(f => ({id: f.path, name: f.path, hint: f.dir ? '目录' : '文件', dir: !!f.dir}));
-}
-function pickChatSuggest(index) {
-  const input = $('#chat-input');
-  if (!input || !chatSuggest.kind) return;
-  const list = chatSuggestList(chatSuggest.kind, chatSuggest.query);
-  const item = list[index];
-  if (!item) return;
-  const value = input.value;
-  const start = chatSuggest.start;
-  const end = (chatSuggest.end ?? input.selectionStart ?? value.length);
-  if (chatSuggest.kind === '/') {
-    // Commands run immediately instead of being typed into the message.
-    input.value = (value.slice(0, start) + value.slice(end)).replace(/\s{2,}/g, ' ').trimStart();
-    chatDraft.text = input.value;
-    chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
-    renderChatSuggest();
-    growComposer(input);
-    input.focus();
-    runChatCommand(item.id);
-    return;
-  }
-  const insert = item.name;
-  input.value = value.slice(0, start) + insert + ' ' + value.slice(end);
-  const caret = start + insert.length + 1;
-  input.setSelectionRange(caret, caret);
-  chatDraft.text = input.value;
-  chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''};
-  renderChatSuggest();
-  growComposer(input);
-  input.focus();
-}
-function runChatCommand(id) {
-  if (id === 'plan' || id === 'agent') { setChatMode(id); return; }
-  if (id === 'cwd') { chatContextDialog(); return; }
-  if (id === 'clear') { chatDraft.text = ''; chatDraft.images = []; const input = $('#chat-input'); if (input) { input.value = ''; growComposer(input); } refreshChat(); return; }
-}
-function setChatMode(mode) {
-  const next = mode === 'plan' ? 'plan' : 'agent';
-  chatDraft.mode = next;
-  if (chatSession) chatSession = {...chatSession, mode: next};
-  if (page === 'sessions') refreshChat();
-  notice(next === 'plan' ? '已切换为 Plan 模式：只分析与计划，不改文件。' : '已切换为 Agent 模式：允许直接修改工作区文件。');
-}
-function chatContextDialog() {
-  pop('会话设置', chatContextHTML(), button('close', '取消', '', 'quiet') + button('chat-context-save', '保存', 'check', 'primary'), 'chat-context');
-}
-async function chatContextSave() {
-  const value = formData($('#dialog-body'));
-  const cwd = String(value.cwd || '').trim();
-  if (chatSession) {
-    const changed = cwd !== (chatSession.cwd || '');
-    chatSession = {...chatSession, cwd};
-    chatDraft.cwd = cwd;
-    if (changed) notice('工作区已更新，下一条消息在新目录里运行。');
-  } else {
-    chatDraft.cwd = cwd;
-  }
-  chatFiles = null;
-  closeModal(true);
-  refreshChat();
-}
-/* ---- 图片附件：转 base64，单张 ≤ 3MB，最多 4 张 ---- */
-function readChatImage(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve({name: file.name, data: String(reader.result || ''), preview: String(reader.result || '')});
-    reader.onerror = () => reject(new Error(`读取图片 ${file.name} 失败。`));
-    reader.readAsDataURL(file);
-  });
-}
-async function addChatImages(files) {
-  const list = [...files];
-  if (!list.length) return;
-  if (chatDraft.images.length + list.length > 4) throw new Error('每条消息最多附带 4 张图片。');
-  for (const file of list) {
-    if (!/^image\/(png|jpeg|gif|webp)$/i.test(file.type)) throw new Error('仅支持 PNG、JPG、GIF、WEBP 图片。');
-    if (!file.size || file.size > 3 * 1024 * 1024) throw new Error('单张图片不超过 3MB。');
-  }
-  const total = chatDraft.images.reduce((n, i) => n + (i.size || 0), 0) + list.reduce((n, f) => n + f.size, 0);
-  if (total > 8 * 1024 * 1024) throw new Error('所有附图合计不超过 8MB。');
-  for (const file of list) {
-    const image = await readChatImage(file);
-    image.size = file.size;
-    chatDraft.images.push(image);
-  }
-  refreshChat();
 }
 /* ---- 登录控制台：右侧抽屉里实时显示登录命令的输出，自动识别授权链接并打开浏览器 ---- */
 function loginDrawerHTML(job) {
@@ -3799,21 +2912,20 @@ async function finishLogin() {
     if (page === 'settings' && settingsSection === 'agents') { agentsState = await post('agents-state'); }
     if (page === 'settings' && settingsSection === 'accounts') { updateAccounts(await post('accounts-state')); }
     state = await load();
-    if (typeof reloadChatProviders === 'function') await reloadChatProviders();
     // Rebuild the shell first (it replaces #content), then paint the current page's content.
     shell();
     if (page === 'settings') showSettings();
-    if (page === 'sessions') showSessions();
+    // The shell re-render dropped the Vue chat screen; mount a fresh one, which reloads providers.
+    if (page === 'sessions') { showSessions(chatPendingKey); chatPendingKey = ''; }
     if (page === 'home' && board) showHome();
     if (isList() && $('#rows')) refreshList();
   } catch (error) { /* the login result itself stands; a refresh failure is not fatal */ }
 }
+/* After a login / provider change the mounted chat screen re-reads providers and sessions. */
 async function reloadChatProviders() {
   try {
-    const fresh = await post('chat-state');
-    chatState = {...(chatState || {}), providers: fresh.providers, brief: fresh.brief, sessions: fresh.sessions,
-      projects: (fresh.projects || []).length ? fresh.projects : (chatState?.projects || [])};
-    applyChatDefaults(fresh.providers);
+    if (chatMount?.reload) await chatMount.reload();
+    else if (page === 'sessions') showSessions();
   } catch (error) { /* keep the previous list */ }
 }
 
@@ -4725,132 +3837,15 @@ async function dispatch(b) {
     case 'setup-save': await saveSetup(b); break;
     case 'nav': if (leave()) await navigate(id, b.dataset.section || ''); break;
     case 'chat-new': await openChatForNew(); break;
-    case 'chat-open': if (id && chatSession?.id !== id) await openChat(id); break;
-    case 'chat-provider-new': {
-      chatSession = null;
-      chatNew = true;
-      chatDraft = {...chatDraft, agent: id, model: '', account: '', task_key: '', task_name: ''};
-      applyChatDefaults();
-      chatPop = '';
-      if (page === 'sessions') { refreshChat({composer: true}); $('#chat-input')?.focus(); }
-      else await navigate('sessions', 'new');
-      break;
-    }
-    case 'chat-provider': {
-      chatDraft = {...chatDraft, agent: id, model: '', account: ''};
-      applyChatDefaults();
-      if (chatSession) {
-        const changed = chatSession.agent !== chatDraft.agent;
-        chatSession = {...chatSession, agent: chatDraft.agent, agent_name: chatProvider(chatDraft.agent)?.name || chatDraft.agent, model: chatDraft.model, account: chatDraft.account};
-        if (changed) notice(`已切换到 ${chatProvider(chatDraft.agent)?.name || chatDraft.agent}，下一条消息会开始新的对话线程。`);
-        chatDraft.text = $('#chat-input')?.value || chatDraft.text;
-      } else {
-        chatNew = true;
-      }
-      chatPop = '';
-      chatFiles = null;
-      refreshChat({composer: true});
-      break;
-    }
-    case 'chat-send': await chatSend(); break;
-    case 'chat-stop': await chatStopTurn(); break;
-    case 'chat-rename': chatRenameDialog(); break;
-    case 'chat-rename-save': {
-      const values = formData($('#dialog-body'));
-      const result = await post('chat-rename', {id: id || chatSession?.id, title: values.title});
-      chatSession = result.session;
-      chatState.brief = result.brief || chatState.brief;
-      chatState.sessions = (chatState.sessions || []).map(s => s.id === chatSession.id ? {...s, title: chatSession.title, updated: chatSession.updated} : s);
+    case 'chat-context-save': {
+      const value = formData($('#dialog-body'));
+      const cwd = String(value.cwd || '').trim();
+      const before = chatContextCurrent || {task_key: '', task_name: ''};
       closeModal(true);
-      refreshChat();
-      notice('会话已重命名。');
+      if (chatContextResolve) { const resolve = chatContextResolve; chatContextResolve = null; chatContextCurrent = null; resolve({cwd, task_key: before.task_key, task_name: before.task_name}); }
       break;
     }
-    case 'chat-delete': await chatDeleteDialog(id); break;
-    case 'chat-mode': setChatMode((chatDisplayAgent().mode || 'agent') === 'plan' ? 'agent' : 'plan'); break;
-    case 'chat-context': chatContextDialog(); break;
-    case 'chat-context-save': await chatContextSave(); break;
-    case 'chat-folder': {
-      const path = b.dataset.path || '';
-      if (!path) break;
-      chatTreeState.set(path, b.getAttribute('aria-expanded') !== 'true');
-      const side = $('#chat-side');
-      if (side) side.innerHTML = chatListHTML();
-      break;
-    }
-    case 'chat-node-toggle': {
-      const key = 'node:' + (b.dataset.node || '');
-      if (!b.dataset.node) break;
-      chatTreeState.set(key, b.getAttribute('aria-expanded') !== 'true');
-      const side = $('#chat-side');
-      if (side) side.innerHTML = chatListHTML();
-      break;
-    }
-    case 'chat-new-in': await openChatForNew('new', b.dataset.path || ''); break;
     case 'chat-task-new': await openChatForTask(id || ''); break;
-    case 'chat-pop': {
-      chatPop = chatPop === id ? '' : id;
-      chatPopQuery = '';
-      if (chatPop === 'model') {
-        const target = chatDisplayAgent();
-        chatPopTab = chatProvider(target.agent)?.usable ? target.agent : ((chatState?.providers || []).find(p => p.usable)?.id || '');
-      }
-      renderChatPop();
-      break;
-    }
-    case 'chat-pop-tab': chatPopTab = id || ''; chatPopQuery = ''; {
-      const list = $('#chat-pop-list');
-      if (list) list.innerHTML = chatPopModels();
-      $$('.chat-pop-tab').forEach(t => { t.classList.toggle('active', t.dataset.id === chatPopTab); t.setAttribute('aria-selected', String(t.dataset.id === chatPopTab)); });
-      const q = $('#chat-pop-query'); if (q) q.value = '';
-      break;
-    }
-    case 'chat-pick-agent': {
-      const provider = chatProvider(id);
-      if (!provider?.usable) throw new Error(provider?.reason || '这个智能体不可用。');
-      chatDraft.agent = id;
-      chatDraft.model = '';
-      chatDraft.account = '';
-      if (chatSession) {
-        const changed = chatSession.agent !== id;
-        chatSession = {...chatSession, agent: id, agent_name: provider.name, model: '', account: ''};
-        if (changed) notice(`已切换到 ${provider.name}，下一条消息会开始新的对话线程。`);
-        chatDraft.text = $('#chat-input')?.value || chatDraft.text;
-      } else {
-        chatNew = true;
-      }
-      chatPop = '';
-      chatFiles = null;
-      refreshChat({composer: true});
-      break;
-    }
-    case 'chat-pick-model': {
-      const provider = chatProvider(b.dataset.agent || chatPopTab || chatDisplayAgent().agent);
-      if (!provider) break;
-      const model = b.dataset.id || '';
-      chatDraft.agent = provider.id;
-      chatDraft.model = model;
-      chatDraft.account = b.dataset.account || '';
-      if (chatSession) {
-        const changed = chatSession.agent !== provider.id || (chatSession.model || '') !== model;
-        chatSession = {...chatSession, agent: provider.id, agent_name: provider.name, model, account: chatDraft.account};
-        if (changed) notice(`已切换为 ${b.dataset.name || model || 'Auto'}${chatSession.thread ? '，下一条消息会开始新的对话线程。' : '。'}`);
-        chatDraft.text = $('#chat-input')?.value || chatDraft.text;
-      } else {
-        chatNew = true;
-      }
-      chatPop = '';
-      refreshChat({composer: true});
-      break;
-    }
-    case 'chat-image': $('#chat-image-input')?.click(); break;
-    case 'chat-image-remove': {
-      const index = Number(id);
-      if (Number.isInteger(index) && index >= 0) chatDraft.images.splice(index, 1);
-      refreshChat({side: false});
-      break;
-    }
-    case 'chat-suggest-pick': pickChatSuggest(Number(id || 0)); break;
     case 'agent-login-start': await startAgentLogin(b.dataset.agent || id); break;
     case 'agent-login-stop': {
       if (!loginAgent) break;
@@ -5337,61 +4332,20 @@ async function upload(files) {
 }
 document.addEventListener('keydown',event=>{
   const el = event.target;
+  // ⌘B / Ctrl+B folds the main navigation (like Antumi's sidebar toggle); there is no rich-text
+  // field in the shell, so the shortcut is safe to claim everywhere.
+  if ((event.metaKey || event.ctrlKey) && (event.key === 'b' || event.key === 'B') && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    toggleNavFolded();
+    return;
+  }
   if (event.key === 'Escape') {
     const openMenu = $('details.menu[open]');
     if (openMenu) { openMenu.open = false; event.preventDefault(); return; }
   }
-  if (el.id === 'chat-input') {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (chatSuggest.kind && chatSuggest.list.length) {
-        event.preventDefault();
-        const size = Math.min(chatSuggest.list.length, 30);
-        const step = event.key === 'ArrowDown' ? 1 : -1;
-        chatSuggest.index = (chatSuggest.index + step + size) % size;
-        renderChatSuggest();
-      }
-      return;
-    }
-    if (event.key === 'Escape') {
-      if (chatSuggest.kind) { event.preventDefault(); chatSuggest = {kind: '', items: [], list: [], index: 0, start: 0, query: ''}; renderChatSuggest(); }
-      else if (chatPop) { event.preventDefault(); chatPop = ''; renderChatPop(); }
-      return;
-    }
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      if (chatSuggest.kind && chatSuggest.list.length) { pickChatSuggest(chatSuggest.index); return; }
-      if (busy) return;
-      guarded(async () => {
-        if (chatPop) { chatPop = ''; renderChatPop(); }
-        await chatSend();
-      }, null);
-    }
-    return;
-  }
-  if (el.id === 'chat-pop-query') {
-    if (event.key === 'Escape') { event.preventDefault(); chatPop = ''; renderChatPop(); return; }
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      const pick = $('#chat-pop-list .chat-pop-row:not([disabled])');
-      if (pick && !busy) guarded(() => dispatch(pick), pick);
-      return;
-    }
-    return;
-  }
   if (event.key!=='Enter' && event.key!==' ') return;
   const row=el.closest('.sub-project[data-action]');
   if (row && el===row) { event.preventDefault(); row.click(); }
-});
-/* 点击会话弹层与输入框以外的区域时收起弹层（输入框本身不收起，方便继续输入）。 */
-document.addEventListener('mousedown', event => {
-  if (!chatPop) return;
-  const hit = event.target.closest ? event.target : null;
-  if (hit && (hit.closest('#chat-pop') || hit.closest('[data-action="chat-pop"]') || hit.id === 'chat-input')) return;
-  chatPop = '';
-  renderChatPop();
-  const input = $('#chat-input');
-  if (input && hit && hit.closest('.chat-layout')) input.focus();
 });
 /* 切换模型/智能体或发送后，弹层里的搜索框会先被 focus；输入框失去焦点并不影响草稿。 */
 document.addEventListener('click',event=>{
@@ -5449,18 +4403,6 @@ document.addEventListener('submit',e=>{
 });
 document.addEventListener('input',event=>{
   const el=event.target;
-  if (el.id==='chat-input') {
-    chatDraft.text = el.value;
-    growComposer(el);
-    detectChatSuggest(el);
-    return;
-  }
-  if (el.id==='chat-pop-query') {
-    chatPopQuery = el.value;
-    const list = $('#chat-pop-list');
-    if (list) list.innerHTML = chatPopModels();
-    return;
-  }
   if (el.id==='search') {
     // The Vue project list owns its own search box (v-model → store); only the legacy pages read it here.
     if (el.dataset.vue) return;
@@ -5551,12 +4493,6 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',e=>{
   if (e.target.id === 'update-automatic') return saveUpdatePreference(e.target);
-  if (e.target.id==='chat-image-input' && e.target.files && e.target.files.length) {
-    const files = [...e.target.files];
-    e.target.value = '';
-    guarded(() => addChatImages(files));
-    return;
-  }
   if (e.target.id==='files' && e.target.files.length) {
     const files=[...e.target.files];
     e.target.value='';

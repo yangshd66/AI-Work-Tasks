@@ -29,8 +29,8 @@ ai_work_tasks/
   application/                   用例协调、权限、连接上下文及数据契约
   integrations/
     zentao_tasks.py              禅道协议适配
-    agent_runtime/               CLI 事件、命令、app-server 协议
-    workspace_chat.py            暂保留会话持久化、账号、登录和调度
+    agent_runtime/               CLI 事件、命令、app-server 协议与会话池
+    workspace_chat.py            会话持久化、SSE 事件流、账号、登录和调度
   core/                          本机配置、既有基础存储与项目配置
   tasks/                         既有工时、任务与审核流程
   workbench/workspace.py          既有工作台 API 兼容门面
@@ -46,8 +46,10 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 ## 第一批落地
 
 - 新前端工程已接入旧工作台：类型契约、统一 API 客户端、基础组件（按钮 / 图标 / 加载态）与「工作归类」功能的 selectors / store 已就位，构建产物 `aiw-frontend.js` 随旧壳层加载并经桌面自检验证。原试点页「禅道工作」已移除，其归类能力改为通过 `project-sync` 整合进项目树（产品 → 主项目，项目 / 执行 → 节点），不再单独展示；旧壳层继续负责导航与渲染，后续页面按功能逐个迁入 Vue。
+- **会话页已整体迁入 Vue**（`frontend/src/features/chat/`：`types` / `api` / `markdown` / `highlight` / `selectors`（纯函数，vitest）/ `store`（Pinia）/ `components/`（ChatPage、ChatSidebar、ChatHeader、ChatMessages、ChatMessage、ChatToolSteps、ChatUsage、ChatComposer、ChatModelPicker、CodeBlock、MarkdownBody）/ `mount.ts`）。旧壳层通过 `legacyBridge.mountChat(el, icons, runtime, openKey)` 挂到 `#chat-vue`，页面函数只负责 `unmountChat()` / `showSessions()` 和少量 `data-action` 桥接（`chat-new`、`chat-context-save`、`chat-task-new`、`chat-open-task`、`agent-login-*`）；原 `workspace.js` 中约 980 行会话实现已删除。接入约定与项目列表一致：`navigate()` / `shell()` 重建 DOM 前先卸载，bundle 缺失时才回退旧 markup。
+- **会话事件流**：回合进行中，后端把 job 事件写入带绝对游标的环形队列（丢弃时记录 `_events_dropped`），`GET /api/workspace/chat-events?token=&id=&cursor=` 以 SSE 推送（`id:` 行携带游标，支持 `Last-Event-ID` 续传）；同一动作的 POST 形式返回 `events + cursor`，供不支持流式或 SSE 失败的场景轮询。前端 `api.openChatStream` 用 `fetch` + `ReadableStream` 自行解析 SSE（多行 data、注释、CRLF），连续失败两次后 `fallbackPoll` 降级为 POST 轮询并显示「轮询」状态；事件先入队，再由 `requestAnimationFrame` 一次性 `applyEvent` 到 pending 消息，历史消息行 keyed 且不重渲染。Markdown 渲染为自写解析器输出 AST 后由 Vue 模板递归渲染，不使用 `innerHTML`；代码高亮为自写正则 tokenizer，无第三方运行时依赖，满足离线与 CSP。
 - 工作归类拆成纯领域规则与应用用例：`domain/work_index.py` 负责归组与「镜像到项目树」的合并规则（按远端编号去重、不改写本地配置），`application/work_index.py` 负责只读读取与身份校验，`workbench/workspace.py` 的 `project-sync` 在锁内落盘。业务归属逻辑不与网络请求混写。
-- CLI 协议事件与命令构造独立为无副作用模块；Codex 会话默认走 **常驻 `codex app-server`**（`agent_runtime/session.py`）：按「CLI 真实登录身份 + 本地账号 + 工作目录」隔离常驻进程，同一键复用初始化与 thread（`thread/start` / `thread/resume`），`item/agentMessage/delta` 逐字输出，`turn/completed` 的 completed / interrupted / failed 分别对应完成、停止、失败；`turn/interrupt` 取消，进程中断时报错而不重跑。**只有 `turn/start` 之前的失败才回退到一次性的 `codex exec`**，同一提示词不会执行两次。服务器发起的审批 / 提问一律拒绝，不自动放行；权限与 CLI 路径一致（`workspace-write` 沙箱、`on-request` 审批）。消息记录 `runtime`、`timing`（启动 / 首字 / 回合耗时）和 `fallback` 原因。`APP_SERVER_ENABLED=False` 可整体回到 CLI。协议、复用、隔离、取消、断线和回退均有模拟服务测试，不消耗模型额度。
+- CLI 协议事件与命令构造独立为无副作用模块；Codex 会话默认走 **常驻 `codex app-server`**（`agent_runtime/session.py`）：按「CLI 真实登录身份 + 本地账号 + 工作目录」隔离常驻进程，同一键复用初始化与 thread（`thread/start` / `thread/resume`），`item/agentMessage/delta` 逐字输出，`turn/completed` 的 completed / interrupted / failed 分别对应完成、停止、失败；`turn/interrupt` 取消，进程中断时报错而不重跑。**同一常驻进程上的多个会话按 threadId / turnId 订阅各自的事件**（`AppServerClient.subscribe(predicate)` inbox 分发），一个会话的回合不会把 delta 写进另一个会话。**只有 `turn/start` 之前的失败才回退到一次性的 `codex exec`**，回退时沿用原始消息，同一提示词不会执行两次。服务器发起的审批 / 提问一律拒绝，不自动放行；权限与 CLI 路径一致（`workspace-write` 沙箱、`on-request` 审批）。消息记录 `runtime`、`timing`（启动 / 首字 / 回合耗时；`startup_ms` 仅在真正测得时记录）和 `fallback` 原因。`APP_SERVER_ENABLED=False` 可整体回到 CLI。协议、复用、隔离、取消、断线和回退均有模拟服务测试，并以 PATH 注入的模拟 `codex` 对真实后端做过端到端验证（流式、停止、并发、SSE → 轮询降级、回退），不消耗模型额度。
 - 账号：「设为当前」对 Codex / Claude Code / Cursor 只是记录偏好，工具仍以本机登录身份回答。`accounts-state` 返回每行的 `identity`（工具当前登录身份）与 `identity_match`；仅当该行就是当前登录账号时允许切换，否则明确提示先「重新登录」。应用启动后（`TaskServer` 与页面初始化各触发一次，进程内去重）后台读取已登录工具的额度，不依赖进入设置页。
 - Python 源码模式在尚未构建前端时可使用旧页面；桌面打包必须先通过 TS 类型检查、前端测试和构建，包内必须包含 Vue 资源及第三方许可。构建使用现有兼容 Node，不改变用户全局安装。
 

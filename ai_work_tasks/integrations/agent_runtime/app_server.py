@@ -1,9 +1,14 @@
-"""Persistent Codex app-server transport (protocol foundation, not yet the default).
+"""Persistent Codex app-server transport.
 
 Owns only the child process, JSON line framing, request correlation and inbound
 events. No model call is made by construction or initialization. Incoming
-server requests (including approvals) are queued, never auto-approved. The
-future session controller owns authentication isolation, policy and persistence.
+server requests (including approvals) are queued, never auto-approved.
+
+Event routing: one resident process may serve several threads at once (several
+AI Work sessions on the same identity + workspace share it). Notifications are
+therefore fanned out to every subscriber that matches the frame's thread/turn
+(``subscribe``), and only frames nobody claimed fall into the legacy ``events``
+queue. A late delta from thread A can never land in thread B's turn.
 """
 import json
 import os
@@ -27,6 +32,7 @@ class AppServerClient:
         self._pending = {}
         self._next_id = 0
         self._error: Optional[AppServerError] = None
+        self._subscribers = []  # list of (predicate, queue)
         self.events = queue.Queue(maxsize=MAX_PENDING_EVENTS)
         self.proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -37,13 +43,49 @@ class AppServerClient:
         self._reader.start()
         self._stderr.start()
 
+    # ------------------------------------------------------------------ events
+    def subscribe(self, predicate):
+        """Register ``predicate(message) -> bool``; matching notifications are delivered to the
+        returned queue instead of the shared ``events`` queue. Returns an unsubscribe callable."""
+        inbox = queue.Queue(maxsize=MAX_PENDING_EVENTS)
+        entry = (predicate, inbox)
+        with self._lock:
+            self._subscribers.append(entry)
+            error = self._error
+        if error is not None:
+            inbox.put_nowait(error)
+        return inbox, lambda: self._unsubscribe(entry)
+
+    def _unsubscribe(self, entry):
+        with self._lock:
+            if entry in self._subscribers:
+                self._subscribers.remove(entry)
+
+    def _fanout(self, message):
+        """Deliver a notification to the first subscriber whose predicate claims it."""
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for predicate, inbox in subscribers:
+            try:
+                matched = predicate(message)
+            except Exception:  # noqa: BLE001 - a broken subscriber must not break the transport
+                matched = False
+            if matched:
+                try:
+                    inbox.put_nowait(message)
+                except queue.Full:
+                    self._fail(AppServerError('智能体事件队列已满，需重新连接。'))
+                return True
+        return False
+
     def _fail(self, error):
         with self._lock:
             if self._error is None:
                 self._error = error
             pending = list(self._pending.values())
             self._pending.clear()
-        for target in pending:
+            subscribers = [inbox for _predicate, inbox in self._subscribers]
+        for target in (*pending, *subscribers):
             try:
                 target.put_nowait(error)
             except queue.Full:
@@ -79,7 +121,8 @@ class AppServerClient:
                 elif isinstance(message.get('method'), str):
                     # Server-initiated requests (id + method) are distinct from
                     # notifications but both require explicit handling upstairs.
-                    self.events.put_nowait(message)
+                    if not self._fanout(message):
+                        self.events.put_nowait(message)
                 else:
                     raise AppServerError('智能体返回了未知协议帧。')
         except queue.Full:
@@ -202,52 +245,174 @@ class AppServerClient:
         self.close()
 
 
+def thread_of(message):
+    params = message.get('params') if isinstance(message.get('params'), dict) else {}
+    return str(params.get('threadId') or ''), params
+
+
+def _item_id(item):
+    return str(item.get('id') or '') if isinstance(item, dict) else ''
+
+
 class AppServerTurnEvents:
-    """Bind stream deltas to exactly one thread/turn before publishing text."""
+    """Bind stream deltas to exactly one thread/turn before publishing text.
+
+    Besides the assistant text this records the tool calls the turn made (``steps``),
+    so the UI can show what ran, in which order and how long each step took.
+    """
     def __init__(self, thread_id, turn_id):
         self.thread_id = thread_id
         self.turn_id = turn_id
         self.items = {}
         self.terminal = ''
         self.error = ''
+        self.usage = {}
+        self.steps = []           # [{id, kind, title, status, started, ended, output}]
+        self._step_index = {}     # item id -> step
+        self.changed = False      # a delta/step/usage arrived since the last reset
 
     @property
     def text(self):
         return '\n\n'.join(value for value in self.items.values() if value).strip()
 
+    def matches(self, event):
+        """Whether this frame belongs to the bound thread (and turn, when known)."""
+        if 'id' in event:
+            return False
+        thread_id, params = thread_of(event)
+        if not thread_id or thread_id != self.thread_id:
+            return False
+        turn_id = str(params.get('turnId') or '')
+        if turn_id:
+            return bool(self.turn_id) and turn_id == self.turn_id
+        turn = params.get('turn')
+        if isinstance(turn, dict) and turn.get('id'):
+            return bool(self.turn_id) and str(turn['id']) == self.turn_id
+        # Thread-level frames (tokenUsage, name/updatedAt) have no turn id: they are
+        # offered to the subscriber, which decides whether they are relevant.
+        return True
+
     def apply(self, event):
-        if self.terminal or 'id' in event:
+        self.changed = False
+        if self.terminal:
+            return False
+        thread_id, params = thread_of(event)
+        if thread_id != self.thread_id:
             return False
         method = event.get('method')
-        params = event.get('params')
-        if not isinstance(params, dict) or params.get('threadId') != self.thread_id:
-            return False
+        turn_id = str(params.get('turnId') or '')
         if method == 'turn/completed':
             turn = params.get('turn') or {}
-            if not isinstance(turn, dict) or turn.get('id') != self.turn_id:
+            if not isinstance(turn, dict) or str(turn.get('id') or '') != self.turn_id:
                 return False
             status = turn.get('status')
             if status not in ('completed', 'interrupted', 'failed'):
                 return False
-            # Reconcile final snapshots without appending duplicate deltas.
             for item in turn.get('items') or []:
-                if isinstance(item, dict) and item.get('type') == 'agentMessage' and isinstance(item.get('text'), str):
+                if not isinstance(item, dict):
+                    continue
+                if item.get('type') == 'agentMessage' and isinstance(item.get('text'), str):
                     self.items[str(item['id'])] = item['text']
+                self._reconcile_step(item)
+            for step in self.steps:
+                if step['status'] == 'running':
+                    step['status'] = 'failed' if status == 'failed' else 'done'
             self.terminal = {'completed': 'finished', 'interrupted': 'stopped', 'failed': 'error'}[status]
             if self.terminal == 'error':
                 self.error = '智能体回合执行失败。'
+                err = turn.get('error')
+                if isinstance(err, dict) and err.get('message'):
+                    self.error = str(err['message'])[:2000]
+            self.changed = True
             return True
-        if params.get('turnId') != self.turn_id:
+        if turn_id and turn_id != self.turn_id:
             return False
         if method == 'item/agentMessage/delta':
             item = params.get('itemId')
             delta = params.get('delta')
             if isinstance(item, str) and isinstance(delta, str):
                 self.items[item] = self.items.get(item, '') + delta
+                self.changed = True
+                return True
+        elif method == 'item/started':
+            item = params.get('item') or {}
+            if isinstance(item, dict) and item.get('type') != 'agentMessage':
+                self._reconcile_step(item, status='running')
                 return True
         elif method == 'item/completed':
             item = params.get('item') or {}
-            if isinstance(item, dict) and item.get('type') == 'agentMessage' and isinstance(item.get('text'), str):
-                self.items[str(item['id'])] = item['text']
+            if not isinstance(item, dict):
+                return False
+            if item.get('type') == 'agentMessage':
+                if isinstance(item.get('text'), str):
+                    self.items[str(item['id'])] = item['text']
+                    self.changed = True
+                    return True
+                return False
+            self._reconcile_step(item, status='done')
+            return True
+        elif method == 'thread/tokenUsage/updated':
+            usage = params.get('tokenUsage')
+            if isinstance(usage, dict):
+                self.usage = usage
+                self.changed = True
                 return True
         return False
+
+    def _reconcile_step(self, item, status='done'):
+        """Create or update the step for a commandExecution / fileChange / mcpToolCall / reasoning item."""
+        if not isinstance(item, dict) or not item.get('type') or item.get('type') == 'agentMessage':
+            return
+        ident = _item_id(item) or f'{item.get("type")}-{len(self.steps)}'
+        step = self._step_index.get(ident)
+        if step is None:
+            step = dict(id=ident, kind=str(item.get('type')), title='', status=status, output='')
+            self.steps.append(step)
+            self._step_index[ident] = step
+            self.changed = True
+        else:
+            step['status'] = status
+        step['title'] = self._step_title(item)
+        for key in ('command', 'aggregatedOutput', 'output', 'text', 'changes'):
+            if item.get(key):
+                value = item[key]
+                if isinstance(value, str):
+                    step['output'] = value[-4000:]
+                elif isinstance(value, (list, dict)):
+                    step['output'] = json.dumps(value, ensure_ascii=False)[:4000]
+        exit_code = item.get('exitCode')
+        if exit_code is not None:
+            step['exit_code'] = exit_code
+        if isinstance(item.get('durationMs'), (int, float)):
+            step['duration_ms'] = int(item['durationMs'])
+
+    @staticmethod
+    def _step_title(item):
+        kind = str(item.get('type') or '')
+        if kind == 'commandExecution':
+            cmd = item.get('command')
+            if isinstance(cmd, str) and cmd.strip():
+                return cmd.strip().splitlines()[0][:160]
+            return '执行命令'
+        if kind == 'fileChange':
+            changes = item.get('changes')
+            if isinstance(changes, dict) and changes:
+                return '修改 ' + '、'.join(list(changes.keys())[:3]) + ('…' if len(changes) > 3 else '')
+            if isinstance(changes, list) and changes:
+                names = [str(c.get('path') or c.get('name') or '') for c in changes if isinstance(c, dict)]
+                return '修改 ' + '、'.join(n for n in names[:3] if n)
+            return '修改文件'
+        if kind == 'mcpToolCall':
+            return f"{item.get('server') or 'MCP'} · {item.get('tool') or '工具'}"
+        if kind == 'reasoning':
+            text = item.get('text') or item.get('summary')
+            if isinstance(text, str) and text.strip():
+                return text.strip().splitlines()[0][:120]
+            if isinstance(text, list):
+                return '思考中'
+            return '思考'
+        if kind == 'webSearch':
+            return f"搜索 {item.get('query') or ''}".strip()
+        if kind == 'imageView':
+            return '查看图片'
+        return kind
