@@ -119,9 +119,21 @@ macOS 定时提醒可调用 `python -m desktop.launch --confirm-daily`，或给�
 
 构建结果在 `desktop/dist/`。macOS 首次构建为每个产品建立一个正式 `.app` 入口，随后构建仅发布本机更新 ZIP、版本清单和 DMG（`AI-Work-Tasks-macOS.dmg` / `AI-Work-Manage-macOS.dmg`），不会覆盖正在运行的应用或增加重复图标。`--publish-only` 仅生成更新包和 DMG，不建立额外应用入口。Windows 生成解压运行的 ZIP。
 
-**macOS 一键更新（GitHub Release 渠道 + 本机回退）**：进入「设置 → 关于 → 软件更新」，点击「检查更新」。应用优先查询 GitHub Release（`yangshd66/AI-Work-Tasks`）的最新版本，发现新构建后自动下载到数据目录并校验；GitHub 不可达时回退到应用同级的本机 `.updates/` 目录。安装程序校验产品、架构、构建时间、SHA-256 与应用签名；有正在运行的会话、研发任务、登录过程、其他同一应用实例或未结束的本地写入时拒绝更新。通过后保留旧版 ZIP 备份，自动安全关闭工作台、替换原位置并重新启动，原数据目录和系统凭据不变。安装替换失败会尝试恢复旧版；若启动验证超时，会提示状态不确定并保留备份。首次从不含更新功能的旧版本升级仍需安装一次新版。
+### macOS 安装与一键更新
 
-发布新版本：在已登录 GitHub CLI（`gh auth login`）的机器上运行 `python desktop/build.py --publish-github`（可加 `--app tasks` 只发员工端，`--notes "…"` 写更新说明）。脚本为每个产品创建 `v<版本>-<产品>-<build_id>` 标签的 Release，并上传更新 ZIP 与 `AI-Work-<产品>-latest.json` 清单；已存在的同名 Release 不会被覆盖。当前构建为 ad-hoc 签名，客户端只能校验应用标识一致，不能替代开发者签名与公证；面向其他用户正式分发前需要 Developer ID 签名、公证和签名的更新清单。
+首次安装请从 [最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 下载对应的 DMG，员工端选 AI Work Tasks，管理端选 AI Work Manage。把应用拖到可写的应用程序目录，保留原名，再从该目录打开。当前发布面向 Apple 芯片 Mac，未配置 Developer ID 签名和公证时，macOS 可能拦截首次启动。旧版不支持匿名更新时，先手动安装一次新版。
+
+启动时默认在后台检查更新。点击底部「软件有新版」或进入「设置 → 关于」，可关闭自动检查、手动检查、查看更新说明和大小。检查只读取公开签名清单，无需 GitHub 账号、Git 或 gh。点击「一键更新」后下载 ZIP，验证后备份、替换、重启，保留数据目录及系统凭据。请先保存编辑并结束运行中的任务、会话、登录和其他同一应用实例。
+
+网络失败会明确提示，并尝试同级本机 `.updates/`，签名或包校验失败则停止。替换失败会尝试恢复旧版，启动确认超时会保留旧版 ZIP，可在数据目录 `.updates/backups/` 找到。Windows 和网页版暂不支持一键安装。
+
+### 发布新版本（维护者）
+
+1. 在发布 Mac 上准备桌面构建环境、已登录的 GitHub CLI 和与客户端内置公钥匹配的发布私钥 `~/.config/ai-work/release-signing.pem`（权限 600）。私钥应加密备份，不能提交仓库、打包或分享。丢失后无法为已安装客户端签发新更新。
+2. 检查并提交代码，推送到 GitHub，保持工作区干净。双击根目录的 [一键发布.command](一键发布.command)，输入高于上次的三段式版本号（回车默认递增末位）和公开更新说明。脚本不会替你提交或推送工作区文件。
+3. 脚本自动执行测试、打包、自测、签署更新清单，并将两个 DMG、两个 ZIP 和两份清单发布到指向当前提交的同一个正式 Release。成功后分享上方最新正式版链接。请保留历史标签及其附件，避免手动把缺少更新清单的 Release 设为 Latest。
+
+命令行发布可用 `.venv/bin/python desktop/build.py --publish-github --publish-only --notes "本次改动"`，可加 `--version 1.2.2` 指定版本。加 `--app tasks` 或 `--app manage` 单发时，另一产品沿用上一次的签名清单和原标签下的 ZIP。清单签名独立于 Apple 签名。正式分发可同时设置 `AI_WORK_DEVELOPER_ID`（Developer ID Application 身份）和 `AI_WORK_NOTARY_PROFILE`（notarytool 钥匙串配置名称），构建时签名并公证应用和 DMG。
 
 当前构建脚本用于本地试用，没有配置开发者签名或 Apple 公证。回归测试使用模拟禅道、模拟 CLI 和临时文件。
 

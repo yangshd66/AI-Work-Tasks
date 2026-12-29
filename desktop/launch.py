@@ -170,6 +170,10 @@ def run(root, test=False, daily=False, update_ticket=''):
                 # Let the browser receive the install acknowledgment first.
                 threading.Timer(.8, window.destroy).start()
 
+            if not daily and not test:
+                server.update_summary = updater.summary
+                server.update_preference = updater.set_automatic
+                server.update_progress = lambda: updater.progress
             server.update_state = updater.state
             server.update_install = install_update
             server.update_shutdown = close_after_response

@@ -832,7 +832,7 @@ function statusbar() {
   const monthTip = [`本月工时占 8h × 当月已过工作日的比例`, `已记录 ${fmtHours(usage.month)}h · ${monthPct}%`, '点击查看今日工时'].join('|');
   return `<footer class="statusbar" role="status" aria-label="状态栏">
     <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" data-tip="${h(updates ? `发现 ${updates} 项外部智能体更新 · 点击打开外部智能体设置` : '外部智能体均为最新 · 点击打开外部智能体设置')}">${art('mark')}<span>${updates ? `智能体 ${updates} 项更新` : '智能体'}</span></button>
-    <button type="button" id="app-update-indicator" class="sb-item" data-action="nav" data-id="settings" data-section="about" data-tip="检查 AI Work 软件更新">${icon('arrow-up')} ${(appUpdate || state.app_update)?.available ? '软件有新版' : '软件更新'}</button>
+    <button type="button" id="app-update-indicator" class="sb-item" data-action="nav" data-id="settings" data-section="about" data-tip="检查 AI Work 软件更新">${updateIndicator()}</button>
     <span class="sb-sep" aria-hidden="true"></span>
     <div class="sb-items">
       <button type="button" class="sb-item" data-action="day-open" data-id="${h(state.today)}" data-tip="${h(`今日已记 ${fmtHours(usage.today)}h · 点击打开今日工时`)}"><i class="sb-dot"></i>今日 <b>${h(fmtHours(usage.today))}h</b></button>
@@ -4011,12 +4011,15 @@ function aboutSection() {
     <section class="settings-subsection"><div class="settings-card">
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">软件更新</div>
         <p class="settings-row-description">当前版本：${h(detail(current))}</p>
-        ${update.available ? `<p class="settings-row-description">新版本：${h(detail(latest))}</p>` : ''}
-        <p class="settings-row-description">${h(appUpdateInstalling ? '正在验证并准备重启，请稍候…' : appUpdateChecking ? '正在检查 GitHub 发布与本地更新…' : update.message || '检查 GitHub 发布与本地构建。')}</p>
+        ${update.available ? `<p class="settings-row-description">新版本：${h(detail(latest))} · ${(latest.size/1048576).toFixed(1)} MB</p>
+          ${latest.notes ? `<p class="settings-row-description update-notes">${h(latest.notes)}</p>` : ''}` : ''}
+        <p class="settings-row-description" role="status" id="update-status">${h(appUpdateInstalling ? '正在核对版本…' : appUpdateChecking ? '正在检查更新…' : update.message)}</p>
+        ${appUpdateInstalling ? '<progress id="update-progress" aria-label="下载进度" hidden></progress>' : ''}
         ${update.last_result?.message ? `<p class="settings-row-description">上次更新：${h(update.last_result.message)}</p>` : ''}
-        <p class="settings-row-description">优先从 GitHub Release 检查新版本并自动下载；更新包经校验后自动安装、重启，保留个人数据。若 AI 会话或工时窗口仍在运行，会等待你完成后再安装。</p></div>
-        <div class="actions">${button('app-update-check','检查更新','sync','quiet',appUpdateChecking || appUpdateInstalling ? 'disabled' : '')}
-        ${update.available ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div></div>
+        ${update.enabled ? `<p class="settings-row-description">更新时会自动备份并重启，保留个人数据。请先结束正在运行的任务和会话。</p>
+          <label class="update-pref"><input type="checkbox" id="update-automatic" ${update.automatic ? 'checked' : ''} ${appUpdateChecking || appUpdateInstalling ? 'disabled' : ''}>启动时自动检查更新</label>` : ''}</div>
+        ${update.enabled ? `<div class="actions">${button('app-update-check','检查更新','sync','quiet',appUpdateChecking || appUpdateInstalling ? 'disabled' : '')}
+        ${update.available ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div>` : ''}</div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">产品</div>
         <p class="settings-row-description">${h(PRODUCT_NAME[state.app] || 'AI Work')} · ${state.app === 'manage' ? '管理端' : '工作台'}</p></div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">当前角色</div>
@@ -4027,6 +4030,39 @@ function aboutSection() {
         <p class="settings-row-description">任务记录保存在本机数据目录；禅道密码与 GitLab Token 保存在系统凭据库。</p></div></div>
     </div></section>`;
 }
+function updateIndicator() {
+  return icon('arrow-up') + ((appUpdate || state.app_update)?.available
+    ? '<i class="dot" aria-hidden="true"></i>软件有新版' : '软件更新');
+}
+
+async function showUpdateProgress() {
+  const progress = await request(workURL + 'app-update-progress');
+  const label = $('#update-status'), bar = $('#update-progress');
+  if (!appUpdateInstalling || !label || !bar) return;
+  bar.hidden = progress.phase !== 'download';
+  if (!bar.hidden) {
+    bar.max = progress.size;
+    bar.value = progress.received;
+    label.textContent = '正在下载更新 ' + Math.floor(100 * bar.value / bar.max) + '%';
+  } else if (progress.phase === 'verify') {
+    label.textContent = '正在校验并备份，完成后将自动重启…';
+  }
+}
+
+async function saveUpdatePreference(input) {
+  input.disabled = true;
+  try {
+    const result = await post('app-update-preference', {automatic:input.checked});
+    state.app_update.automatic = result.automatic;
+    if (appUpdate) appUpdate.automatic = result.automatic;
+  } catch (error) {
+    input.checked = !input.checked;
+    notice(error.message, true);
+  } finally {
+    input.disabled = false;
+  }
+}
+
 async function checkAppUpdate() {
   if (appUpdateChecking || appUpdateInstalling) return;
   appUpdateChecking = true;
@@ -4035,7 +4071,7 @@ async function checkAppUpdate() {
     appUpdate = await post('app-update-state');
     if (state) state.app_update = appUpdate;
     const indicator = $('#app-update-indicator');
-    if (indicator) indicator.innerHTML = icon('arrow-up') + (appUpdate.available ? ' 软件有新版' : ' 软件更新');
+    if (indicator) indicator.innerHTML = updateIndicator();
   } catch (error) {
     notice(error.message || '检查更新失败。', true);
   } finally {
@@ -4046,12 +4082,13 @@ async function checkAppUpdate() {
 async function installAppUpdate() {
   const update = appUpdate || state.app_update;
   if (appUpdateInstalling || !update?.available) return;
-  if (dirty || modalDirty || busy || syncing) {
+  if (dirty || modalDirty || syncing) {
     notice('请先保存未完成的编辑，或等待正在运行的操作结束。', true);
     return;
   }
   appUpdateInstalling = true;
   renderSettingsBody();
+  const timer = setInterval(() => showUpdateProgress().catch(() => {}), 350);
   try {
     const result = await post('app-update-install', {build_id: update.latest.build_id});
     notice(result.message || '正在自动重启并更新。');
@@ -4059,6 +4096,8 @@ async function installAppUpdate() {
     appUpdateInstalling = false;
     notice(error.message || '更新失败，旧版本保持不变。', true);
     if (page === 'settings' && settingsSection === 'about') renderSettingsBody();
+  } finally {
+    clearInterval(timer);
   }
 }
 function settingsBody() {
@@ -4124,7 +4163,6 @@ function showSettings() {
   if (settingsSection === 'workspace') pending = {};
   $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
     <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
-  if (settingsSection === 'about' && !appUpdateChecking && !appUpdateInstalling) checkAppUpdate();
   if (settingsSection === 'agents' && !agentsState) loadAgents();
   if (settingsSection === 'accounts' && !accountsState) loadAccounts();
   if (settingsSection === 'skills' || settingsSection === 'workspace') {
@@ -5437,6 +5475,7 @@ document.addEventListener('input',event=>{
   if (el.classList.contains('res-value')) $('.open-link',el.parentElement).innerHTML=external(el.value.trim(),'打开');
 });
 document.addEventListener('change',e=>{
+  if (e.target.id === 'update-automatic') return saveUpdatePreference(e.target);
   if (e.target.id==='chat-image-input' && e.target.files && e.target.files.length) {
     const files = [...e.target.files];
     e.target.value = '';
@@ -5511,6 +5550,7 @@ async function initialize() {
       const target = state.tasks.find(t => t.key === rest[0]);
       if (target) { await openTask(target.key); if (rest[1] === 'config') openTaskDrawer('config'); }
     }
+    if (state.app_update?.enabled && state.app_update.automatic) void checkAppUpdate();
     if (state.runs.length) await updateRuns();
   } catch(error) {
     app.innerHTML=blank('暂时无法打开工作台',error.message,button('retry','重新读取','sync'),'dev');

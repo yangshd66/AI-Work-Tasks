@@ -17,7 +17,8 @@ import re
 import plistlib
 # Support both `python desktop/build.py` and `python -m desktop.build`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle, publish_github
+from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle
+from desktop.release import choose_version, preflight, publish_github, version_tuple
 
 PRODUCTS = {
     'tasks': dict(app='AI Work Tasks', slug='AI-Work-Tasks', bundle='com.aiwork.tasks',
@@ -73,10 +74,21 @@ def build_frontend():
         raise SystemExit('没有生成 Vue 前端资源。')
 
 
-def build(output, product='tasks', publish_only=False):
+def notarize(artifact, profile, archive=None):
+    subprocess.run(['xcrun', 'notarytool', 'submit', str(archive or artifact),
+                    '--keychain-profile', profile, '--wait'], check=True)
+    subprocess.run(['xcrun', 'stapler', 'staple', str(artifact)], check=True)
+    subprocess.run(['xcrun', 'stapler', 'validate', str(artifact)], check=True)
+
+
+def build(output, product='tasks', publish_only=False, version=None, smoke=False):
     spec = PRODUCTS[product]
     name = spec['app']
     mac = sys.platform == 'darwin'
+    identity = os.environ.get('AI_WORK_DEVELOPER_ID')
+    profile = os.environ.get('AI_WORK_NOTARY_PROFILE')
+    if mac and bool(identity) != bool(profile):
+        raise SystemExit('请同时配置 AI_WORK_DEVELOPER_ID 和 AI_WORK_NOTARY_PROFILE。')
     if not mac and sys.platform != 'win32':
         raise SystemExit('在 macOS 或 Windows 上本地构建。')
     output.mkdir(parents=True, exist_ok=True)
@@ -111,6 +123,8 @@ def build(output, product='tasks', publish_only=False):
                 relative = lib_asset.relative_to(web).parent
                 args += ['--add-data', str(lib_asset) + os.pathsep + os.path.join('ai_work_tasks', 'web', *relative.parts)]
         if mac:
+            if identity:
+                args += ['--codesign-identity', identity]
             args += ['--osx-bundle-identifier', spec['bundle'], '--hidden-import', 'webview.platforms.cocoa']
         else:
             args += ['--hidden-import', 'webview.platforms.edgechromium', '--hidden-import', 'webview.platforms.winforms']
@@ -125,7 +139,7 @@ def build(output, product='tasks', publish_only=False):
             dirty = bool(git_value('status', '--porcelain', '--untracked-files=no'))
             branch = git_value('branch', '--show-current')
             match = re.match(r'^(\d+\.\d+)(?:/|$)', branch)
-            version = (match.group(1) + '.0') if match else '1.2.0'
+            version = version or ((match.group(1) + '.0') if match else '1.2.0')
             info = create_build_info(product, revision, dirty, version)
             atomic_json(app / 'Contents/Resources/ai-work-build.json', info)
             plist_path = app / 'Contents/Info.plist'
@@ -134,14 +148,23 @@ def build(output, product='tasks', publish_only=False):
             plist['CFBundleShortVersionString'] = version
             with plist_path.open('wb') as stream:
                 plistlib.dump(plist, stream)
-            # Ad-hoc signatures default to a designated requirement pinned to the binary's cdhash,
-            # which changes on every rebuild — macOS Keychain then treats the rebuilt app as a
-            # stranger and asks for the keychain password again. Pin the requirement to the bundle
-            # identifier instead so an app rebuilt in place keeps its Keychain authorisation.
-            subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', spec['bundle'],
-                            '--requirements', f'=designated => identifier "{spec["bundle"]}"',
-                            str(app)], check=True)
+            if identity:
+                subprocess.run(['codesign', '--force', '--sign', identity, '--options', 'runtime',
+                                '--timestamp', str(app)], check=True)
+                archive = temp / 'notary.zip'
+                subprocess.run(['ditto', '-c', '-k', '--keepParent', str(app), str(archive)], check=True)
+                notarize(app, profile, archive)
+            else:
+                # Ad-hoc signatures default to a designated requirement pinned to the binary's cdhash,
+                # which changes on every rebuild — macOS Keychain then treats the rebuilt app as a
+                # stranger and asks for the keychain password again. Pin the requirement to the bundle
+                # identifier instead so an app rebuilt in place keeps its Keychain authorisation.
+                subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', spec['bundle'],
+                                '--requirements', f'=designated => identifier "{spec["bundle"]}"',
+                                str(app)], check=True)
             checked_bundle(app, product, info)
+            if smoke:
+                subprocess.run([str(app / 'Contents/MacOS' / name), '--self-test'], check=True, timeout=110)
             # The local feed is versioned, not a directory full of indexable .app copies.
             publish_bundle(output, app, info)
             canonical = output / (name + '.app')
@@ -157,6 +180,9 @@ def build(output, product='tasks', publish_only=False):
             image = temp / (spec['slug'] + '-macOS.dmg')
             subprocess.run(['hdiutil', 'create', '-ov', '-volname', name, '-srcfolder', str(pack), '-format',
                             'UDZO', str(image)], check=True)
+            if identity:
+                subprocess.run(['codesign', '--sign', identity, '--timestamp', str(image)], check=True)
+                notarize(image, profile)
             final_image = output / image.name
             temporary_image = output / ('.' + image.name + '.building')
             shutil.copy2(image, temporary_image)
@@ -174,12 +200,31 @@ if __name__ == '__main__':
     parser.add_argument('--publish-github', action='store_true',
                         help='macOS 打包后把更新包和清单发布到 GitHub Release（需要已登录 gh）')
     parser.add_argument('--notes', default='', help='GitHub Release 的说明文字')
+    parser.add_argument('--version', help='本次构建版本，如 1.2.1')
+    parser.add_argument('--interactive', action='store_true', help='交互输入版本和更新说明')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
+    products = ('tasks', 'manage') if args.app == 'both' else (args.app,)
+    if args.publish_github:
+        if sys.platform != 'darwin':
+            parser.error('仅 macOS 支持发布更新。')
+        os.chdir(ROOT)
+        revision, previous = preflight()
+        args.version = choose_version(previous, args.version, args.interactive)
+        if args.interactive:
+            args.notes = input('公开更新说明（多条可用顿号分隔）　').strip()
+            if not args.notes:
+                parser.error('请填写本次更新说明。')
+        args.notes = args.notes or f'AI Work {args.version}'
+        if len(args.notes) > 4000:
+            parser.error('更新说明最多 4000 字。')
+        subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], check=True)
+    if args.version:
+        version_tuple(args.version)
     build_frontend()
-    for product in ('tasks', 'manage') if args.app == 'both' else (args.app,):
+    for product in products:
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
-        build(output, product, publish_only=args.publish_only)
-        if args.publish_github and sys.platform == 'darwin':
-            release = publish_github(output, product, args.notes)
-            print(f'已发布 GitHub Release：{release["url"]}', flush=True)
+        build(output, product, args.publish_only, args.version, smoke=args.publish_github)
+    if args.publish_github:
+        url = publish_github(output, products, args.version, args.notes, revision, previous)
+        print(f'发布成功！{url}', flush=True)

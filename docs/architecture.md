@@ -73,4 +73,4 @@ python3 -m unittest discover -s tests -v
 python3 desktop/build.py --app tasks --publish-only
 ```
 
-构建脚本自动执行前端步骤。生成文件不提交 Git，锁文件、源代码和测试必须提交。更新分两个渠道，客户端在「设置 → 关于 → 软件更新」检查时**优先查询 GitHub Release**（`yangshd66/AI-Work-Tasks`，按产品标签前缀 `AI-Work-<产品>-` 区分，互不覆盖），发现新构建即自动下载到数据目录并校验；GitHub 不可达时回退到应用同级的本机 `.updates/`。下载包与本地包走同一套校验（产品、架构、构建时间、SHA-256、codesign），任何校验失败都直接报错而不静默换包。发布用 `python desktop/build.py --publish-github`，需本机已登录 `gh`；已存在的同名 Release 不会被覆盖。
+构建脚本自动执行前端步骤。生成文件不提交 Git，锁文件、源代码和测试必须提交。桌面端启动后按用户偏好异步检查更新，工作区 GET 仅读本机状态。检查通过 GitHub Releases 的 `latest/download/AI-Work-<产品>-latest.json` 匿名读取签名清单，安装时重新检查并从签名指定的固定标签下载 ZIP。下载进度走只读接口，安装期间继续互斥写操作。网络不可达时允许同级本机更新源，清单签名、产品、架构、构建时间、SHA-256 或 codesign 验证失败则终止。发布逻辑单独位于 `desktop/release.py`，发布机使用 gh 和本机私钥。两产品共享一个正式 Release，单产品发布沿用另一产品的签名清单。操作详见 README。

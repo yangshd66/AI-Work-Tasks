@@ -42,6 +42,9 @@ class TaskServer(ThreadingHTTPServer):
         self.updating = False
         self.update_started = False
         self.update_state = lambda: {'enabled': False, 'available': False, 'message': '此运行方式不支持本地软件更新。'}
+        self.update_summary = self.update_state
+        self.update_preference = None
+        self.update_progress = lambda: {}
         self.update_install = None
         self.update_shutdown = None
         super().__init__(('127.0.0.1', port), Handler)
@@ -109,10 +112,12 @@ class Handler(BaseHTTPRequestHandler):
             vendor = workspace.vendor_asset(url.path)
             if vendor:
                 return self.send(200, *vendor)
+            if url.path == '/api/workspace/app-update-progress':
+                return self.send(200, self.server.update_progress())
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
                 return self.send(200, dict(self.server.workspace.state(summary),
-                                           token=self.server.token, app_update=self.server.update_state()))
+                                           token=self.server.token, app_update=self.server.update_summary()))
             if url.path == '/api/workspace/chat-image':
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path, mime = self.server.workspace.chat_image(query.get('sid', ''), query.get('name', ''))
@@ -183,6 +188,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError('请求内容格式错误。')
+            if url.path == '/api/workspace/app-update-preference':
+                if not self.server.update_preference:
+                    raise ValueError('仅 macOS 安装版支持更新设置。')
+                return self.send(200, self.server.update_preference(body.get('automatic')))
             if url.path == '/api/workspace/app-update-state':
                 return self.send(200, self.server.update_state())
             if url.path == '/api/workspace/app-update-install':

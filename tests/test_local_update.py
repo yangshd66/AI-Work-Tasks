@@ -1,5 +1,4 @@
 """Local updater: manifests, safe archives, authorization and update exclusion."""
-from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 import io
 import json
@@ -32,6 +31,9 @@ class LocalUpdateTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.app = self.root / 'AI Work Tasks.app'
         self.old = info('old-build', datetime.now(timezone.utc) - timedelta(hours=1))
+        offline = patch('desktop.local_update.fetch_manifest', side_effect=OSError('offline'))
+        offline.start()
+        self.addCleanup(offline.stop)
         self.new = info('new-build', datetime.now(timezone.utc))
         atomic_json(self.app / INFO, self.old)
         self.feed = feed_dir(self.root, 'tasks')
@@ -131,49 +133,80 @@ class GitHubChannelTests(unittest.TestCase):
                              archive='AI-Work-Tasks-new-build.zip', size=len(self.payload),
                              sha256=__import__('hashlib').sha256(self.payload).hexdigest())
 
-    def _github(self, manifest=None, assets=None, fail_download=False):
-        manifest = manifest or self.manifest
-        assets = assets if assets is not None else [manifest['archive'], 'AI-Work-Tasks-latest.json']
-        release = {'tag_name': 'AI-Work-Tasks-v1.2.0-x', 'draft': False, 'prerelease': False,
-                   'assets': [{'name': n, 'browser_download_url': f'https://github.com/x/y/releases/download/v1/{n}'}
-                              for n in assets]}
-        calls = []
-
-        def fake_release(product, repo=None):
-            calls.append(('release', product))
-            return release
-        def fake_json(url, accept='application/vnd.github+json'):
-            calls.append(('json', url))
-            return manifest
-        def fake_download(url, target, limit=512 * 1024 * 1024):
-            calls.append(('download', url))
-            if fail_download:
-                raise OSError('network down')
-            target.write_bytes(self.payload)
-        return calls, fake_release, fake_json, fake_download
-
-    def test_github_release_is_preferred_and_downloaded(self):
-        calls, fake_release, fake_json, fake_download = self._github()
-        with patch('desktop.local_update.fetch_release', fake_release), \
-             patch('desktop.local_update.github_json', fake_json), \
-             patch('desktop.local_update.github_download', fake_download):
+    def test_anonymous_check_without_gh_or_credentials_never_downloads_zip(self):
+        import os
+        from desktop.local_update import RELEASES
+        manifest = dict(self.manifest, tag='v1.2.1', notes='发布说明')
+        with patch.dict(os.environ, {'GH_TOKEN': 'unused', 'GITHUB_TOKEN': 'unused'}), \
+             patch('subprocess.run', side_effect=AssertionError('unexpected command')), \
+             patch('desktop.local_update.verify_manifest', return_value=manifest), \
+             patch('urllib.request.urlopen', return_value=io.BytesIO(b'{}')) as request:
+            self.assertTrue(self.updater.summary()['automatic'])
+            request.assert_not_called()
             state = self.updater.state()
         self.assertTrue(state['available'])
         self.assertEqual(state['source'], 'github')
-        self.assertEqual(state['latest']['build_id'], 'new-build')
-        self.assertIn(('download', f'https://github.com/x/y/releases/download/v1/{self.manifest["archive"]}'), calls)
-        package = self.updater.remote_dir / self.manifest['archive']
-        self.assertEqual(package.read_bytes(), self.payload)
+        self.assertEqual(state['latest']['notes'], '发布说明')
+        self.assertEqual(request.call_count, 1)
+        req = request.call_args.args[0]
+        self.assertEqual(req.full_url, RELEASES + '/latest/download/AI-Work-Tasks-latest.json')
+        self.assertFalse(req.has_header('Authorization'))
+        self.assertFalse(self.updater.remote_dir.exists())
 
-    def test_hash_mismatch_rejects_github_package(self):
-        bad = dict(self.manifest, sha256='0' * 64)
-        _, fake_release, fake_json, fake_download = self._github(manifest=bad)
-        with patch('desktop.local_update.fetch_release', fake_release), \
-             patch('desktop.local_update.github_json', fake_json), \
-             patch('desktop.local_update.github_download', fake_download):
+    def test_no_network_on_workspace_reads_and_preferences_persist(self):
+        with patch('urllib.request.urlopen', side_effect=AssertionError('unexpected network')):
+            self.updater.set_automatic(False)
+            self.assertFalse(LocalUpdater('tasks', self.root / 'data', self.app).summary()['automatic'])
+            with self.assertRaises(ValueError):
+                self.updater.set_automatic('false')
+
+    def test_changed_or_busy_build_does_not_download(self):
+        with patch('desktop.local_update.fetch_manifest', return_value=self.manifest), \
+             patch('desktop.local_update.github_download') as download:
+            with self.assertRaisesRegex(ValueError, '正在运行'):
+                self.updater.prepare_and_start('new-build', lambda: False)
+            with self.assertRaisesRegex(ValueError, '重新检查'):
+                self.updater.prepare_and_start('another-build', lambda: True)
+            download.assert_not_called()
+
+    def test_install_hash_failure_cleans_partial_and_keeps_old_app(self):
+        manifest = dict(self.manifest, tag='v1.2.1', sha256='0'*64)
+        with patch('desktop.local_update.fetch_manifest', return_value=manifest), \
+             patch('urllib.request.urlopen', return_value=io.BytesIO(self.payload)) as request:
+            with self.assertRaisesRegex(ValueError, '校验失败'):
+                self.updater.prepare_and_start('new-build', lambda: True)
+        self.assertFalse(request.call_args.args[0].has_header('Authorization'))
+        self.assertEqual(list(self.updater.remote_dir.iterdir()), [])
+        self.assertEqual(json.loads((self.app / INFO).read_text()), self.old)
+
+    def test_download_progress_and_anonymous_asset(self):
+        from desktop.local_update import github_download
+        package = self.root / 'ready.zip'
+        progress = []
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(self.payload)):
+            github_download(dict(self.manifest, tag='v1.2.1'), package, lambda *args: progress.append(args))
+        self.assertEqual(package.read_bytes(), self.payload)
+        self.assertEqual(progress[-1], (len(self.payload), len(self.payload)))
+
+    def test_unsigned_manifest_never_falls_back(self):
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'{}')), \
+             patch.object(self.updater, '_local_candidate') as local:
             state = self.updater.state()
         self.assertFalse(state['available'])
-        self.assertIn('校验失败', state['message'])
+        self.assertIn('签名', state['message'])
+        local.assert_not_called()
+
+    def test_rate_limit_is_not_reported_as_up_to_date(self):
+        with patch('urllib.request.urlopen', side_effect=HTTPError('url', 403, '', {}, None)):
+            state = self.updater.state()
+        self.assertTrue(state['failed'])
+        self.assertIn('403', state['message'])
+
+    def test_version_increases(self):
+        from desktop.release import choose_version
+        self.assertEqual(choose_version({'tagName':'v1.2.9'}, None, False), '1.2.10')
+        with self.assertRaises(SystemExit):
+            choose_version({'tagName':'v1.2.9'}, '1.2.8', False)
 
     def test_falls_back_to_local_feed_when_github_unreachable(self):
         local = feed_dir(self.root, 'tasks')
@@ -185,17 +218,11 @@ class GitHubChannelTests(unittest.TestCase):
                                                sha256=sha256(archive)))
         def offline(*args, **kwargs):
             raise OSError('offline')
-        with patch('desktop.local_update.fetch_release', offline):
+        with patch('desktop.local_update.fetch_manifest', offline):
             state = self.updater.state()
         self.assertTrue(state['available'])
         self.assertEqual(state['source'], 'local')
         self.assertEqual(state['latest']['build_id'], 'local-build')
-
-    def test_products_never_shadow_each_other(self):
-        """Each product lists its own tag prefix; a Manage release must not look like a Tasks one."""
-        from desktop.local_update import release_prefix
-        self.assertTrue(release_prefix('tasks').startswith('AI-Work-Tasks-'))
-        self.assertNotEqual(release_prefix('tasks'), release_prefix('manage'))
 
     def test_only_github_hosts_are_allowed(self):
         for bad in ('http://github.com/x', 'https://evil.example.com/x', 'https://github.com.evil.com/x',
