@@ -14,6 +14,8 @@ import webview
 from ai_work_tasks.__main__ import TaskServer, reset_role
 from ai_work_tasks.runtime import APPS, APP_ENV, app_name, now
 from ai_work_tasks.core.project_settings import read_workspace
+from ai_work_tasks.integrations import workspace_chat
+from desktop.local_update import LocalUpdater, TICKET_RE
 
 # A frozen bundle is one product: the build wrote it into app.env next to the bundled script.
 # It wins over anything in the environment, so launching AI Work Manage never comes up as Tasks.
@@ -102,7 +104,7 @@ end try
         raise SystemExit('30 秒内未检测到 AI Work 工时页面加载完成，请检查客户端。')
 
 
-def run(root, test=False, daily=False):
+def run(root, test=False, daily=False, update_ticket=''):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     app = app_name()
     title = 'AI Work Manage' if app == 'manage' else 'AI Work Tasks'
@@ -142,17 +144,51 @@ def run(root, test=False, daily=False):
                     picker.release()
 
             server.choose_directory = choose_directory
+            updater = LocalUpdater(app, root)
+
+            def update_idle():
+                if workspace_chat.busy_for_update() or any(
+                        job.get('state') == 'running' for job in server.workspace.runs.state(summary=True)):
+                    return False
+                # The daily window is a separate instance which can also use this
+                # bundle. Never replace a binary used by another live instance.
+                exe = str(Path(sys.executable))
+                rows = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True,
+                                      text=True, timeout=5, check=True).stdout.splitlines()
+                for row in rows:
+                    fields = row.strip().split(None, 1)
+                    if len(fields) == 2 and fields[1] == exe and int(fields[0]) != os.getpid():
+                        return False
+                return True
+
+            def install_update(build_id):
+                if not updater.bundle or daily or test:
+                    raise ValueError('请从正常的 macOS 工作台窗口更新。')
+                return updater.prepare_and_start(build_id, update_idle)
+
+            def close_after_response():
+                # Let the browser receive the install acknowledgment first.
+                threading.Timer(.8, window.destroy).start()
+
+            server.update_state = updater.state
+            server.update_install = install_update
+            server.update_shutdown = close_after_response
             passed = threading.Event()
 
-            def wait_until(expression):
+            def wait_until(expression, attempts=100):
                 # evaluate_js adds an eval wrapper blocked by our CSP.
-                for _ in range(100):
+                for _ in range(attempts):
                     if window.run_js(expression) in (True, 'true'):
                         return True
                     time.sleep(.1)
                 return False
 
             def report_ready():
+                if update_ticket and TICKET_RE.fullmatch(update_ticket) and not daily:
+                    if wait_until("!!document.querySelector('[data-role], .nav, #setup-form')", attempts=250):
+                        folder = root / '.updates'
+                        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        (folder / ('ready-' + update_ticket)).touch(exist_ok=True)
                 marker = os.environ.pop('AI_WORK_DAILY_READY', '')
                 if not marker or not daily:
                     return
@@ -238,6 +274,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--update-ticket', default='', help=argparse.SUPPRESS)
     parser.add_argument('--app', choices=('tasks', 'manage'), default=None,
                         help='启动哪个产品：tasks（员工工作台）或 manage（管理员）。不填则按包内 app.env')
     parser.add_argument('--reset-role', action='store_true',
@@ -262,4 +299,4 @@ if __name__ == '__main__':
         sys.exit(0)
     if args.confirm_daily:
         sys.exit(confirm_daily(root))
-    sys.exit(run(root, daily=args.daily))
+    sys.exit(run(root, daily=args.daily, update_ticket=args.update_ticket))

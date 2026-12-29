@@ -3,6 +3,7 @@ import argparse
 import json
 import secrets
 import shutil
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,6 +37,13 @@ class TaskServer(ThreadingHTTPServer):
         self.root = root
         self.token = secrets.token_urlsafe(32)
         self.workspace = workspace.Workspace(root, Runs(), app=app_name())
+        self.update_guard = threading.Lock()
+        self.active_posts = 0
+        self.updating = False
+        self.update_started = False
+        self.update_state = lambda: {'enabled': False, 'available': False, 'message': '此运行方式不支持本地软件更新。'}
+        self.update_install = None
+        self.update_shutdown = None
         super().__init__(('127.0.0.1', port), Handler)
 
     def server_close(self):
@@ -103,7 +111,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, *vendor)
             if url.path == '/api/workspace':
                 summary = parse_qs(url.query).get('summary') == ['1']
-                return self.send(200, dict(self.server.workspace.state(summary), token=self.server.token))
+                return self.send(200, dict(self.server.workspace.state(summary),
+                                           token=self.server.token, app_update=self.server.update_state()))
             if url.path == '/api/workspace/chat-image':
                 query = dict((k, v[0]) for k, v in parse_qs(url.query).items())
                 path, mime = self.server.workspace.chat_image(query.get('sid', ''), query.get('name', ''))
@@ -138,6 +147,28 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get('X-Notebook-Token') != self.server.token):
             return self.send(403, {'error': '保存请求未获本地授权，请刷新页面。'})
         url = urlsplit(self.path)
+        install = url.path == '/api/workspace/app-update-install'
+        # Reserve an exclusive update boundary without serializing normal API
+        # requests. In-flight changes finish first; new writes are refused until
+        # the desktop closes. The same token/origin checks apply to update calls.
+        with self.server.update_guard:
+            if self.server.updating or (install and self.server.active_posts):
+                return self.send(409, {'error': '有操作正在进行，请稍后再更新。'})
+            if install:
+                self.server.updating = True
+            else:
+                self.server.active_posts += 1
+        try:
+            return self._dispatch_post(url)
+        finally:
+            with self.server.update_guard:
+                if install:
+                    if not self.server.update_started:
+                        self.server.updating = False
+                else:
+                    self.server.active_posts -= 1
+
+    def _dispatch_post(self, url):
         try:
             length = int(self.headers.get('Content-Length', '0'))
             if url.path == '/api/workspace/attachment-upload':
@@ -152,6 +183,17 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError('请求内容格式错误。')
+            if url.path == '/api/workspace/app-update-state':
+                return self.send(200, self.server.update_state())
+            if url.path == '/api/workspace/app-update-install':
+                if not self.server.update_install or not self.server.update_shutdown:
+                    raise ValueError('请在 macOS 打包客户端中更新软件。')
+                result = self.server.update_install(body.get('build_id'))
+                self.server.update_started = True
+                try:
+                    return self.send(200, result)
+                finally:
+                    self.server.update_shutdown()
             if url.path.startswith('/api/workspace/'):
                 result = self.server.workspace.action(url.path.split('/')[-1], body)
                 return self.send(200, result)

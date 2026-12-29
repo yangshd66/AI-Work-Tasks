@@ -113,7 +113,11 @@ python desktop/build.py --app manage
 
 macOS 定时提醒可调用 `python -m desktop.launch --confirm-daily`，或给打包后的应用可执行文件传入 `--confirm-daily`。确认后客户端在独立窗口打开当天的工时填报，按现有配置生成草稿，写入禅道仍需手动确认。取消或跨日确认会退出。直接使用 `--daily` 会跳过弹窗，配合 `--self-test` 可在临时目录验证此入口。
 
-构建结果在 `desktop/dist/`。macOS 为每个产品生成本机架构的应用和 DMG（`AI-Work-Tasks-macOS.dmg` / `AI-Work-Manage-macOS.dmg`），Windows 生成解压运行的 ZIP。当前构建脚本用于本地试用，没有配置开发者签名或 Apple 公证。回归测试使用模拟禅道、模拟 CLI 和临时文件。
+构建结果在 `desktop/dist/`。macOS 首次构建为每个产品建立一个正式 `.app` 入口，随后构建仅发布本机更新 ZIP、版本清单和 DMG（`AI-Work-Tasks-macOS.dmg` / `AI-Work-Manage-macOS.dmg`），不会覆盖正在运行的应用或增加重复图标。`--publish-only` 仅生成更新包和 DMG，不建立额外应用入口。Windows 生成解压运行的 ZIP。
+
+**macOS 一键更新（本机开发渠道）**：打包后进入「设置 → 关于 → 软件更新」，检查并点「一键更新」。安装程序校验产品、架构、构建时间、SHA-256 与应用签名；有正在运行的会话、研发任务、登录过程、其他同一应用实例或未结束的本地写入时拒绝更新。通过后保留旧版 ZIP 备份，自动安全关闭工作台、替换原位置并重新启动，原数据目录和系统凭据不变。最新本机更新包位于正式应用同级的隐藏 `.updates/` 目录。安装替换失败会尝试恢复旧版；若启动验证超时，会提示状态不确定并保留备份。首次从不含更新功能的旧版本升级仍需安装一次新版。当前只接受本机用户的更新包，不从互联网自动下载安装；若未来发布给其他用户，需要正式签名、公证与独立的可信更新服务。
+
+当前构建脚本用于本地试用，没有配置开发者签名或 Apple 公证。回归测试使用模拟禅道、模拟 CLI 和临时文件。
 
 ```sh
 python3 -m unittest discover -s tests -v

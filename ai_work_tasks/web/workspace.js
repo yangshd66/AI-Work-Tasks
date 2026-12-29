@@ -249,6 +249,7 @@ const search = placeholder => `<label class="search">${icon('search')}<input typ
 let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open', skillScope='';
 /* 设置中心当前子页与外部智能体探测结果（进入「外部智能体」时按需读取）。 */
 let settingsSection = 'appearance', agentsState = null, accountsState = null;
+let appUpdate = null, appUpdateChecking = false, appUpdateInstalling = false;
 let expandedAgents = new Set();
 /* 会话（仿 Antumi）：侧栏会话列表、当前会话与运行轮询、输入框草稿、模型/智能体弹层、登录控制台。 */
 let chatState = null, chatSession = null, chatTimer = 0, chatEpoch = 0, chatPollFailures = 0, chatSending = false;
@@ -831,7 +832,8 @@ function statusbar() {
     : '还没有绑定账号。|绑定后底部状态栏会显示当前账号的用量。';
   const monthTip = [`本月工时占 8h × 当月已过工作日的比例`, `已记录 ${fmtHours(usage.month)}h · ${monthPct}%`, '点击查看今日工时'].join('|');
   return `<footer class="statusbar" role="status" aria-label="状态栏">
-    <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" data-tip="${h(updates ? `发现 ${updates} 项外部智能体更新 · 点击打开外部智能体设置` : '外部智能体均为最新 · 点击打开外部智能体设置')}">${art('mark')}<span>${updates ? `有 ${updates} 项更新` : '已是最新'}</span></button>
+    <button type="button" class="sb-brand" data-action="nav" data-id="settings" data-section="agents" data-tip="${h(updates ? `发现 ${updates} 项外部智能体更新 · 点击打开外部智能体设置` : '外部智能体均为最新 · 点击打开外部智能体设置')}">${art('mark')}<span>${updates ? `智能体 ${updates} 项更新` : '智能体'}</span></button>
+    <button type="button" id="app-update-indicator" class="sb-item" data-action="nav" data-id="settings" data-section="about" data-tip="检查 AI Work 软件更新">${icon('arrow-up')} ${(appUpdate || state.app_update)?.available ? '软件有新版' : '软件更新'}</button>
     <span class="sb-sep" aria-hidden="true"></span>
     <div class="sb-items">
       <button type="button" class="sb-item" data-action="day-open" data-id="${h(state.today)}" data-tip="${h(`今日已记 ${fmtHours(usage.today)}h · 点击打开今日工时`)}"><i class="sb-dot"></i>今日 <b>${h(fmtHours(usage.today))}h</b></button>
@@ -4114,8 +4116,20 @@ function connectionsSection() {
 }
 function aboutSection() {
   const role = currentRole();
+  const update = appUpdate || state.app_update || {};
+  const current = update.current || {};
+  const latest = update.latest || {};
+  const detail = b => b.build_id ? `${b.version || ''} · ${b.revision || b.build_id} · ${(b.built_at || '').slice(0,16).replace('T',' ')}` : '未标记版本';
   return `${settingsHeader('关于', '本机工作台的基本信息。')}
     <section class="settings-subsection"><div class="settings-card">
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">软件更新</div>
+        <p class="settings-row-description">当前版本：${h(detail(current))}</p>
+        ${update.available ? `<p class="settings-row-description">新版本：${h(detail(latest))}</p>` : ''}
+        <p class="settings-row-description">${h(appUpdateInstalling ? '正在验证并准备重启，请稍候…' : appUpdateChecking ? '正在检查本地更新…' : update.message || '检查本地构建。')}</p>
+        ${update.last_result?.message ? `<p class="settings-row-description">上次更新：${h(update.last_result.message)}</p>` : ''}
+        <p class="settings-row-description">更新包经校验后自动安装、重启，保留个人数据。若 AI 会话或工时窗口仍在运行，会等待你完成后再安装。</p></div>
+        <div class="actions">${button('app-update-check','检查更新','sync','quiet',appUpdateChecking || appUpdateInstalling ? 'disabled' : '')}
+        ${update.available ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">产品</div>
         <p class="settings-row-description">${h(PRODUCT_NAME[state.app] || 'AI Work')} · ${state.app === 'manage' ? '管理端' : '工作台'}</p></div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">当前角色</div>
@@ -4125,6 +4139,40 @@ function aboutSection() {
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">数据与凭据</div>
         <p class="settings-row-description">任务记录保存在本机数据目录；禅道密码与 GitLab Token 保存在系统凭据库。</p></div></div>
     </div></section>`;
+}
+async function checkAppUpdate() {
+  if (appUpdateChecking || appUpdateInstalling) return;
+  appUpdateChecking = true;
+  if (page === 'settings' && settingsSection === 'about') renderSettingsBody();
+  try {
+    appUpdate = await post('app-update-state');
+    if (state) state.app_update = appUpdate;
+    const indicator = $('#app-update-indicator');
+    if (indicator) indicator.innerHTML = icon('arrow-up') + (appUpdate.available ? ' 软件有新版' : ' 软件更新');
+  } catch (error) {
+    notice(error.message || '检查更新失败。', true);
+  } finally {
+    appUpdateChecking = false;
+    if (page === 'settings' && settingsSection === 'about') renderSettingsBody();
+  }
+}
+async function installAppUpdate() {
+  const update = appUpdate || state.app_update;
+  if (appUpdateInstalling || !update?.available) return;
+  if (dirty || modalDirty || busy || syncing) {
+    notice('请先保存未完成的编辑，或等待正在运行的操作结束。', true);
+    return;
+  }
+  appUpdateInstalling = true;
+  renderSettingsBody();
+  try {
+    const result = await post('app-update-install', {build_id: update.latest.build_id});
+    notice(result.message || '正在自动重启并更新。');
+  } catch (error) {
+    appUpdateInstalling = false;
+    notice(error.message || '更新失败，旧版本保持不变。', true);
+    if (page === 'settings' && settingsSection === 'about') renderSettingsBody();
+  }
 }
 function settingsBody() {
   if (settingsSection === 'workspace') return workspaceSection();
@@ -4189,6 +4237,7 @@ function showSettings() {
   if (settingsSection === 'workspace') pending = {};
   $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
     <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
+  if (settingsSection === 'about' && !appUpdateChecking && !appUpdateInstalling) checkAppUpdate();
   if (settingsSection === 'agents' && !agentsState) loadAgents();
   if (settingsSection === 'accounts' && !accountsState) loadAccounts();
   if (settingsSection === 'skills' || settingsSection === 'workspace') {
@@ -4892,6 +4941,8 @@ async function dispatch(b) {
       notice('已复制到剪贴板。');
       break;
     }
+    case 'app-update-check': await checkAppUpdate(); break;
+    case 'app-update-install': await installAppUpdate(); break;
     case 'agents-check': await checkAgentUpdates(b); break;
     case 'accounts-refresh':
       accountsState = null;

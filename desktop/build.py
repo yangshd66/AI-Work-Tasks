@@ -12,6 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import re
+import plistlib
+# Support both `python desktop/build.py` and `python -m desktop.build`.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle
 
 PRODUCTS = {
     'tasks': dict(app='AI Work Tasks', slug='AI-Work-Tasks', bundle='com.aiwork.tasks',
@@ -23,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
 
-def build(output, product='tasks'):
+def build(output, product='tasks', publish_only=False):
     spec = PRODUCTS[product]
     name = spec['app']
     mac = sys.platform == 'darwin'
@@ -35,8 +40,11 @@ def build(output, product='tasks'):
         # The launcher reads this file to learn which product the bundle is. PyInstaller ships it
         # next to the script as a data file so the frozen app reads it from ``sys._MEIPASS``.
         (temp / 'app.env').write_text(spec['env'] + '\n', encoding='utf-8')
+        # On macOS always build into a private staging directory. Existing app
+        # bundles are never overwritten by the builder while they may be running.
+        destination = temp / 'bundles' if mac else output
         args = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
-                '--name', name, '--paths', str(ROOT), '--distpath', str(output),
+                '--name', name, '--paths', str(ROOT), '--distpath', str(destination),
                 '--workpath', str(temp / 'build'), '--specpath', str(temp),
                 '--add-data', str(temp / 'app.env') + os.pathsep + '.',
                 '--exclude-module', 'tkinter', '--exclude-module', 'pytest']
@@ -63,7 +71,24 @@ def build(output, product='tasks'):
             args += ['--hidden-import', 'webview.platforms.edgechromium', '--hidden-import', 'webview.platforms.winforms']
         subprocess.run([*args, str(HERE / 'launch.py')], cwd=temp, check=True)
         if mac:
-            app = output / (name + '.app')
+            app = destination / (name + '.app')
+            def git_value(*args):
+                result = subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True)
+                return result.stdout.strip() if result.returncode == 0 else ''
+            revision = git_value('rev-parse', '--short=12', 'HEAD') or 'local'
+            # Untracked presentation files are not bundled and do not mark a tracked build dirty.
+            dirty = bool(git_value('status', '--porcelain', '--untracked-files=no'))
+            branch = git_value('branch', '--show-current')
+            match = re.match(r'^(\d+\.\d+)(?:/|$)', branch)
+            version = (match.group(1) + '.0') if match else '1.2.0'
+            info = create_build_info(product, revision, dirty, version)
+            atomic_json(app / 'Contents/Resources/ai-work-build.json', info)
+            plist_path = app / 'Contents/Info.plist'
+            with plist_path.open('rb') as stream:
+                plist = plistlib.load(stream)
+            plist['CFBundleShortVersionString'] = version
+            with plist_path.open('wb') as stream:
+                plistlib.dump(plist, stream)
             # Ad-hoc signatures default to a designated requirement pinned to the binary's cdhash,
             # which changes on every rebuild — macOS Keychain then treats the rebuilt app as a
             # stranger and asks for the keychain password again. Pin the requirement to the bundle
@@ -71,13 +96,26 @@ def build(output, product='tasks'):
             subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', spec['bundle'],
                             '--requirements', f'=designated => identifier "{spec["bundle"]}"',
                             str(app)], check=True)
-            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
+            checked_bundle(app, product, info)
+            # The local feed is versioned, not a directory full of indexable .app copies.
+            publish_bundle(output, app, info)
+            canonical = output / (name + '.app')
+            if not publish_only and not canonical.exists():
+                subprocess.run(['ditto', str(app), str(canonical)], check=True)
+                print(f'首次安装入口：{canonical}', flush=True)
+            else:
+                print('现有应用保持不变；请在应用内「设置 → 关于 → 软件更新」安装新构建。', flush=True)
             pack = temp / 'volume'
             pack.mkdir()
             subprocess.run(['ditto', str(app), str(pack / app.name)], check=True)
             (pack / 'Applications').symlink_to('/Applications')
+            image = temp / (spec['slug'] + '-macOS.dmg')
             subprocess.run(['hdiutil', 'create', '-ov', '-volname', name, '-srcfolder', str(pack), '-format',
-                            'UDZO', str(output / (spec['slug'] + '-macOS.dmg'))], check=True)
+                            'UDZO', str(image)], check=True)
+            final_image = output / image.name
+            temporary_image = output / ('.' + image.name + '.building')
+            shutil.copy2(image, temporary_image)
+            os.replace(temporary_image, final_image)
         else:
             shutil.make_archive(str(output / (spec['slug'] + '-Windows')), 'zip', output, name)
 
@@ -87,8 +125,9 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, default=HERE / 'dist')
     parser.add_argument('--app', choices=('tasks', 'manage', 'both'), default='both',
                         help='打包哪个产品，默认两个都打')
+    parser.add_argument('--publish-only', action='store_true', help='macOS 仅生成更新包和 DMG，不建立额外 .app')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
     for product in ('tasks', 'manage') if args.app == 'both' else (args.app,):
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
-        build(output, product)
+        build(output, product, publish_only=args.publish_only)

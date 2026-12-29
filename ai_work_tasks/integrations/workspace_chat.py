@@ -44,6 +44,7 @@ EMPTY = ''
 _lock = threading.RLock()
 _JOBS = {}          # session id -> running/just-finished job (in memory only)
 _LOGINS = {}        # agent id -> login job (in memory only)
+_CLEANING = set()   # completed turns whose CLI still needs teardown
 _MODELS_CACHE = {}  # agent id -> (timestamp, rows)
 _PROVIDER_CACHE = {}  # root -> (timestamp, rows) for the expensive detect step
 PROVIDER_TTL = 20
@@ -151,6 +152,13 @@ def brief(root):
         item.pop('pending', None)
         recent.append(item)
     return dict(count=len(sessions), recent=recent, running=running)
+
+
+def busy_for_update():
+    """A desktop restart must wait for active turns, logins and CLI cleanup."""
+    with _lock:
+        return bool(_CLEANING or any(job.get('state') == 'running'
+                    for job in (*_JOBS.values(), *_LOGINS.values())))
 
 
 def _branch(cwd):
@@ -786,28 +794,35 @@ def _run(root, sid, job, session):
                 del session['messages'][:-MAX_MESSAGES]
                 session['updated'] = now().isoformat(timespec='seconds')
                 _write(root, sessions)
+            if early_terminal:
+                _CLEANING.add(job['id'])
             job.update(state=state, error=error if state in ('error', 'stopped') else '', duration_ms=duration,
                        usage=usage, text=text)
             job.pop('_process', None)
         # The final reply and session/thread ID are already durable and the next
         # send is unblocked. Keep cleanup local to this old process/job only.
-        if early_terminal and proc is not None:
-            try:
-                proc.wait(timeout=COMPLETED_PROCESS_GRACE)
-            except subprocess.TimeoutExpired:
-                _stop_process(proc)
+        try:
+            if early_terminal and proc is not None:
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=COMPLETED_PROCESS_GRACE)
                 except subprocess.TimeoutExpired:
-                    pass
-            finally:
-                for thread in threads:
-                    thread.join(timeout=0.5)
-        if proc is not None:
-            # Drain threads own the pipe while active; close only completed streams.
-            for thread, stream in zip(threads, (proc.stdin, proc.stdout, proc.stderr)):
-                if not thread.is_alive() and stream is not None and not stream.closed:
-                    stream.close()
+                    _stop_process(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                finally:
+                    for thread in threads:
+                        thread.join(timeout=0.5)
+            if proc is not None:
+                # Drain threads own the pipe while active; close only completed streams.
+                for thread, stream in zip(threads, (proc.stdin, proc.stdout, proc.stderr)):
+                    if not thread.is_alive() and stream is not None and not stream.closed:
+                        stream.close()
+        finally:
+            if early_terminal:
+                with _lock:
+                    _CLEANING.discard(job['id'])
 
 
 def _usable_agent(root, ident, account_id=''):
