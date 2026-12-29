@@ -256,6 +256,11 @@ let chatState = null, chatSession = null, chatTimer = 0, chatEpoch = 0, chatPoll
 /* chatNew：正在准备一条新会话（还没有 session，但已经可以输入首条消息）。 */
 let chatNew = false;
 let workIndex = null, workIndexLoading = false, workIndexError = '', workIndexScope = 'open';
+let workIndexVueView = null, workIndexVueHost = null;
+function unmountWorkIndex() {
+  if (workIndexVueView) workIndexVueView.unmount();
+  workIndexVueView = workIndexVueHost = null;
+}
 /* 会话侧栏：本地项目目录树的折叠状态（按路径记在内存里，未记录时按子节点数量默认展开）。 */
 const chatTreeState = new Map();
 let chatDraft = {text:'', images:[], agent:'', model:'', account:'', cwd:'', mode:'agent', task_key:'', task_name:''};
@@ -853,6 +858,9 @@ function statusbar() {
   </footer>`;
 }
 function shell() {
+  // The transitional Vue feature must unmount before the legacy shell replaces
+  // its DOM; otherwise old subscriptions outlive navigation.
+  unmountWorkIndex();
   const role = currentRole();
   if (!role || page === 'roles') return rolePicker();
   if (!state.setup?.ready) return setupPage();
@@ -2391,6 +2399,22 @@ function showWorkIndex() {
   if (page !== 'workindex') return;
   const host = $('#content');
   if (!host) return;
+  // The migrated renderer consumes exactly the same data, actions and theme
+  // tokens. Source-only Python runs retain the original view as fallback.
+  const bridge = window.AIWFrontend;
+  if (bridge?.mountWorkIndex) {
+    const snapshot = {result: workIndex, loading: workIndexLoading, error: workIndexError,
+      scope: workIndexScope, role: currentRole()};
+    if (workIndexVueHost !== host || !workIndexVueView) {
+      unmountWorkIndex();
+      workIndexVueView = bridge.mountWorkIndex(host, snapshot,
+        {arrow: icons.arrow, notes: icons.notes, external: icons.external, sync: icons.sync});
+      workIndexVueHost = host;
+    } else {
+      workIndexVueView.update(snapshot);
+    }
+    return;
+  }
   const result = workIndex;
   if (!result && workIndexLoading) {
     host.innerHTML = loading('正在同步本人任务、Bug 与禅道归属…');
@@ -2443,7 +2467,8 @@ async function loadWorkIndex() {
   const header = $('.page-head [data-action=work-index-refresh]');
   if (header) { header.disabled = true; header.innerHTML = icon('sync')+'正在同步…'; }
   try {
-    workIndex = await post('work-index');
+    workIndex = await (window.AIWFrontend?.fetchWorkIndex
+      ? window.AIWFrontend.fetchWorkIndex(post) : post('work-index'));
   } catch (error) {
     // Do not display stale work items after a failed/changed account refresh.
     workIndex = null;

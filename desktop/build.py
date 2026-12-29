@@ -7,6 +7,7 @@ read by ``launch.py``. Each gets its own name, bundle identifier and data direct
 """
 from pathlib import Path
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -26,6 +27,50 @@ PRODUCTS = {
 }
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+
+
+def frontend_environment():
+    """Select a compatible installed Node for this build only; never change the user's global Node."""
+    def compatible(path):
+        if not path:
+            return False
+        result = subprocess.run([str(path), '--version'], capture_output=True, text=True)
+        match = re.match(r'^v(\d+)\.(\d+)\.', result.stdout.strip())
+        if not match:
+            return False
+        major, minor = map(int, match.groups())
+        return (major == 20 and minor >= 19) or (major == 22 and minor >= 12) or major > 22
+
+    current = shutil.which('node')
+    if compatible(current):
+        return dict(os.environ)
+    # Common on macOS developers who use nvm but launch the app from a GUI.
+    nvm_home = Path(os.environ.get('NVM_DIR') or (Path.home() / '.nvm'))
+    candidates = (nvm_home / 'versions/node').glob('*/bin/node')
+    for node in sorted(candidates, key=lambda p: p.parent.parent.name, reverse=True):
+        if compatible(node) and (node.parent / 'npm').exists():
+            return dict(os.environ, PATH=str(node.parent) + os.pathsep + os.environ.get('PATH', ''))
+    raise SystemExit('前端构建需要 Node.js 20.19+ 或 22.12+（请在本机安装兼容版本）。')
+
+
+def build_frontend():
+    front = ROOT / 'frontend'
+    lock = front / 'package-lock.json'
+    if not lock.is_file():
+        raise SystemExit('缺少前端锁文件，不能生成可复现应用包。')
+    env = frontend_environment()
+    npm = shutil.which('npm', path=env.get('PATH'))
+    if not npm:
+        raise SystemExit('缺少 npm，不能构建前端。')
+    stamp = front / 'node_modules/.aiwork-lock'
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    if not stamp.is_file() or stamp.read_text(encoding='utf-8') != digest:
+        subprocess.run([npm, 'ci', '--no-audit', '--no-fund'], cwd=front, env=env, check=True)
+        stamp.write_text(digest, encoding='utf-8')
+    for task in ('typecheck', 'test', 'build'):
+        subprocess.run([npm, 'run', task], cwd=front, env=env, check=True)
+    if not (ROOT / 'ai_work_tasks/web/aiw-frontend.js').is_file():
+        raise SystemExit('没有生成 Vue 前端资源。')
 
 
 def build(output, product='tasks', publish_only=False):
@@ -52,7 +97,7 @@ def build(output, product='tasks', publish_only=False):
         if icon.exists():
             args.extend(['--icon', str(icon)])
         web = ROOT / 'ai_work_tasks' / 'web'
-        for ext in ['*.html', '*.css', '*.js', '*.webmanifest']:
+        for ext in ['*.html', '*.css', '*.js', '*.webmanifest', 'aiw-frontend-licenses.txt']:
             for asset in sorted(web.glob(ext)):
                 args += ['--add-data', str(asset) + os.pathsep + os.path.join('ai_work_tasks', 'web')]
         # PWA icons live in a subfolder; PyInstaller keeps the relative path only if we pass it.
@@ -128,6 +173,7 @@ if __name__ == '__main__':
     parser.add_argument('--publish-only', action='store_true', help='macOS 仅生成更新包和 DMG，不建立额外 .app')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
+    build_frontend()
     for product in ('tasks', 'manage') if args.app == 'both' else (args.app,):
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
         build(output, product, publish_only=args.publish_only)

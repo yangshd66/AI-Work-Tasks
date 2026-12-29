@@ -15,6 +15,7 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 
 
 from ai_work_tasks.runtime import TZ, configuration, local_path, service_hosts, service_url
+from ai_work_tasks.domain.work_index import positive_id
 
 
 class ZenTaoError(RuntimeError):
@@ -216,16 +217,8 @@ class ZenTao:
             raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
         return result
 
-    @staticmethod
-    def remote_id(*values):
-        """An explicit positive ZenTao ID. Never derive ownership from a name."""
-        for value in values:
-            if isinstance(value, dict):
-                value = value.get('id')
-            value = str(value or '')
-            if re.fullmatch(r'[1-9]\d{0,9}', value):
-                return value
-        return ''
+    # The ID rule is shared by the domain, not owned by this HTTP adapter.
+    remote_id = staticmethod(positive_id)
 
     def task_fields(self, task, users, project):
         key = str(task['id'])

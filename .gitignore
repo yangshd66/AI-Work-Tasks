@@ -22,3 +22,8 @@ Codex开发聊天.json
 .idea/
 .venv/
 /.workbuddy/
+
+# Frontend build outputs are reproducible from the lockfile and bundled at packaging time.
+/frontend/node_modules/
+/ai_work_tasks/web/aiw-frontend.js
+/ai_work_tasks/web/aiw-frontend-licenses.txt

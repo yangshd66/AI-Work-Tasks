@@ -216,6 +216,9 @@ def run(root, test=False, daily=False, update_ticket=''):
                     if not wait_until("typeof window.AIW === 'object' && typeof window.flatpickr === 'function'"):
                         failed.append('组件库没有加载（web/vendor 可能没有打进应用包）')
                         return
+                    if getattr(sys, 'frozen', False) and not wait_until("typeof window.AIWFrontend?.mountWorkIndex === 'function'"):
+                        failed.append('Vue 前端模块没有从应用包加载')
+                        return
                     # Shoelace registers on demand: dropping a <sl-dropdown> into the page makes
                     # the autoloader import its module, which only works if vendor/ is complete.
                     window.run_js("const probe = document.createElement('sl-dropdown'); probe.id = 'selftest-probe'; document.body.appendChild(probe)")

@@ -27,6 +27,12 @@ from urllib.parse import urlparse
 
 from ai_work_tasks.runtime import atomic, disk_lock, json_text, now
 from ai_work_tasks.integrations import workspace_agents as agents, workspace_accounts as accounts
+from ai_work_tasks.integrations.agent_runtime.commands import build_chat_command
+from ai_work_tasks.integrations.agent_runtime.protocols import PROVIDER_NAMES, valid_thread as _valid_thread
+from ai_work_tasks.integrations.agent_runtime.events import (
+    PARSERS, parse_line as _parse_line, codex_event as _codex_event,
+    cursor_event as _cursor_event, stream_event as _stream_event, dsh_event as _dsh_event,
+)
 
 MAX_SESSIONS = 80
 MAX_MESSAGES = 400
@@ -202,8 +208,6 @@ STATIC_MODELS = {
     'claude': [('', 'Auto'), ('sonnet', 'Claude Sonnet'), ('opus', 'Claude Opus'), ('haiku', 'Claude Haiku')],
     'dsh': [('', 'Auto')],
 }
-PROVIDER_NAMES = {'codex': 'Codex', 'cursor': 'Cursor', 'claude': 'Claude Code', 'codebuddy': 'CodeBuddy',
-                  'dsh': 'DeepSeek Harness', 'workbuddy': 'WorkBuddy', 'custom': '自定义模型'}
 
 
 def _codex_models(home=None):
@@ -351,9 +355,6 @@ def _valid_model(model):
     return model
 
 
-def _valid_thread(thread):
-    thread = str(thread or '').strip()
-    return thread if re.fullmatch(r'[A-Za-z0-9][\w.:\-]{0,79}', thread) else ''
 
 
 def _image_dir(root, sid):
@@ -426,159 +427,6 @@ def _prompt_text(text, files):
     return text
 
 
-def _parse_line(job, parser, line):
-    line = line.strip()
-    if not line or not line.startswith('{'):
-        return
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return
-    if isinstance(event, dict):
-        parser(job, event)
-
-
-def _codex_event(job, ev):
-    # Events written during CLI shutdown belong to the old turn. They cannot
-    # alter a result after its authoritative terminal event.
-    if job.get('_terminal'):
-        return
-    kind = ev.get('type')
-    if kind == 'thread.started' and ev.get('thread_id'):
-        job['_thread'] = str(ev['thread_id'])
-    elif kind == 'item.completed':
-        item = ev.get('item') if isinstance(ev.get('item'), dict) else {}
-        if item.get('type') == 'agent_message':
-            job.setdefault('_parts', []).append(str(item.get('text') or ''))
-            job['text'] = '\n\n'.join(p for p in job['_parts'] if p).strip()
-    elif kind == 'turn.completed':
-        if isinstance(ev.get('usage'), dict):
-            job['usage'] = ev['usage']
-        job['_terminal'] = 'finished'
-    elif kind in ('turn.failed', 'error'):
-        err = ev.get('error', ev.get('message', ''))
-        if isinstance(err, dict):
-            err = err.get('message') or err.get('error') or ''
-        job['_err'] = job.get('_err') or str(err)[:2000]
-        if kind == 'turn.failed':
-            job['_err'] = job['_err'] or 'Codex 回合执行失败。'
-            job['_terminal'] = 'error'
-
-
-def _cursor_event(job, ev):
-    if ev.get('session_id'):
-        job['_thread'] = str(ev['session_id'])
-    kind = ev.get('type')
-    if kind == 'assistant':
-        msg = ev.get('message') if isinstance(ev.get('message'), dict) else {}
-        parts = [str(c.get('text') or '') for c in msg.get('content') or []
-                 if isinstance(c, dict) and c.get('type') == 'text']
-        if any(parts):
-            job['text'] = '\n'.join(p for p in parts if p)
-    elif kind == 'result':
-        if ev.get('is_error'):
-            job['_err'] = job.get('_err') or str(ev.get('result') or ev.get('error') or '运行失败')[:2000]
-        elif ev.get('result'):
-            job['text'] = str(ev['result'])
-        if isinstance(ev.get('usage'), dict):
-            job['usage'] = ev['usage']
-
-
-def _stream_event(job, ev):
-    """Claude Code / CodeBuddy stream-json event shape (they share the message protocol)."""
-    kind = ev.get('type')
-    if kind == 'system' and ev.get('subtype') == 'init' and ev.get('session_id'):
-        job['_thread'] = str(ev['session_id'])
-    elif kind == 'stream_event':
-        inner = ev.get('event') if isinstance(ev.get('event'), dict) else {}
-        if inner.get('type') == 'content_block_delta':
-            delta = inner.get('delta') if isinstance(inner.get('delta'), dict) else {}
-            if delta.get('type') == 'text_delta' and delta.get('text'):
-                job['_stream'] = job.get('_stream', '') + str(delta['text'])
-                job['text'] = job['_stream']
-    elif kind == 'assistant':
-        msg = ev.get('message') if isinstance(ev.get('message'), dict) else {}
-        parts = [str(c.get('text') or '') for c in msg.get('content') or []
-                 if isinstance(c, dict) and c.get('type') == 'text']
-        if any(parts):
-            job['_stream'] = '\n'.join(p for p in parts if p)
-            job['text'] = job['_stream']
-    elif kind == 'result':
-        if ev.get('session_id'):
-            job['_thread'] = str(ev['session_id'])
-        if ev.get('is_error'):
-            job['_err'] = job.get('_err') or str(ev.get('result') or ev.get('error') or '运行失败')[:2000]
-        elif ev.get('result') and not (job.get('_stream') or '').strip():
-            job['text'] = str(ev['result'])
-        if isinstance(ev.get('usage'), dict):
-            job['usage'] = ev['usage']
-
-
-def _dsh_event(job, ev):
-    if ev.get('sessionId'):
-        job['_thread'] = str(ev['sessionId'])
-    kind = str(ev.get('type') or '')
-    if kind in ('message', 'assistant', 'text', 'answer', 'final', 'result', 'output', 'assistant_message'):
-        txt = ev.get('text') or ev.get('content') or ev.get('result') or ev.get('output') or ''
-        if isinstance(txt, list):
-            txt = ''.join(str(x.get('text') or '') for x in txt if isinstance(x, dict))
-        if txt:
-            job['text'] = str(txt)
-    elif kind == 'error' or ev.get('error'):
-        job['_err'] = job.get('_err') or str(ev.get('error') or ev.get('message') or '运行失败')[:2000]
-
-
-PARSERS = {'codex': _codex_event, 'cursor': _cursor_event, 'claude': _stream_event,
-           'codebuddy': _stream_event, 'dsh': _dsh_event}
-
-
-def build_chat_command(ident, session, model, cwd, mode, first, exe=''):
-    """argv for one turn of a local agent CLI; the prompt is written to stdin afterwards."""
-    if not exe:
-        raise ValueError(f'未找到 {PROVIDER_NAMES.get(ident, ident)} 命令行，请到「设置 → 外部智能体」查看安装步骤。')
-    thread = _valid_thread(session.get('thread'))
-    args = []
-    if ident == 'codex':
-        if thread and not first:
-            args = [exe, 'exec', 'resume', '--json', '--skip-git-repo-check']
-            if model:
-                args += ['-m', model]
-            args += [thread, '-']
-        else:
-            args = [exe, 'exec', '--json', '--skip-git-repo-check', '--cd', cwd, '--sandbox', 'workspace-write']
-            if model:
-                args += ['-m', model]
-            args += ['-']
-    elif ident == 'cursor':
-        args = [exe, '--trust', '-p', '--output-format', 'stream-json', '--stream-partial-output', '--workspace', cwd]
-        if thread and not first:
-            args += ['--resume', thread]
-        if mode == 'plan':
-            args += ['--mode', 'plan']
-        if model:
-            args += ['--model', model]
-    elif ident == 'claude':
-        args = [exe, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-                '--permission-mode', 'plan' if mode == 'plan' else 'acceptEdits']
-        if thread and not first:
-            args += ['--resume', thread]
-        if model:
-            args += ['--model', model]
-    elif ident == 'codebuddy':
-        args = [exe, '-p', '--output-format', 'stream-json', '--include-partial-messages', '-y',
-                '--permission-mode', 'plan' if mode == 'plan' else 'acceptEdits']
-        if thread and not first:
-            args += ['-r', thread]
-        if model:
-            args += ['--model', model]
-    elif ident == 'dsh':
-        args = [exe, '--profile', 'headless', '--json', '--approval-policy', 'never']
-        if thread and not first:
-            args += ['--session-id', thread]
-        args += ['-']
-    else:
-        raise ValueError('这个智能体不支持在会话里直接对话。')
-    return args
 
 
 def _stop_process(process):

@@ -45,6 +45,8 @@ WEB = Path(__file__).resolve().parent.parent / 'web'
 ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/workspace.js': ('workspace.js', 'text/javascript'),
           '/workspace-projects.js': ('workspace-projects.js', 'text/javascript'),
+          '/aiw-frontend.js': ('aiw-frontend.js', 'text/javascript'),
+          '/aiw-frontend-licenses.txt': ('aiw-frontend-licenses.txt', 'text/plain'),
           '/workspace.css': ('workspace.css', 'text/css'),
           '/components.js': ('components.js', 'text/javascript'),
           '/components.css': ('components.css', 'text/css'),
@@ -63,6 +65,10 @@ def read_asset(relative):
     path = (WEB / relative).resolve()
     if not path.is_relative_to(WEB.resolve()):
         raise ValueError('资源路径无效。')
+    # Source-only Python runs keep the legacy renderer if a frontend build has
+    # not been generated yet. Packaged desktop builds always include the bundle.
+    if relative == 'aiw-frontend.js' and not path.is_file():
+        return b'/* Frontend not built; using the legacy renderer. */'
     return path.read_bytes()
 
 
@@ -1318,17 +1324,8 @@ class Workspace:
                 return {'setup': setup}
             return connections.action(self.root, name, body)
         if name == 'work-index':
-            from ai_work_tasks.integrations.workspace_work_index import assigned_work
-            if self.read()['role'] != 'dev' or body.get('role') != 'dev':
-                raise FileExistsError('研发试点工作归类仅供研发角色本人使用。')
-            before = configuration(self.root)
-            try:
-                result = assigned_work(connections.ZenTao(self.root))
-            except ZenTaoError as error:
-                raise ValueError(str(error)) from error
-            if before != configuration(self.root):
-                raise FileExistsError('连接设置已变化，请重新同步工作归类。')
-            return result
+            from ai_work_tasks.application.work_index import read_work_index
+            return read_work_index(self.root, self.read()['role'], body.get('role'), connections.ZenTao)
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
             local = self.read()
