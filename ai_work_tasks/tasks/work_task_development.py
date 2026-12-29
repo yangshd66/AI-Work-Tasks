@@ -3,7 +3,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -13,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from ai_work_tasks.runtime import atomic, disk_lock, json_text
+from ai_work_tasks.integrations import workspace_agents as agents
 from ai_work_tasks.tasks.work_task_evidence import local_project
 from ai_work_tasks.tasks.work_task_plan import repo_catalog
 
@@ -57,13 +57,7 @@ def default_workspace(task, root):
 
 
 def codex_command():
-    candidates = [Path.home() / '.local/bin/codex']
-    if sys.platform == 'darwin':
-        candidates.append(Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'))
-    path = shutil.which('codex')
-    if path:
-        candidates.append(Path(path))
-    executable = next((str(p) for p in candidates if p.is_file() and os.access(p, os.X_OK)), '')
+    executable = agents.checked_command(agents.BY_ID['codex'])
     if not executable:
         raise ValueError('本机找不到 Codex CLI，暂时无法读取已有聊天。')
     return [executable, 'app-server']

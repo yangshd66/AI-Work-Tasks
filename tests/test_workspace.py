@@ -1435,9 +1435,73 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
         self.assertEqual(captured['body']['model'], 'glm-5.4')
         self.assertEqual(captured['body']['messages'][-1], {'role': 'user', 'content': '自定义你好'})
 
+    def test_revoked_legacy_codex_falls_back_before_any_launch(self):
+        from subprocess import CompletedProcess
+        from ai_work_tasks.integrations import workspace_agents as agents, workspace_chat as chat
+        from ai_work_tasks.tasks.work_task_development import codex_command
+
+        pkg = self.root / 'node_modules/@openai/codex'
+        launcher = pkg / 'bin/codex.js'
+        native = pkg / 'node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/codex/codex'
+        bundle = self.root / 'ChatGPT.app/Contents/Resources/codex-cli'
+        wrapper = bundle / 'bin/codex'
+        bundled = bundle / 'CodexCLI.app/Contents/MacOS/codex'
+        for file in (launcher, native, wrapper, bundled):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        (pkg / 'package.json').write_text('{"version":"0.116.0"}')
+        paths = {'codex': str(launcher), 'spctl': '/usr/sbin/spctl', str(wrapper): str(wrapper)}
+
+        def run(args, **kwargs):
+            if args[0] == paths['spctl']:
+                if args[-1] == str(native):
+                    return CompletedProcess(args, 1, '', 'CSSMERR_TP_CERT_REVOKED')
+                self.assertEqual(args[-1], str(bundled))
+                return CompletedProcess(args, 0, '', 'accepted')
+            self.assertEqual(args, [str(wrapper), '--version'])
+            return CompletedProcess(args, 0, 'codex-cli 0.180.0', '')
+
+        with patch.object(agents.sys, 'platform', 'darwin'), patch.object(agents, 'APPS_DIR', self.root), \
+             patch.object(agents, 'gatekeeper_verdict', _REAL_GATEKEEPER), \
+             patch.object(agents, '_quarantined', return_value=False), \
+             patch.object(agents.shutil, 'which', side_effect=paths.get), \
+             patch.object(agents.subprocess, 'run', side_effect=run) as runner:
+            agents.brief(self.root)
+            runner.assert_not_called()
+            row = agents.state(self.root)['agents'][0]
+            self.assertEqual((row['path'], row['ready']), (str(wrapper), True))
+            self.assertEqual(row['gatekeeper']['path'], str(bundled))
+            self.assertEqual(chat._exe('codex'), str(wrapper))
+            self.assertEqual(codex_command(), [str(wrapper), 'app-server'])
+            # Without a fallback the revoked copy stays visible but cannot run, even for login.
+            del paths[str(wrapper)]
+            row = agents.state(self.root)['agents'][0]
+            self.assertEqual((row['state'], row['version']), ('blocked', '0.116.0'))
+            self.assertNotIn('fix_command', row['gatekeeper'])
+            self.assertNotIn('xattr', row['gatekeeper']['fix'])
+            with self.assertRaisesRegex(ValueError, '吊销'):
+                chat.login_start(self.root, 'codex')
+            with self.assertRaisesRegex(ValueError, '吊销'):
+                agents.require_ready(self.root, 'codex')
+            with self.assertRaisesRegex(ValueError, '吊销'):
+                codex_command()
+            provider = chat.provider_rows(self.root)[0]
+            self.assertEqual((provider['state'], provider['usable']), ('blocked', False))
+        self.assertNotIn('Gatekeeper', chat._exit_error('codex', -9))
+
+    def test_codex_prefers_working_path_then_local_install(self):
+        from ai_work_tasks.integrations import workspace_agents as agents
+        spec = agents.BY_ID['codex']
+        local = str(Path.home() / '.local/bin/codex')
+        paths = {'codex': '/other/codex', local: local}
+        with patch.object(agents.sys, 'platform', 'darwin'), \
+             patch.object(agents.shutil, 'which', side_effect=paths.get):
+            self.assertEqual(agents.checked_command(spec), '/other/codex')
+            del paths['codex']
+            self.assertEqual(agents.checked_command(spec), local)
+
     def test_gatekeeper_precheck_never_launches_a_blocked_codex(self):
-        """A native binary is blocked only while it is un-notarised AND still quarantined — that is
-        the one combination that makes macOS show「已阻止恶意软件」and SIGKILL the process. Once the
+        """For unnotarised binaries, check for quarantine in addition to the spctl result. Once the
         user has allowed it (quarantine flag removed) spctl keeps saying Unnotarized but the tool runs
         fine, so it must be reported as ok. Blocked binaries are never launched for version detection.
         Shell / Node launchers and "valid but not an app" binaries are never blocked."""

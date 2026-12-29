@@ -96,17 +96,10 @@ def _read_json(path):
 # ---------------------------------------------------------------------------------------------
 # Gatekeeper pre-check (macOS)
 #
-# ``codex`` on npm is a thin Node launcher that execs a native binary from
-# ``node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex``.
-# That binary is signed with OpenAI's Developer ID but **not notarised**, so ``spctl`` says
-# ``rejected: source=Unnotarized Developer ID`` and macOS shows「已阻止恶意软件」every time it is
-# launched from a non-terminal parent (our app). Other agents (cursor-agent, claude) are plain
-# Node scripts or notarised, which is why only Codex triggers it. We therefore never launch the
-# Codex binary just to *look* at it: read the version from package.json and check Gatekeeper
-# with ``spctl --assess`` (which itself never executes the binary). Launching is left to an
-# explicit user action and refused with a clear hint while Gatekeeper would block it.
+# Assess the executable behind the npm or desktop launcher before probing its version.
+# macOS can reject a revoked signature even when the file has no quarantine attribute.
 # ---------------------------------------------------------------------------------------------
-_GATEKEEPER_CACHE = {}  # path -> (timestamp, verdict dict)
+_GATEKEEPER_CACHE = {}  # native path -> (file stamp, timestamp, verdict)
 
 
 def _realpath(path):
@@ -134,16 +127,21 @@ def _package_version(exe):
 
 
 def _codex_native_binary(exe):
-    """Locate the native codex binary the npm launcher will exec, or ''."""
+    """Resolve the ChatGPT wrapper and both the current and legacy npm vendor layouts."""
     try:
         base = Path(_realpath(exe)).parent
+        bundled = base.parent / 'CodexCLI.app/Contents/MacOS/codex'
+        if base.name == 'bin' and bundled.is_file():
+            return str(bundled)
         candidates = [base / 'node_modules']
         if base.name == 'bin':
             candidates.append(base.parent / 'node_modules')
         for modules in candidates:
-            for hit in modules.glob('@openai/codex-*/vendor/*/bin/codex'):
-                if hit.is_file():
-                    return str(hit)
+            for vendor in modules.glob('@openai/codex-*/vendor/*'):
+                for folder in ('bin', 'codex'):
+                    hit = vendor / folder / 'codex'
+                    if hit.is_file():
+                        return str(hit)
     except (OSError, ValueError):
         return ''
     return ''
@@ -165,14 +163,7 @@ def _is_mach_o(path):
 
 
 def _quarantined(path):
-    """True when the file still carries the quarantine flag Gatekeeper acts on.
-
-    ``spctl --assess`` only looks at signature + notarisation: an un-notarised binary keeps
-    answering ``Unnotarized Developer ID`` forever, even after the user has already allowed it
-    (System Settings →「仍要打开」, or ``xattr -dr com.apple.quarantine``) and it launches
-    fine. Gatekeeper itself only stops a launch while the quarantine xattr is present, so that
-    flag — not ``spctl`` alone — decides whether the tool is really blocked.
-    """
+    """An unnotarised tool may already have been allowed by the user."""
     try:
         return any(name == 'com.apple.quarantine' for name in os.listxattr(path))
     except (OSError, AttributeError):
@@ -182,22 +173,24 @@ def _quarantined(path):
 def gatekeeper_verdict(exe):
     """Return dict(ok, reason, path, fix, quarantined, notarized) for an executable on macOS without running it.
 
-    Only native Mach-O binaries are assessed (see ``_is_mach_o``). A binary is *blocked* only
-    when it is un-notarised **and** still carries the quarantine flag; once the user has allowed
-    it the flag is gone and ``spctl`` keeps saying ``Unnotarized`` although the tool runs fine,
-    so that state is reported as ``ok`` with ``notarized=False``. Cached per path for the
-    process lifetime (the flag only changes when the user un-quarantines or re-installs).
+    A revoked certificate always blocks execution. Mere lack of notarisation only blocks
+    quarantined tools. A replacement at the same path must get a fresh assessment.
     """
     real = _realpath(exe)
-    cached = _GATEKEEPER_CACHE.get(real)
-    if cached and time.time() - cached[0] < 300:
-        return cached[1]
     verdict = dict(ok=True, reason='', path=real, fix='', quarantined=False, notarized=True)
     if sys.platform == 'darwin' and real:
         target = _codex_native_binary(real) if 'codex' in Path(real).name else ''
         target = target or (real if _is_mach_o(real) else '')
         verdict['path'] = target
         if target:
+            try:
+                stat = os.stat(target)
+                stamp = (stat.st_ino, stat.st_ctime_ns)
+            except OSError:
+                return verdict
+            cached = _GATEKEEPER_CACHE.get(target)
+            if cached and cached[0] == stamp and time.time() - cached[1] < 300:
+                return cached[2]
             quarantined = _quarantined(target)
             verdict['quarantined'] = quarantined
             spctl = shutil.which('spctl')
@@ -213,23 +206,26 @@ def gatekeeper_verdict(exe):
                 if result is not None and result.returncode != 0:
                     # ``spctl`` also rejects perfectly runnable signed binaries with
                     # "the code is valid but does not seem to be an app" (e.g. Claude Code's
-                    # claude.exe). Only an un-notarised / unsigned Mach-O can be blocked.
+                    # claude.exe).
                     if not ('does not seem to be an app' in lower or 'valid but does not seem' in lower):
                         verdict['notarized'] = False
-                        if 'unnotarized' in lower:
+                        if 'cert_revoked' in lower or 'certificate has been revoked' in lower:
+                            verdict['ok'] = False
+                            verdict['reason'] = 'macOS 已拒绝运行此版本，签名证书已被吊销。'
+                            verdict['fix'] = '请从官方渠道更新或重装该工具，然后重新检测。'
+                        elif 'unnotarized' in lower:
                             verdict['reason'] = 'macOS Gatekeeper：该二进制有开发者签名但未经 Apple 公证。'
                         elif 'no usable signature' in lower or 'unsigned' in lower:
                             verdict['reason'] = 'macOS Gatekeeper：该二进制没有签名。'
                         else:
                             verdict['reason'] = 'macOS Gatekeeper 拒绝运行该二进制。'
-                if quarantined and not verdict['notarized']:
-                    # This is the only combination that actually produces the
-                    #「已阻止恶意软件」dialog + SIGKILL on launch.
+                if verdict['ok'] and quarantined and not verdict['notarized']:
                     verdict['ok'] = False
                     verdict['reason'] += '首次启动时系统会弹出「已阻止恶意软件」并终止进程。'
-                    verdict['fix'] = ('处理方法（二选一，只需一次）：① 在终端执行 xattr -dr com.apple.quarantine "'
-                                      + target + '"；② 打开「系统设置 → 隐私与安全性」，在被拦截提示下方点「仍要打开」。')
-    _GATEKEEPER_CACHE[real] = (time.time(), verdict)
+                    verdict['fix_command'] = 'xattr -dr com.apple.quarantine "' + target + '"'
+                    verdict['fix'] = ('请先核实工具来源。在「系统设置 → 隐私与安全性」查看拦截提示，'
+                                      '或在终端执行 ' + verdict['fix_command'])
+            _GATEKEEPER_CACHE[target] = (stamp, time.time(), verdict)
     return verdict
 
 
@@ -347,19 +343,35 @@ def _npm_latest(package):
     return ''
 
 
+def _find_command(spec, which=None, *, assess=True):
+    """Keep PATH priority, but avoid a blocked macOS Codex when another copy is usable."""
+    which = which or shutil.which
+    names = spec['commands']
+    codex = spec['id'] == 'codex'
+    if codex:
+        if sys.platform == 'darwin':
+            names = (*names, str(APPS_DIR / 'ChatGPT.app/Contents/Resources/codex-cli/bin/codex'))
+        names = (*names, str(Path.home() / '.local/bin/codex'))
+    blocked = ''
+    for name in names:
+        path = which(name)
+        if not path:
+            continue
+        if codex and sys.platform == 'darwin' and assess and not gatekeeper_verdict(path)['ok']:
+            blocked = blocked or path
+            continue
+        return ('codex' if codex else name), path
+    # Keep the first blocked path visible in Settings so the user can repair it.
+    return ('codex', blocked) if blocked else ('', '')
+
+
 def detect(which=None, find_apps=None, home=None):
     """Return one dict per known agent. ``which``/``find_apps``/``home`` are injectable for tests."""
-    which = which or shutil.which
     find_apps = find_apps or (lambda: True)
     rows = []
     for spec in AGENTS:
-        command = path = version = ''
-        for name in spec['commands']:
-            found = which(name)
-            if found:
-                command, path = name, found
-                version = _run_version(path)
-                break
+        command, path = _find_command(spec, which)
+        version = _run_version(path) if path else ''
         app_name = app_path = ''
         if find_apps():
             for name in spec['apps']:
@@ -387,12 +399,17 @@ def detect(which=None, find_apps=None, home=None):
 
 
 def _command_for(spec, which=None):
-    which = which or shutil.which
-    for name in spec['commands']:
-        found = which(name)
-        if found:
-            return found
-    return ''
+    return _find_command(spec, which)[1]
+
+
+def checked_command(spec):
+    """Use the same executable as Settings for chat, login, CLI runs and app-server."""
+    exe = _command_for(spec)
+    if exe and os.name != 'nt':
+        gate = gatekeeper_verdict(exe)
+        if not gate['ok']:
+            raise ValueError(f'{spec["name"]} 被 macOS 拦截，无法启动。{gate["reason"]}{gate["fix"]}')
+    return exe
 
 
 def _enabled(root, rows):
@@ -440,7 +457,7 @@ def brief(root):
     updates = cfg.get('agent_updates') if isinstance(cfg.get('agent_updates'), dict) else {}
     installed = enabled = count = 0
     for spec in AGENTS:
-        present = bool(_command_for(spec) or any(_app_path(name) for name in spec['apps']))
+        present = bool(_find_command(spec, assess=False)[1] or any(_app_path(name) for name in spec['apps']))
         installed += present
         on = bool(present and stored.get(spec['id']) is True)
         enabled += on
@@ -474,13 +491,9 @@ def require_ready(root, ident):
     spec = BY_ID.get(str(ident))
     if not spec:
         raise ValueError('未知的外部智能体。')
-    exe = _command_for(spec)
+    exe = checked_command(spec)
     if not (exe or any(_app_path(name) for name in spec['apps'])):
         raise ValueError(f'本机未安装 {spec["name"]}。请先到「设置 → 外部智能体」查看安装步骤。')
-    if exe and os.name != 'nt':
-        gate = gatekeeper_verdict(exe)
-        if not gate['ok']:
-            raise ValueError(f'{spec["name"]} 被 macOS 拦截，无法启动。{gate["reason"]}{gate["fix"]}')
     cfg = configuration(root)
     stored = cfg.get('agents') if isinstance(cfg.get('agents'), dict) else {}
     if stored.get(spec['id']) is not True:

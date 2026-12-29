@@ -26,7 +26,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 from ai_work_tasks.runtime import atomic, disk_lock, json_text, now
-from ai_work_tasks.tasks.work_task_development import codex_command
 from ai_work_tasks.integrations import workspace_agents as agents, workspace_accounts as accounts
 
 MAX_SESSIONS = 80
@@ -274,15 +273,17 @@ def provider_rows(root):
         row = by_id.get(ident) or {}
         installed, login = bool(row.get('installed')), row.get('login') or 'out'
         enabled = bool(row.get('enabled'))
-        usable = installed and enabled and login != 'out'
         if not installed:
             pstate, reason = 'missing', '本机未安装，请到「设置 → 外部智能体」查看安装步骤'
         elif not enabled:
             pstate, reason = 'off', '默认停用，请到「设置 → 外部智能体」确认启用'
+        elif row.get('blocked'):
+            pstate, reason = 'blocked', (row.get('gatekeeper') or {}).get('reason') or '请到「设置 → 外部智能体」查看处理方法'
         elif login == 'out':
             pstate, reason = 'login', '未登录，请到「设置 → 外部智能体」登录'
         else:
             pstate, reason = 'ready', ''
+        usable = pstate == 'ready'
         exe = row.get('path') or ''
         if ident == 'codex':
             models = _codex_models()
@@ -326,13 +327,7 @@ def _env():
 
 def _exe(ident):
     spec = agents.BY_ID.get(ident)
-    exe = agents._command_for(spec) if spec else ''
-    if not exe and ident == 'codex':
-        try:
-            exe = codex_command()[0]
-        except (OSError, ValueError, IndexError):
-            exe = ''
-    return exe
+    return agents.checked_command(spec) if spec else ''
 
 
 def _valid_model(model):
@@ -580,18 +575,15 @@ def _stop_process(process):
             pass
 
 
-# Negative return codes are signals (Popen: -9 = SIGKILL, -15 = SIGTERM). On macOS a -9 right
-# after launch usually means Gatekeeper killed an un-notarised binary; explain that instead of
-# printing a bare number.
+# A signal identifies how the process ended, not the cause.
 _SIGNALS = {9: 'SIGKILL', 15: 'SIGTERM', 6: 'SIGABRT', 11: 'SIGSEGV'}
 
 
 def _exit_error(ident, code):
     name = PROVIDER_NAMES.get(ident, ident)
     sig = -code if code < 0 else 0
-    if sig == 9 and os.name != 'nt' and ident == 'codex':
-        return (f'{name} 进程刚启动就被系统强制结束（SIGKILL）。这通常是 macOS Gatekeeper 拦截了未经公证的 '
-                f'{name} 二进制（屏幕上会有「已阻止恶意软件」提示）。请到「设置 → 外部智能体」查看处理方法。')
+    if sig == 9 and ident == 'codex':
+        return f'{name} 进程被强制结束（SIGKILL）。请到「设置 → 外部智能体」检查实际使用的版本和路径。'
     if sig in _SIGNALS:
         return f'{name} 进程被系统结束（{_SIGNALS[sig]}），未能完成回答。'
     return f'运行失败（退出码 {code}）。'

@@ -2594,13 +2594,13 @@ function agentPanel(row) {
   const gate = row.gatekeeper || {};
   const blocked = row.state === 'blocked';
   const line = !row.installed ? '未安装：按下面的步骤安装后再回来启用。'
-    : blocked ? '已被 macOS 拦截：该工具的二进制未经 Apple 公证，系统会在启动时弹「已阻止恶意软件」并终止进程。按下面「处理方法」解除一次即可。'
+    : blocked ? (gate.reason || 'macOS 已拦截该工具，请查看下方处理方法。')
     : row.state === 'login' ? '已安装但未登录：点右侧「登录」完成登录，启用后即可使用。'
     : row.state === 'off' ? '已安装，默认停用：确认已安装并登录后，打开右侧开关启用。'
     : '环境已就绪：已安装、已登录并已启用，任务里可以选择这个工具。';
   const install = row.install ? codeLine(row.install)
     : `<p>这个工具通过桌面应用分发，请从${row.docs ? `<a href="${h(row.docs)}" target="_blank" rel="noopener">官网</a>` : '官网'}下载安装并登录。</p>`;
-  const canRun = LOGIN_AGENTS.includes(row.id);
+  const canRun = !row.blocked && LOGIN_AGENTS.includes(row.id);
   const login = row.login === 'in'
     ? `<p class="agent-login-ok">${icon('check')}已检测到登录${row.login_account ? `：${h(row.login_account)}` : ''}。已登录的工具可以直接在会话里使用，不需要在这里绑定账号。</p>
        ${canRun ? `<div class="agent-step-actions">${button('agent-login-start', '重新登录', 'key', '', `data-agent="${h(row.id)}"`)}</div>` : ''}`
@@ -2611,9 +2611,10 @@ function agentPanel(row) {
          <button type="button" class="quiet" data-action="agent-login-refresh" data-agent="${h(row.id)}">${icon('sync')}刷新登录状态</button>
        </div>`;
   const gateBlock = blocked ? `<div class="agent-step"><h4>处理方法</h4>
-      <p>${h(gate.reason || '')}</p>
-      ${codeLine(`xattr -dr com.apple.quarantine "${gate.path || ''}"`)}
-      <p class="hint">执行后点「重新检测」。也可以打开「系统设置 → 隐私与安全性」，在拦截提示下方点「仍要打开」。在解除之前，本产品不会自动启动这个工具，避免反复弹窗。</p></div>` : '';
+      ${gate.fix_command
+        ? `<p>核实工具来源后，可在「系统设置 → 隐私与安全性」查看拦截提示，或执行以下命令，再点「重新检测」。</p>${codeLine(gate.fix_command)}`
+        : `<p>${h(gate.fix || '请从官方渠道更新该工具，然后重新检测。')}</p>`}
+    </div>` : '';
   return `<div class="agent-panel">
     <p class="agent-ready ${ready ? 'ok' : (blocked ? 'blocked' : '')}">${icon(ready ? 'check' : 'ai')}<span>${h(line)}</span></p>
     <dl class="agent-detail">
