@@ -248,7 +248,7 @@ const search = placeholder => `<label class="search">${icon('search')}<input typ
 
 let state, task, library, selectedRole, preview, page='home', tab='', query='', project='', scope='open', skillScope='';
 /* 设置中心当前子页与外部智能体探测结果（进入「外部智能体」时按需读取）。 */
-let settingsSection = 'appearance', agentsState = null, accountsState = null;
+let settingsSection = 'appearance', agentsState = null, accountsState = null, archiveQuery = '';
 let appUpdate = null, appUpdateChecking = false, appUpdateInstalling = false;
 let expandedAgents = new Set();
 /* 会话页由 Vue 渲染（frontend/src/features/chat）：流式线程、会话树、输入区都在 bundle 里。
@@ -257,6 +257,42 @@ let chatMount = null;
 let chatPendingKey = '';   // 进入会话页时要打开的会话 id / 'new' / 'task:<key>:<name>'
 let loginAgent = '', loginJob = null, loginTimer = 0, loginNotified = false;
 const LOGIN_AGENTS = ['codex', 'claude', 'cursor'];
+/* 工作台 / 我的任务 / Bug 三个页面由 Vue 渲染（frontend/src/features/{dashboard,tasks,bugs}）。
+   壳层只保留：挂载点、导航、CSRF token、传输函数、旧版任务编辑表单与工时区、各种弹窗。 */
+let dashboardMount = null, tasksMount = null, bugsMount = null;
+/* 任务页筛选状态由 Vue store 持有；壳层只记住「进入任务页时要打开哪个任务 / 哪个分类与周」。 */
+let tasksPendingKey = '', dashboardPendingScope = '', dashboardPendingWeek = '';
+function unmountDashboard() { if (dashboardMount) { try { dashboardMount.unmount(); } catch {} dashboardMount = null; } }
+function unmountTasks() { if (tasksMount) { try { tasksMount.unmount(); } catch {} tasksMount = null; } }
+function unmountBugs() { if (bugsMount) { try { bugsMount.unmount(); } catch {} bugsMount = null; } }
+function unmountFeaturePages() { unmountDashboard(); unmountTasks(); unmountBugs(); }
+/* 旧壳层 ``post`` 带角色与 CSRF；Vue 各模块通过这个 transport 复用它，``day-state`` 转发到工时 GET。 */
+function featureTransport(action, body) {
+  if (action === 'day-state') return request('/api/work-tasks');
+  return post(action, body);
+}
+function dashboardSeed() {
+  return {
+    tasks: state.tasks || [], usage: state.usage || null, chats: state.chats || null, sync: state.sync || null,
+    role: currentRole(), today: state.today, week: state.week, zentaoReady: !!state.connections?.zentao_ready,
+  };
+}
+function profileRows() {
+  return Object.values(state.profiles || {}).map(p => ({id: p.id, name: p.name || p.project || '', parent_id: p.parent_id || '', product_id: p.product_id || '', zentao_id: p.zentao_id || ''}));
+}
+function tasksSeed() {
+  return {
+    tasks: state.tasks || [], profiles: profileRows(),
+    role: currentRole(), today: state.today, week: state.week, zentaoReady: !!state.connections?.zentao_ready,
+    sync: state.sync || null, tools: (state.defaults && state.defaults.tools) || {},
+  };
+}
+function bugsSeed() {
+  return {
+    ready: !!state.connections?.zentao_ready, account: state.zentao_account || state.connections?.zentao_account || '',
+    profiles: profileRows().map(p => ({id: p.id, name: p.name})), sync: state.sync || null,
+  };
+}
 /* Bug 二级页面：读取指派给当前账号的禅道 Bug，绑定到任务 → 解决 → 记工时一条路。 */
 let bugsState = null, bugsError = '', bugsLoading = false, bugsQuery = '', bugsScope = 'active';
 const bugScopeSet = {
@@ -275,7 +311,7 @@ let weekState = null;
 let scoreAccount = '', scoreRange = {start: '', end: ''}, scoreDraft = null;
 const currentRole = () => state.role;
 const isAdmin = () => currentRole() === 'admin';
-const isList = () => ['tasks','archive'].includes(page);
+const isList = () => page === 'tasks';
 const isMine = stage => stage === currentRole() || (stage === 'release' && currentRole() === 'qa');
 const ref = () => ({key:task?.key || '', revision:task?.revision || ''});
 const formData = form => Object.fromEntries(new FormData(form));
@@ -614,42 +650,24 @@ function taskHoursList(rows) {
   const line = row => `<li class="hours-row ${isFinished(row) ? 'finished' : ''}"><button type="button" class="clip" data-action="nav" data-id="tasks" data-key="${h(row.key)}" title="${h(row.name)}">${h(row.name)}</button>${hoursCell(row)}</li>`;
   return `<ul class="hours-list">${open.map(line).join('')}${done.map(line).join('')}</ul>`;
 }
-function showHome() {
-  // Dashboard follows the same Monday–Sunday week as the task page (viewWeek), not a rolling 7 days.
-  const start = viewWeek || state.week;
-  const allRows = board?.tasks?.rows || board?.rows || [], hours = board?.tasks?.hours || board?.hours || {};
-  // Same set as the task page's 全部 for this week: the week's tasks + carried-over unfinished ones
-  // + finished history up to this week (what 已完成 shows there).
-  const rows = allRows.filter(r => inWeekView(r, start));
-  // The "本周任务工时" tile is about this week only; earlier finished tasks are not listed there.
-  const thisWeek = rows.filter(r => taskWeekOf(r) === start || taskScope(r) === 'open');
-  const days = Array.from({length: 7}, (_, i) => shiftDay(start, i));
-  const sum = list => Math.round(list.reduce((total, d) => total + (hours[d] || 0), 0) * 10) / 10;
-  const weekHours = sum(days), lastWeek = sum(days.map(d => shiftDay(d, -7))), todayHours = hours[state.today] || 0;
-  const trend = !lastWeek ? (weekHours ? '上周无记录' : '') : Math.abs(weekHours - lastWeek) < 0.05 ? '与上周持平'
-    : `较上周${weekHours > lastWeek ? '+' : '-'}${Math.round(Math.abs(weekHours - lastWeek) / lastWeek * 100)}%`;
-  const mine = rows.filter(r => !isFinished(r));
-  const missing = missingCore();
-  const metrics = [
-    ['tasks','进行中任务', mine.length, `${weekLabel(start).split(' · ')[0]} · 含上周遗留`, 'tasks'],
-    ['hours','本周工时', weekHours + 'h', `今天 ${todayHours}h · ${trend || '暂无对比'}`, 'clock'],
-    ['done','已完成', rows.filter(r => taskScope(r) === 'done').length, `另有 ${rows.filter(r => taskScope(r) === 'cancelled').length} 项已取消`, 'check'],
-    ['wait','待推进', mine.filter(r => !r.remaining || Number(r.remaining) > 0).length, '有剩余工时的任务', 'box'],
-  ];
-  const homeMetrics = [...metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
-      <span class="chip-icon">${icon(symbol)}</span><div><small>${label}</small><strong>${h(String(value))}</strong><p>${h(note)}</p></div></div>`).join(''), scoreMetric()];
-  $('#content').innerHTML = `<div class="page home-page">
-    <section class="hero"><div><p class="eyebrow">${dateLabel(state.today)} · 研发视角</p>
-      <h2>${rows.length ? `${greeting()}，今天有 ${mine.length} 项任务等你推进` : `${greeting()}，本周还没有任务`}</h2>
-      <p>${missing.length ? `还有 ${missing.length} 项核心配置未完成：${missing.join('、')}。完成后可以同步禅道、归集 Git 工时。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'}</p></div>
-    </section>
-    <section class="metrics-grid">${homeMetrics.join('')}</section>
-    <div class="home-grid">
-      <section class="tile"><div class="between"><h3>工时趋势 · 周一到周日</h3><small>合计 ${weekHours} 小时</small></div>${weekBars(hours, days)}</section>
-      <section class="tile"><div class="between"><h3>${h(weekLabel(start))}</h3><small>${thisWeek.length} 项任务</small></div>${taskHoursList(thisWeek)}</section>
-    </div>
-    <section class="tile"><div class="between"><h3>待我处理</h3>${button('nav','查看全部','tasks','text',data('tasks'))}</div>${todoList(rows)}</section>
-  </div>`;
+/* 工作台：Vue 挂载（frontend/src/features/dashboard）。``scoresOnly`` 只刷新壳层负责的能力评分卡。 */
+function showHome({scoresOnly=false}={}) {
+  const content = $('#content');
+  if (!content || !window.AIWFrontend?.mountDashboard) {
+    if (content && !scoresOnly) content.innerHTML = blank('前端资源缺失', 'aiw-frontend.js 未加载，请重新打包或刷新页面。');
+    return;
+  }
+  if (scoresOnly) {
+    const slot = $('#score-slot');
+    if (slot) slot.innerHTML = scoreMetric();
+    return;
+  }
+  if (!dashboardMount) {
+    content.innerHTML = '<div id="dashboard-vue"></div>';
+    dashboardMount = window.AIWFrontend.mountDashboard($('#dashboard-vue'), icons, featureTransport, dashboardSeed());
+  } else dashboardMount.update(dashboardSeed());
+  const slot = $('#score-slot');
+  if (slot) slot.innerHTML = scoreMetric();
 }
 const taskScope = t => TaskScope.scopeOf(t);
 const inWeekView = (t, week) => TaskScope.inWeekView(t, week);
@@ -827,6 +845,7 @@ function statusbar() {
       <div id="sb-usage" class="sb-usage"></div>
     </div>
     <span class="sb-spacer"></span>
+    <div id="sb-sync" class="sb-sync-status"></div>
     <div class="sb-actions">
       ${mini('day-open','今日工时','clock',data(state.today))}
       ${mini('new','新建任务','plus')}
@@ -881,7 +900,9 @@ function shell() {
   // Every shell rebuild replaces the DOM: drop the Vue instances that lived in it first.
   unmountAccounts();
   unmountUsage();
+  unmountSyncStrip();
   unmountChat();
+  unmountFeaturePages();
   if (!role || page === 'roles') return rolePicker();
   if (!state.setup?.ready) return setupPage();
   const active = openTaskCount(state.week);
@@ -893,7 +914,6 @@ function shell() {
   const headerActions = {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
-    archive:button('nav','我的任务','back','',data('tasks')),
     bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
     sessions:'',
     profiles:button('profile',isAdmin()?'绑定产品':'新建产品','plus','primary'),
@@ -915,7 +935,6 @@ function shell() {
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('bugs','bug')}
       ${nav('profiles','folder')}
-      ${nav('archive','archive')}
       <small>工作空间</small>
       ${chatsNav()}
     </nav>`}
@@ -928,12 +947,39 @@ function shell() {
   <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
   <div id="content" class="${list ? 'split' : page === 'sessions' ? 'chat-host' : 'scroll'}"></div></main>
   ${statusbar()}</div>`;
-  // The shell replaced the whole DOM: re-mount the Vue status-bar strip on the fresh element.
+  // The shell replaced the whole DOM: re-mount the Vue status-bar strips on the fresh elements.
   mountUsageStrip();
+  mountSyncStrip();
+}
+/* 底部状态栏的「禅道同步」指示：与工作台 / 任务 / Bug 页共用同一个同步 store。 */
+let syncMount = null;
+function unmountSyncStrip() { if (syncMount) { try { syncMount.unmount(); } catch {} syncMount = null; } }
+function mountSyncStrip() {
+  unmountSyncStrip();
+  const el = $('#sb-sync');
+  if (!el) return;
+  if (window.AIWFrontend?.mountSyncStatus) {
+    syncMount = window.AIWFrontend.mountSyncStatus(el, icons, state.sync || null);
+    return;
+  }
+  el.innerHTML = state.sync?.at ? `<span class="sync-status ok compact" title="${h(syncSummaryText())}">${icon('check')}<span class="sync-text">${h(syncTimeText())}</span></span>` : '';
+}
+function syncSummaryText() {
+  const steps = (state.sync?.steps || {});
+  return Object.values(steps).map(s => s?.message || '').filter(Boolean).join(' · ') || '禅道同步';
+}
+function syncTimeText() {
+  const at = state.sync?.at ? new Date(state.sync.at) : null;
+  if (!at || Number.isNaN(at.getTime())) return '尚未同步';
+  const diff = Date.now() - at.getTime();
+  if (diff < 60000) return '刚刚更新';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前更新`;
+  const hhmm = `${String(at.getHours()).padStart(2,'0')}:${String(at.getMinutes()).padStart(2,'0')}`;
+  return at.toDateString() === new Date().toDateString() ? `今天 ${hhmm} 更新` : `${at.getMonth()+1}/${at.getDate()} ${hhmm} 更新`;
 }
 function resetFilters(keepWeek=false) {
   query = project = '';
-  scope = page === 'archive' ? '' : 'open';
+  scope = 'open';
   if (!keepWeek) viewWeek = state.week;
   rowLimit=80;
 }
@@ -967,15 +1013,11 @@ async function navigate(next, key='', creating=false) {
       return;
     }
     if (page === 'overview') return navigate('home');
-    $('#content').innerHTML = '<div class="skeleton"><div class="bone title"></div><div class="card"></div><div class="card"></div></div>';
-    try { await loadBoard(); } catch (error) { notice(error.message, true); }
-    if (page === 'home') {
-      // Paint the dashboard first so the score card shows its own loading state; the score request can take up to ~90s.
-      showHome();
-      if (!scoreLoading && !scores) {
-        try { await loadScores(); } catch (error) { scores = {error: error.message}; }
-        if (page === 'home') showHome();
-      }
+    // 工作台由 Vue 渲染：先挂载（自带骨架），再由模块自己读取 pipeline / Bug；能力评分仍走旧接口。
+    showHome();
+    if (!scoreLoading && !scores) {
+      try { await loadScores(); } catch (error) { scores = {error: error.message}; }
+      if (page === 'home') showHome({scoresOnly: true});
     }
     return;
   }
@@ -1484,7 +1526,7 @@ function downloadCompetence() {
    Default scope is 进行中; finished tasks only show under 已完成. */
 function filtered() {
   const needle = query.toLowerCase().trim();
-  const want = page === 'archive' ? 'removed' : scope;
+  const want = scope;
   // 已删除 = 本机已归档的任务 (ZenTao-deleted tasks never reach the workbench; local hard delete is permanent).
   return state.tasks.filter(t => (want ? taskScope(t) === want : !t.archived) &&
     (want === 'removed' || inWeekView(t, viewWeek)) &&
@@ -1508,10 +1550,10 @@ function syncWeekCaption() {
   if (node) node.textContent = weekLabel(viewWeek) + (viewWeek === state.week ? ' · 本周' : '');
 }
 function listControls() {
-  const projects = [...new Set(state.tasks.filter(t=>t.project && t.archived === (page === 'archive')).map(t=>t.project))];
+  const projects = [...new Set(state.tasks.filter(t=>t.project && !t.archived).map(t=>t.project))];
   if (!projects.includes(project)) project = '';
   // 全部 first, but 进行中 stays the default selection (scope='open').
-  const scopes = page === 'archive' ? [['','全部']] : [['open','未完成'], ['done','已完成'], ['cancelled','已取消'], ['','全部'], ['removed','已归档']];
+  const scopes = [['open','未完成'], ['done','已完成'], ['cancelled','已取消'], ['','全部'], ['removed','已归档']];
   return `<div class="filters">${search('搜索任务、项目或编号')}
     <div class="inline">
       <div class="week-nav">${button('week-prev','‹','','mini','prev')}${weekPicker()}${button('week-next','›','','mini','next')}</div>
@@ -1538,10 +1580,14 @@ function listEmptyText() {
   if (scope === 'cancelled') return '这一周没有已取消的任务。';
   return '没有符合条件的任务。';
 }
+/* 列表由 Vue 渲染（frontend/src/features/tasks）；壳层只负责把最新 ``state.tasks`` 推给它。 */
 function refreshList() {
+  const count = $('#task-count');
+  if (count) count.textContent = openTaskCount(state.week) || '';
+  if (tasksMount) { tasksMount.update(tasksSeed()); return; }
+  // Legacy fallback (bundle missing): paint the rows the old way.
   if (!$('#rows')) return;
   const rows = filtered();
-  $('#task-count').textContent = openTaskCount(state.week) || '';
   const node = $('#rows');
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
@@ -1578,21 +1624,42 @@ function blank(title, sub, buttons='', role=currentRole()) {
   return `<div class="blank ${role}">${art(role)}<h2>${h(title)}</h2><p>${h(sub)}</p><div class="actions">${buttons}</div></div>`;
 }
 function welcome() {
-  if (page === 'archive') return blank('还没有归档任务','归档只收起本机任务，随时可以恢复。', button('nav','返回本周任务','back','',data('tasks')));
   const ready = state.connections.zentao_ready;
   return blank(ready ? '同步本周的禅道任务' : '从一项任务开始',
     ready ? '读取指派给你的任务和工时，保留已补充的本机资料。' : '连接禅道，获取指派给你的任务。也可以先建一项本机任务。',
     button(ready?'sync':'nav',ready?'同步禅道':'连接禅道',ready?'sync':'link','primary',ready?'':data('settings')+' data-section="connections"') + button('new','新建本机任务','plus'));
 }
 async function showList(key) {
-  const any = state.tasks.some(t => t.archived === (page === 'archive'));
-  if (!any) {
-    $('#content').innerHTML = welcome();
+  const content = $('#content');
+  if (!content) return;
+  tasksPendingKey = key || '';
+  if (window.AIWFrontend?.mountTasks) {
+    if (!tasksMount) {
+      content.innerHTML = '<div id="tasks-vue"></div>';
+      tasksMount = window.AIWFrontend.mountTasks($('#tasks-vue'), icons, featureTransport, tasksSeed());
+      if (dashboardPendingScope || dashboardPendingWeek) { tasksMount.applyFilters({scope: dashboardPendingScope, week: dashboardPendingWeek}); dashboardPendingScope = dashboardPendingWeek = ''; }
+      // Open the requested task (or the first row) now that the mount exists: the shell reads the
+      // detail and renders the legacy form; Vue would race its own mount if it did this itself.
+      const resumeKey = tasksMount.resume(tasksPendingKey);
+      tasksPendingKey = '';
+      if (resumeKey) void openTask(resumeKey);
+    } else {
+      tasksMount.update(tasksSeed());
+      const resumeKey = tasksMount.resume(tasksPendingKey);
+      tasksPendingKey = '';
+      if (resumeKey) void openTask(resumeKey);
+    }
+    // Today's hours badge on each row: loaded after the list is painted so a slow read never blocks it.
+    if (state.connections.zentao_ready) {
+      request('/api/work-tasks').then(d => { dayState = d; if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
+    }
     return;
   }
-  $('#content').innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
+  // ---- legacy fallback (bundle missing) ----
+  const any = state.tasks.some(t => !t.archived);
+  if (!any) { content.innerHTML = welcome(); return; }
+  content.innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
   refreshList();
-  // Today's hours badge on each row: loaded after the list is painted so a slow read never blocks it.
   if (page === 'tasks' && state.connections.zentao_ready) {
     request('/api/work-tasks').then(d => { dayState = d; if (page === 'tasks') refreshList(); }).catch(() => {});
   }
@@ -1600,6 +1667,29 @@ async function showList(key) {
   if (first) await openTask(first.key);
   else $('#detail').innerHTML = blank('没有匹配的任务', h(listEmptyText()), button('reset','清空筛选'));
 }
+/* Vue 任务页选中一行 → 壳层读取 detail 并把旧版表单 / 工时区渲染进 Vue 预留的容器。 */
+function onVueTaskOpen(e) {
+  const key = e.detail?.key || '';
+  if (page !== 'tasks' || !key) return;
+  void openTask(key);
+}
+/* Vue Bug 页绑定成功 → 打开所绑定任务（与旧版「绑定并打开任务」一致）；解决成功 → 提示并刷新工作台。 */
+function onVueBugBound(e) {
+  const key = e.detail?.key || '';
+  if (!key) return;
+  if (!leave()) return;
+  void (async () => {
+    try { state = await load(); } catch { /* keep the previous snapshot */ }
+    await navigate('tasks', key);
+  })();
+}
+function onVueBugResolved(e) {
+  notice(e.detail?.message || '已回写禅道。');
+  void load().then(next => { state = next; if (dashboardMount) dashboardMount.update(dashboardSeed()); if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
+}
+document.addEventListener('aiw:task-open', onVueTaskOpen);
+document.addEventListener('aiw:bug-bound', onVueBugBound);
+document.addEventListener('aiw:bug-resolved', onVueBugResolved);
 async function openTask(key,profile_id='',story_id='') {
   const version = ++generation;
   markDirty(false);
@@ -1608,17 +1698,30 @@ async function openTask(key,profile_id='',story_id='') {
   discardTaskDrawer();
   task = null;
   tab = '';
-  if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
-  $('#detail').innerHTML = loading('正在读取任务…');
-  const result = key ? await post('detail',{key}) : {task:{
-    key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
-  }};
+  const vue = !!tasksMount;
+  if (vue) {
+    // Vue owns the detail pane (hero + empty state); the shell only fills the form / week / footer slots.
+    if (!key && tasksMount) { tasksMount.select(''); await tasksMount.rendered(); }
+  } else {
+    if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
+    $('#detail').innerHTML = loading('正在读取任务…');
+  }
+  let result;
+  try {
+    result = key ? await post('detail',{key}) : {task:{
+      key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
+    }};
+  } catch (error) {
+    if (version === generation && tasksMount) tasksMount.showDetail(key, null, error.message);
+    throw error;
+  }
   if (version !== generation) return;
   task = result.task;
-  refreshList();
+  if (!vue) refreshList();
+  else if (tasksMount) await tasksMount.showDetail(key, result.task);
   renderTask();
-  if (!key) $('[name=name]').focus();
-  if (key) $('.row.selected')?.scrollIntoView({block:'nearest'});
+  if (!key) $('[name=name]')?.focus();
+  if (key && !vue) $('.row.selected')?.scrollIntoView({block:'nearest'});
 }
 
 function pipeline(stage) {
@@ -1844,7 +1947,7 @@ function renderTask(keepPosition=false) {
     </div>
     <div class="task-hero-actions">${heroActions(t)}</div>`}
   </div>`;
-  detail.innerHTML = `${hero}<div class="form-scroll" id="task-form-wrap" ${editing ? '' : 'hidden'}>${taskFormHTML(t)}</div>
+  const form = `<div class="form-scroll" id="task-form-wrap" ${editing ? '' : 'hidden'}>${taskFormHTML(t)}</div>
     <section class="task-week" id="task-week" ${editing ? 'hidden' : ''}>
       <div class="between"><h3>工时记录 <small class="week-caption">${h(weekLabel(task.week || state.week))}</small></h3><span class="basis" id="week-hours-hint"></span></div>
       <div id="task-week-rows" class="stack small-gap">${loading('正在读取工时…', true)}</div>
@@ -1857,6 +1960,13 @@ function renderTask(keepPosition=false) {
     </section>
     <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
+  if (tasksMount && $('#task-legacy-slot')) {
+    // Vue 已渲染 hero（或新建态的空 slot）；旧版表单 / 工时区 / footer 渲染进它预留的 slot
+    // （Vue 不会 patch 该 slot 的子节点，未保存的输入因此得以保留）。
+    $('#task-legacy-slot').innerHTML = form;
+  } else {
+    detail.innerHTML = `${hero}${form}`;
+  }
   wireSearchSelects(detail);
   updateContext();
   if (editing) {
@@ -2365,13 +2475,25 @@ function refreshBugRows() {
   const rows = bugFiltered();
   host.innerHTML = rows.map(bugRowHTML).join('') || `<div class="nothing">${(bugsState?.bugs || []).length ? '没有符合条件的 Bug。' : '禅道里没有指派给你的 Bug。'}</div>`;
 }
+/* Bug 页由 Vue 渲染（frontend/src/features/bugs）：列表、筛选、详情、绑定与解决对话框都在模块里；
+   壳层只负责挂载、导航与「绑定后打开任务」。旧版 ``bugsState`` 相关函数仅作为 bundle 缺失时的回退。 */
 function showBugs() {
+  const content = $('#content');
+  if (!content) return;
   if (!state.connections.zentao_ready) {
-    $('#content').innerHTML = blank('先把禅道连接配置好', 'Bug 页面会读取指派给你的禅道 Bug，并支持绑定任务、解决并回写。',
+    content.innerHTML = blank('先把禅道连接配置好', 'Bug 页面会读取指派给你的禅道 Bug，并支持绑定任务、解决并回写。',
       button('nav', '去配置连接', 'link', 'primary', data('settings') + ' data-section="connections"'));
     return;
   }
-  $('#content').innerHTML = `<div class="page bug-page"><div class="between"><div><h2>指派给我的 Bug</h2>
+  if (window.AIWFrontend?.mountBugs) {
+    if (!bugsMount) {
+      content.innerHTML = '<div id="bugs-vue"></div>';
+      bugsMount = window.AIWFrontend.mountBugs($('#bugs-vue'), icons, featureTransport, bugsSeed());
+    } else bugsMount.update(bugsSeed());
+    return;
+  }
+  // ---- legacy fallback (bundle missing) ----
+  content.innerHTML = `<div class="page bug-page"><div class="between"><div><h2>指派给我的 Bug</h2>
       <p class="hint" id="bug-sub" style="margin:2px 0 0">${bugSubtitleHTML()}</p></div></div>
     <div id="bug-list-wrap">${bugsListHTML()}</div></div>`;
   loadBugs();
@@ -2539,9 +2661,10 @@ function cards() {
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
 /* ========== 设置中心：左侧分组导航 + 右侧分段内容（结构取自 Antumi） ========== */
-const settingsTitle = {appearance:'外观', workspace:'本机工作区', skills:'Skills 仓库', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
+const settingsTitle = {appearance:'外观', workspace:'本机工作区', archive:'已归档任务', skills:'Skills 仓库', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
 const settingsGroups = [
   ['个性化', [['appearance', '外观', 'pen'], ['workspace', '本机工作区', 'code']]],
+  ['数据', [['archive', '已归档任务', 'archive']]],
   ['扩展', [['skills', 'Skills 仓库', 'books'], ['agents', '外部智能体', 'ai'], ['accounts', '账号', 'account']]],
   ['连接与设备', [['connections', '连接配置', 'link']]],
   ['其他', [['about', '关于', 'notes']]],
@@ -2807,6 +2930,18 @@ async function openChatForTask(taskKey) {
   if (existing) { if (leave()) await navigate('sessions', existing.id); return; }
   if (!leave()) return;
   await navigate('sessions', `task:${encodeURIComponent(taskKey)}:${encodeURIComponent(found.name || taskKey)}`);
+}
+/* 从 Bug 进入会话：已绑定任务 → 走任务的会话入口；未绑定 → 以 Bug 编号 + 标题新建会话（cwd 留空）。 */
+async function openChatForBug(id) {
+  if (!id) return;
+  const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id));
+  // Vue 列表里每张已绑定的 Bug 卡都带「打开任务」按钮；旧版列表则从 bugsState 取。
+  const boundNode = document.querySelector(`[data-bug="${CSS.escape(String(id))}"] [data-action="bug-open-task"]`);
+  const boundKey = row?.bound?.key || boundNode?.dataset?.key || '';
+  if (boundKey) return openChatForTask(boundKey);
+  const title = row?.title || document.querySelector(`[data-bug="${CSS.escape(String(id))}"] h3`)?.textContent?.trim() || '';
+  if (!leave()) return;
+  await navigate('sessions', `bug:${encodeURIComponent(id)}:${encodeURIComponent(title)}`);
 }
 /* 新建会话：cwd 可选（从目录树的项目行或某个子项目进来）。 */
 async function openChatForNew(key = '', cwd = '') {
@@ -3158,6 +3293,24 @@ function connectionsSection() {
       <div class="between"><small>本机数据 · ${h(state.directory)}</small>${button('connections-save','保存设置','check','primary')}</div>
     </form>`;
 }
+/* 已归档任务：从主菜单移入设置（统一入口），仍可查询、恢复与永久删除；归档只收起本机副本，禅道与工时记录不变。 */
+function archiveSection() {
+  const rows = (state.tasks || []).filter(t => t.archived).sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  const q = (archiveQuery || '').trim().toLowerCase();
+  const shown = q ? rows.filter(t => [t.name, t.key, t.project, t.id, t.story].some(v => String(v || '').toLowerCase().includes(q))) : rows;
+  const list = shown.map(t => `<div class="settings-row archive-row" data-id="${h(t.key)}">
+      <div class="settings-row-text"><div class="settings-row-label">${h(t.name || t.key)}${t.id ? ` <small class="muted">#${h(t.id)}</small>` : ''}</div>
+        <p class="settings-row-description">${h(t.project || '')}${t.status ? ` · ${h(t.status)}` : ''}${t.week ? ` · ${h(t.week)}` : ''}${t.archived_at ? ` · 归档于 ${h(String(t.archived_at).slice(0, 10))}` : ''}</p></div>
+      <div class="settings-row-control">${button('archive-restore','恢复','back','quiet',data(t.key))}${button('archive-delete','永久删除','trash','danger quiet',data(t.key))}</div></div>`).join('');
+  return `${settingsHeader('已归档任务', '归档只收起本机副本，禅道任务与每日工时记录保持不变；恢复后回到任务清单。')}
+    <section class="settings-subsection"><div class="settings-card">
+      <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">搜索</div>
+        <p class="settings-row-description">按名称、编号或项目查找已归档任务。</p></div>
+        <div class="settings-row-control"><input type="search" id="archive-search" placeholder="名称 / 编号 / 项目" value="${h(archiveQuery)}" data-vue="1" aria-label="搜索已归档任务"></div></div>
+      ${rows.length ? `<div class="archive-list">${list || '<p class="settings-row-description pad">没有匹配的归档任务。</p>'}</div>`
+        : '<p class="settings-row-description pad">还没有归档任务。</p>'}
+    </div></section>`;
+}
 function aboutSection() {
   const role = currentRole();
   const update = appUpdate || state.app_update || {};
@@ -3259,6 +3412,7 @@ async function installAppUpdate() {
 }
 function settingsBody() {
   if (settingsSection === 'workspace') return workspaceSection();
+  if (settingsSection === 'archive') return archiveSection();
   if (settingsSection === 'skills') return skillsSection();
   if (settingsSection === 'agents') return agentsSection();
   if (settingsSection === 'accounts') return accountsSection();
@@ -3453,6 +3607,8 @@ async function synchronize(links, {background=false}={}) {
   const version = generation;
   syncing = true;
   function progress() {
+    // The Vue pages (dashboard / tasks / Bugs / status bar) share the sync store: tell it too.
+    document.dispatchEvent(new CustomEvent('aiw:syncing', { detail: { syncing } }));
     // Only text buttons get their label swapped; icon-only buttons (status bar) keep their icon
     // and just show the spinner, so nothing is squeezed or overwritten.
     $$('[data-action=sync]').forEach(b=>{
@@ -3480,7 +3636,16 @@ async function synchronize(links, {background=false}={}) {
     state.tasks = next.tasks;
     state.week = next.week;
     board = overview = null;
-    if (page === 'home') { await loadBoard(); showHome(); }
+    // Vue 页面各自持有快照：推最新 tasks / sync 给它们，再按需重读 pipeline / Bug。
+    if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
+    if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
+    if (tasksMount) {
+      tasksMount.update(tasksSeed());
+      if (explicit) resetFilters();
+      if (version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
+        if (explicit && result.keys[0]) { tasksPendingKey = result.keys[0]; tasksMount.select(result.keys[0]); void openTask(result.keys[0]); }
+      }
+    } else if (page === 'home') { await loadBoard(); showHome(); }
     else if (page==='tasks' && version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
       if (explicit) resetFilters();
       await showList(explicit ? result.keys[0] : id);
@@ -3583,15 +3748,22 @@ async function chooseRole(role) {
    and nothing is awaited by navigation, so the page never blocks on the VPN. The manual
    「同步禅道」/「同步禅道归属」/「刷新 Bug」buttons stay and share the same guards. */
 let autoSyncJob = null;
+/* 登录后的后台同步：走统一的 ``sync-all``（任务 → 项目树归属 → Bug），一次请求、一次持久化摘要。
+   完成后把最新快照推给当前挂载的 Vue 页面；任何一步失败都只记录在 ``state.sync``，不阻塞页面。 */
 function autoSyncAfterLogin() {
   // Personal workbench only: the admin console has its own 「刷新工作流」 and no personal task list.
   if (autoSyncJob || isAdmin() || !state.setup?.ready || !state.connections?.zentao_ready) return autoSyncJob;
   autoSyncJob = (async () => {
     try {
       if (!syncing) await synchronize(undefined, {background:true});
-      try { await post('project-sync',{background:true}); state = await load(); } catch { /* manual button reports */ }
-      await loadBugs(false, true);
-      if (page === 'profiles' && typeof projectList === 'function') projectList();
+      try {
+        await post('sync-all',{background:true});
+        state = await load();
+        if (dashboardMount) dashboardMount.update(dashboardSeed());
+        if (tasksMount) tasksMount.update(tasksSeed());
+        if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
+        if (page === 'profiles' && typeof projectList === 'function') projectList();
+      } catch { /* background: stay quiet, the manual buttons surface errors */ }
     } catch { /* background: stay quiet, the manual buttons surface errors */ }
     finally { autoSyncJob = null; }
   })();
@@ -3884,21 +4056,42 @@ async function dispatch(b) {
     }
     case 'chat-open-task': if (leave()) await navigate('tasks', id); break;
     case 'task-chat': await openChatForTask(id || b.dataset.key || ''); break;
-    case 'bugs-refresh': await loadBugs(); break;
+    case 'bugs-refresh':
+      if (bugsMount) { await bugsMount.refresh(false); if (page === 'bugs') bugsMount.update(bugsSeed()); }
+      else await loadBugs();
+      break;
     case 'bug-scope':
+      if (bugsMount) break;
       bugsScope = ['active', 'resolved', 'closed'].includes(id) ? id : 'active';
       if (page === 'bugs' && $('#bug-list-wrap')) $('#bug-list-wrap').innerHTML = bugsListHTML();
       break;
-    case 'bug-detail-open': await openBugDetail(id); break;
-    case 'bug-bind-open': bugBindDialog(id); break;
+    case 'bug-detail-open': if (bugsMount) { bugsMount.openDetail(id); break; } await openBugDetail(id); break;
+    case 'bug-bind-open': if (bugsMount) { bugsMount.openBind(id); break; } bugBindDialog(id); break;
     case 'bug-bind-submit': await bugBindSubmit(id); break;
     case 'bug-resolve-open':
       if (!id) break;
+      if (bugsMount) { bugsMount.openResolve(id); break; }
       if (modal.open) closeModal(true);
       bugResolveDialog(id);
       break;
     case 'bug-resolve-submit': await bugResolveSubmit(id); break;
     case 'bug-open-task': bugOpenTask(b.dataset.key || id); break;
+    /* 从 Bug 进入会话：有绑定任务就走任务的会话入口；否则按 Bug 新建（cwd 留空，任务名带 Bug 编号）。 */
+    case 'bug-chat': await openChatForBug(id); break;
+    /* 工作台（Vue）统计卡 / 待办行 / 最近会话：进入相应页面并预选。 */
+    case 'dashboard-metric': {
+      const target = b.dataset.page || 'tasks';
+      if (target === 'bugs') { if (leave()) await navigate('bugs'); break; }
+      if (target === 'sessions') { if (leave()) await navigate('sessions', b.dataset.key || 'new'); break; }
+      if (!leave()) break;
+      dashboardPendingScope = b.dataset.scope || '';
+      dashboardPendingWeek = b.dataset.week || '';
+      await navigate('tasks');
+      break;
+    }
+    case 'dashboard-task': if (leave()) await navigate('tasks', id); break;
+    case 'dashboard-bug': if (leave()) { await navigate('bugs'); bugsMount?.openDetail(id); } break;
+    case 'dashboard-chat': if (leave()) await navigate('sessions', id); break;
     case 'agent-toggle': {
       const enabled = b.getAttribute('aria-checked') !== 'true';
       if (enabled) {
@@ -4014,6 +4207,22 @@ async function dispatch(b) {
       if ((settingsSection === 'skills' || settingsSection === 'workspace') && !library) { $('#content').innerHTML = loading('正在读取规范…'); await readLibrary(); }
       showSettings();
       break;
+    case 'archive-restore':
+    case 'archive-delete': {
+      // Settings → 已归档任务: independent of the currently open task, so the key comes from the button.
+      const row = (state.tasks || []).find(t => t.key === id);
+      if (!row) { notice('任务不存在，可能已被其他窗口处理。', true); break; }
+      if (action === 'archive-delete' && !confirm(`永久删除「${row.name || id}」？\n\n本机副本、工时草稿和附件会被清除，无法恢复。禅道里的任务不受影响。`)) break;
+      b.disabled = true;
+      try {
+        await post(action === 'archive-restore' ? 'restore' : 'task-delete', {key: id, revision: row.revision || ''});
+        state = await load();
+        notice(action === 'archive-restore' ? '任务已恢复到清单。' : '任务已永久删除。');
+      } catch (error) { notice(error.message, true); }
+      finally { b.disabled = false; }
+      if (page === 'settings' && settingsSection === 'archive') renderSettingsBody();
+      break;
+    }
     case 'agents-refresh':
       agentsState = null;
       renderSettingsBody();
@@ -4423,6 +4632,18 @@ document.addEventListener('input',event=>{
   if (el.id==='bug-search') {
     bugsQuery = el.value;
     refreshBugRows();
+    return;
+  }
+  if (el.id==='archive-search') {
+    // Re-render only the rows so the caret in the search box is not lost.
+    archiveQuery = el.value;
+    const host = $('.archive-list');
+    if (host && page === 'settings' && settingsSection === 'archive') {
+      const fresh = document.createElement('div');
+      fresh.innerHTML = archiveSection();
+      const next = $('.archive-list', fresh);
+      if (next) { host.outerHTML = next.outerHTML; const again = $('#archive-search'); if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); } }
+    }
     return;
   }
   if (el.id==='project') {

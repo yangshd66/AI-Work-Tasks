@@ -1,6 +1,10 @@
 /** Entry of the Vue 3 bundle the legacy shell loads as ``AIWFrontend``.
  *
- *  Three screens are rendered by Vue:
+ *  Six screens are rendered by Vue:
+ *  - the dashboard (工作台): ``mountDashboard`` loads the task board + Bugs itself and shares the
+ *    ZenTao sync state with the task / Bug pages and the status bar;
+ *  - the task list (我的任务): ``mountTasks`` renders list + detail, the shell keeps the edit dialogs;
+ *  - the Bug list (Bug): ``mountBugs`` with the same shared sync state;
  *  - the project list (产品 / 项目 page): the shell mounts it on ``#content`` through
  *    ``mountProjects`` and keeps feeding it the workspace snapshot;
  *  - accounts + usage (设置 → 账号 and the status-bar account segment): both mount from the same
@@ -16,5 +20,10 @@ export { mountAccounts, mountUsageStrip, type AccountsMount } from '../features/
 export type { AccountsState } from '../features/accounts/store'
 export { mountChat, type ChatMount } from '../features/chat/mount'
 export type { ChatRuntime } from '../features/chat/store'
+export { mountDashboard, type DashboardMount } from '../features/dashboard/mount'
+export type { DashboardSeed } from '../features/dashboard/store'
+export { mountTasks, type TasksMount } from '../features/tasks/mount'
+export { mountBugs, type BugsMount } from '../features/bugs/mount'
+export { mountSyncStatus, type SyncStatusMount } from '../features/work-index/mount'
 export { fetchWorkIndex } from '../features/work-index/api'
 export { buildWorkIndexView } from '../features/work-index/selectors'

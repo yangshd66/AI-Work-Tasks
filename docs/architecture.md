@@ -17,12 +17,13 @@ frontend/                        Vue 3 + TypeScript + Vite + Pinia
   src/api/                       统一 API 客户端与请求/响应解码
   src/shared/components/         可复用的基础按钮、图标、加载等视觉组件
   src/features/
-    work-index/
-      api.ts                     功能接口
+    work-index/  dashboard/  tasks/  bugs/  chat/  projects/  accounts/
+      api.ts                     功能接口（WorkspaceTransport 之上）
       types.ts                   请求/响应的类型契约
-      store.ts                   页面状态
+      store.ts                   页面状态（Pinia）
       selectors.ts               无 DOM 的业务展示计算
       components/                业务组件
+      mount.ts                   挂到旧壳层根元素，导出到 legacyBridge
 ai_work_tasks/
   __main__.py                    现有 HTTP、授权、API 入口
   domain/                        纯业务规则，无存储、HTTP 与进程依赖
@@ -52,6 +53,25 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 - CLI 协议事件与命令构造独立为无副作用模块；Codex 会话默认走 **常驻 `codex app-server`**（`agent_runtime/session.py`）：按「CLI 真实登录身份 + 本地账号 + 工作目录」隔离常驻进程，同一键复用初始化与 thread（`thread/start` / `thread/resume`），`item/agentMessage/delta` 逐字输出，`turn/completed` 的 completed / interrupted / failed 分别对应完成、停止、失败；`turn/interrupt` 取消，进程中断时报错而不重跑。**同一常驻进程上的多个会话按 threadId / turnId 订阅各自的事件**（`AppServerClient.subscribe(predicate)` inbox 分发），一个会话的回合不会把 delta 写进另一个会话。**只有 `turn/start` 之前的失败才回退到一次性的 `codex exec`**，回退时沿用原始消息，同一提示词不会执行两次。服务器发起的审批 / 提问一律拒绝，不自动放行；权限与 CLI 路径一致（`workspace-write` 沙箱、`on-request` 审批）。消息记录 `runtime`、`timing`（启动 / 首字 / 回合耗时；`startup_ms` 仅在真正测得时记录）和 `fallback` 原因。`APP_SERVER_ENABLED=False` 可整体回到 CLI。协议、复用、隔离、取消、断线和回退均有模拟服务测试，并以 PATH 注入的模拟 `codex` 对真实后端做过端到端验证（流式、停止、并发、SSE → 轮询降级、回退），不消耗模型额度。
 - 账号：「设为当前」对 Codex / Claude Code / Cursor 只是记录偏好，工具仍以本机登录身份回答。`accounts-state` 返回每行的 `identity`（工具当前登录身份）与 `identity_match`；仅当该行就是当前登录账号时允许切换，否则明确提示先「重新登录」。应用启动后（`TaskServer` 与页面初始化各触发一次，进程内去重）后台读取已登录工具的额度，不依赖进入设置页。
 - Python 源码模式在尚未构建前端时可使用旧页面；桌面打包必须先通过 TS 类型检查、前端测试和构建，包内必须包含 Vue 资源及第三方许可。构建使用现有兼容 Node，不改变用户全局安装。
+
+## 核心业务工作台迁移（工作台 / 我的任务 / Bug）
+
+三个页面按同一接入模式迁入 Vue：`frontend/src/features/<模块>/` = `types.ts` + `api.ts` + `selectors.ts`（纯函数，vitest）+ `store.ts`（Pinia）+ `components/` + `mount.ts`；旧壳层 `workspace.js` 只保留导航、CSRF、详情请求与复杂弹窗，页面函数在 `#content` 内挂到各自的根元素（`#dashboard-vue` / `#tasks-vue` / `#bugs-vue`），`navigate()` / `shell()` 重建 DOM 前先 `unmountX()`；bundle 缺失时回退旧 markup。
+
+**传输契约与挂载时序。** 所有 Vue 功能只依赖 `WorkspaceTransport = (action, body) => Promise<unknown>`，由壳层的 `featureTransport` 提供（`day-state` 走 `GET /api/work-tasks`，其余 `post(action, body)`），不拼接 URL、不持有 Token。壳层先 `app.mount(el)` 再 `configure(transport, seed)`，因此 **组件 `onMounted` 里的首屏加载必须先 `await nextTick()` 等待 transport**（三个 store 统一提供 `start()`）；直接在 `onMounted` 发请求会读到 null transport 而显示空态。
+
+**Vue ↔ 壳层的两种衔接方式。**
+
+- 槽位模式（任务页）：Vue 只渲染列表、筛选与 hero，并输出一个空的 `<div id="task-legacy-slot">`；壳层把旧版编辑表单 / 工时区 / footer 的 HTML 填进去。模板里该 slot 无子节点，Vue 不会 patch 其内容，**用户未保存的输入在 Vue 重渲染后依然保留**。为此 `showDetail(key, detail, message)` 与 `rendered()` 返回 `Promise`（`await nextTick()`），壳层 `await` 之后再填 slot。工作台的能力评分卡同理通过 `#score-slot`（`display: contents`）由壳层注入。
+- 事件桥：Vue → 壳层用 `document.dispatchEvent(new CustomEvent(...))`：`aiw:task-open {key}`（行点击后由壳层读详情）、`aiw:bug-bound {id,key}` / `aiw:bug-resolved {id,message}`（写回成功后壳层刷新通知）、`aiw:syncing {syncing}`（壳层 `synchronize()` 开始 / 结束时通知共享同步 store 显示 spinner）。按钮一律保留 `data-action` / `data-id`，让旧 `dispatch` 继续处理归档、删除、完成、进入会话等已有弹窗；Vue 内的搜索框加 `data-vue="1"` 让旧 `#search` 监听器跳过。需要 Vue 内部触发写回的场景（Bug 关联 / 解除 / 解决）用 `InjectionKey`（`bugs/actions.ts`，因 `<script setup>` 不能导出）由 `mount.ts` 提供实现，避免组件直接依赖壳层。
+
+**统一同步。** 服务端 `sync-all` 用同一个禅道客户端（60s 缓存）一次完成 `connections.sync → merge_project_work → bugs + annotate_bugs`，`record_sync` 持久化到 `state.sync`；登录后 `autoSyncAfterLogin` 后台调用，各页面从同一份快照读取，不重复请求。前端 `features/work-index/sync.ts` 的 `useSyncStore` 是唯一的同步状态源（`meta / syncing / error / updatedAt / failed`，`run()` 复用 in-flight Promise），工作台、任务页、Bug 页和状态栏 `#sb-sync`（`mountSyncStatus`）都读它，因此一处刷新全部同步显示。Bug 归属由 `annotate_bugs` 给出 `bound`（人工绑定 `auto=false` 优先于自动识别）与 `owner`（`{profile_id, product_id, by}`）；无法核实的归属只报告不猜，写回禅道一律需要用户在对话框中明确确认。
+
+**失败即保留。** 刷新失败时 store 保留上一次有效 `state`，只设置 `error`，页面在列表顶部显示原因并提供重试；详情读取失败显示错误而不是空表单；`load()` 用序号丢弃旧响应，避免切换任务时被慢请求覆盖。
+
+**测试方式。** 纯规则（筛选、归属、周视图、状态文案）在 `selectors.test.ts` 中直接测；挂载行为用 `/* @vitest-environment jsdom */` 的 `mount.test.ts`：以 `createApp` + `createPinia` 挂载真实页面组件，用 fake transport 返回与 Python 端同形的脱敏载荷，按壳层同样的顺序「先 mount 再 configure」，断言 `data-action` 可被旧分发器识别、slot 存在且不被 patch、错误可见且保留旧数据。jsdom 不实现 `<dialog>.showModal()`，测试文件内以 polyfill 设置 `open` 属性。服务端 `tests/test_workspace.py::WorkspaceTests` 覆盖 `sync-all` 的拒绝路径（未连接禅道时不得写盘）。
+
+**已知后续。** 旧版 Bug 页的回退 markup 与函数（`bugsListHTML` 等）仍在 `workspace.js` 中，待确认所有安装都带 bundle 后可删；任务编辑表单与工时区仍是旧 markup 经 slot 注入，是下一步迁入 `features/tasks/components/` 的候选；能力评分卡仍由旧接口渲染。
 
 ## 迁移顺序及验收门槛
 

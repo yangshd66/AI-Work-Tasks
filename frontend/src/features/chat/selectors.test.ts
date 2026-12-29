@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, buildChatTree, byRecent, commandOf, fmtSeconds, fmtTiming, mentionAt, pendingToMessage } from './selectors'
+import { applyEvent, buildChatTree, byRecent, commandOf, fmtSeconds, fmtTiming, mentionAt, parseOpenKey, pendingToMessage } from './selectors'
 import type { ChatPending, ChatSessionSummary } from './types'
 import type { ProjectProfile, ProjectTask } from '../projects/types'
 
@@ -109,5 +109,22 @@ describe('composer helpers', () => {
     expect(fmtSeconds(23456)).toBe('23s')
     expect(fmtTiming({ startup_ms: 300, first_token_ms: 1200, turn_ms: 9000 })).toBe('启动 0.3s · 首字 1.2s · 回合 9.0s')
     expect(fmtTiming(undefined)).toBe('')
+  })
+})
+
+describe('parseOpenKey', () => {
+  it('treats a session id as a session and an empty key as "nothing specific"', () => {
+    expect(parseOpenKey('abc123')).toEqual({ kind: 'session', id: 'abc123' })
+    expect(parseOpenKey('')).toEqual({ kind: 'session', id: '' })
+    expect(parseOpenKey('new')).toEqual({ kind: 'new' })
+  })
+  it('decodes task:<key>:<name> including names that contain colons', () => {
+    expect(parseOpenKey('task:t1:%E7%99%BB%E5%BD%95%E9%A1%B5')).toEqual({ kind: 'task', key: 't1', name: '登录页' })
+    expect(parseOpenKey('task:k%3A1:a%3Ab%3Ac')).toEqual({ kind: 'task', key: 'k:1', name: 'a:b:c' })
+    expect(parseOpenKey('task:t9')).toEqual({ kind: 'task', key: 't9', name: '' })
+  })
+  it('decodes bug:<id>:<name> for a Bug that has no task binding yet', () => {
+    expect(parseOpenKey('bug:77:%E7%99%BB%E5%BD%95%E5%A4%B1%E8%B4%A5')).toEqual({ kind: 'bug', id: '77', name: '登录失败' })
+    expect(parseOpenKey('bug:77')).toEqual({ kind: 'bug', id: '77', name: '' })
   })
 })

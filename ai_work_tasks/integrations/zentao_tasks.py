@@ -54,6 +54,23 @@ def forget_lists():
     _LIST_CACHE.clear()
 
 
+def linked_bug_ids(value) -> list:
+    """Bug IDs a ZenTao task is linked to (``task.linkedBug``: a comma-separated string, a list or a
+    dict keyed by ID, depending on the build). Only explicit positive IDs count; anything else is []."""
+    if isinstance(value, dict):
+        value = list(value.keys())
+    if isinstance(value, (list, tuple, set)):
+        parts = [str(v.get('id') if isinstance(v, dict) else v) for v in value]
+    else:
+        parts = re.split(r'[,，\s]+', str(value or ''))
+    found = []
+    for part in parts:
+        part = part.strip()
+        if re.fullmatch(r'[1-9]\d{0,9}', part) and part not in found:
+            found.append(part)
+    return found
+
+
 class SameSiteRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urlsplit(req.full_url)[:2] != urlsplit(newurl)[:2]:
@@ -430,6 +447,7 @@ class ZenTao:
         if isinstance(story, dict) and not result['story']:
             result['story'] = plain_text(story.get('title'))
         result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
+        result['linked_bugs'] = linked_bug_ids(task.get('linkedBug'))
         return result
 
     def assigned(self, *, reuse=False):

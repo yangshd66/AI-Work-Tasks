@@ -19,6 +19,22 @@ export interface ChatTreeNode {
 export interface ChatTreeOther { sessions: ChatSessionSummary[] }
 export interface ChatTreeView { nodes: ChatTreeNode[]; other: ChatSessionSummary[] }
 
+/** Parse the shell's navigation key. ``task:<key>:<name>`` (both parts URI-encoded, the name may itself
+ * contain ``:``) asks for a new conversation bound to that task; ``new`` asks for a blank one; anything
+ * else is a session id (``''`` = "whatever is open / most recent"). */
+export function parseOpenKey(openKey: string): { kind: 'task'; key: string; name: string } | { kind: 'bug'; id: string; name: string } | { kind: 'new' } | { kind: 'session'; id: string } {
+  if (openKey.startsWith('task:')) {
+    const [, taskKey, ...rest] = openKey.split(':')
+    return { kind: 'task', key: decodeURIComponent(taskKey || ''), name: decodeURIComponent(rest.join(':') || '') }
+  }
+  if (openKey.startsWith('bug:')) {
+    const [, id, ...rest] = openKey.split(':')
+    return { kind: 'bug', id: decodeURIComponent(id || ''), name: decodeURIComponent(rest.join(':') || '') }
+  }
+  if (openKey === 'new') return { kind: 'new' }
+  return { kind: 'session', id: openKey }
+}
+
 /* Sessions are grouped by **sub project (node)**; the product (主项目) is the bracketed hint.
  * A session is placed through its task binding (task → profile → parent product / node) or, for
  * task-less sessions, through its working directory. Nodes with nothing in them are hidden. */

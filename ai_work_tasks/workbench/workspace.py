@@ -429,7 +429,7 @@ class Workspace:
                       library=library, connections=connections.settings(self.root), directory=str(self.root),
                       runs=self.runs.state(summary), setup=self.setup(local), app=self.app,
                       accounts=accounts.state(self.root), agents_brief=agents.brief(self.root),
-                      usage=usage_summary(data, now().date().isoformat()))
+                      usage=usage_summary(data, now().date().isoformat()), sync=local.get('sync') or {})
         try:
             result['chats'] = chat.brief(self.root)
         except (ValueError, OSError):
@@ -1139,6 +1139,80 @@ class Workspace:
                               'step': (task.get('workspace', {}).get('bugfix') or {}).get('step', '')}
         return bound
 
+    # ---- ZenTao ownership: Bug → product / sub project and Bug → task ----------------------
+
+    @staticmethod
+    def profile_index(local):
+        """Remote ID → profile, split by main project (product) and node (execution / project)."""
+        nodes = {str(p.get('zentao_id') or ''): p for p in local['profiles'].values()
+                 if p.get('parent_id') and p.get('zentao_id')}
+        products = {str(p.get('product_id') or ''): p for p in local['profiles'].values()
+                    if not p.get('parent_id') and p.get('product_id')}
+        return nodes, products
+
+    @classmethod
+    def bug_owner(cls, row, nodes, products):
+        """The product / node a Bug belongs to by **remote ID only** (execution → project → product).
+        ``None`` when nothing local matches: an unresolved Bug is reported, never guessed."""
+        ident = str(row.get('execution_id') or '')
+        node = nodes.get(ident) if ident else None
+        if node is None:
+            ident = str(row.get('project_id') or '')
+            node = nodes.get(ident) if ident else None
+        if node is not None:
+            return {'profile_id': node['id'], 'product_id': node.get('parent_id') or '', 'by': 'execution' if row.get('execution_id') else 'project'}
+        ident = str(row.get('product_id') or '')
+        product = products.get(ident) if ident else None
+        if product is not None:
+            return {'profile_id': product['id'], 'product_id': product['id'], 'by': 'product'}
+        return None
+
+    def bug_auto_task(self, bug_id_value, local, data, linked_from_tasks):
+        """Task a Bug can be *automatically* bound to. Only two unambiguous sources count:
+        1. a task whose ZenTao ``linkedBug`` names this Bug (passed in ``linked_from_tasks``);
+        2. nothing else — a same-name / same-module task is never assumed.
+        Returns ``{'key', 'task_id', 'name', 'week', 'step', 'auto': True}`` or ``{}``."""
+        for key in linked_from_tasks.get(bug_id_value, []):
+            record = self.records(local, data).get(key)
+            if not record:
+                continue
+            week, task = record
+            work = task.get('workspace') or {}
+            if work.get('archived') or task.get('archived'):
+                continue
+            progress = work.get('bugfix') or {}
+            if progress.get('bug') and progress['bug'] != bug_id_value:
+                continue  # already fixing another Bug
+            if self._task_closed(task, work):
+                continue
+            return {'key': key, 'task_id': '' if not key.startswith('zt-') else key[3:], 'name': task.get('name', ''),
+                    'week': week, 'step': progress.get('step', ''), 'auto': True}
+        return {}
+
+    def linked_bug_index(self, local, data):
+        """Bug ID → [task key] for every task whose ZenTao detail lists that Bug as linked."""
+        index = {}
+        for key, (week, task) in self.records(local, data).items():
+            for ident in (task.get('linked_bugs') or []):
+                index.setdefault(str(ident), []).append(key)
+        return index
+
+    def annotate_bugs(self, rows, local, data):
+        """Attach ``bound`` (manual or auto) and ``owner`` (product / node) to each Bug row."""
+        bound = self.bug_bound(local, data)
+        linked = self.linked_bug_index(local, data)
+        nodes, products = self.profile_index(local)
+        for row in rows:
+            key = str(row.get('id') or '')
+            manual = bound.get(key)
+            if manual:
+                row['bound'] = dict(manual, auto=False)
+            else:
+                row['bound'] = self.bug_auto_task(key, local, data, linked)
+            owner = self.bug_owner(row, nodes, products)
+            row['owner'] = owner or {}
+        return rows
+
     # A Bug can only be bound to a task that is still open. Finished / paused / closed / cancelled
     # tasks stay in the list (so the user sees they exist) but are marked unselectable; ``pause``
     # counts as not selectable (user rule). ZenTao tasks carry ``status``; a local task is finished
@@ -1181,6 +1255,119 @@ class Workspace:
                           'selectable': status not in self.CLOSED_TASK_STATUS, 'bug': ''})
         return found
 
+    # ---- Unified ZenTao synchronisation --------------------------------------------------------
+
+    def merge_project_work(self, role, result):
+        """Mirror ``assigned_work`` output into the local tree (products / nodes) and bind every task
+        copy that has no ``profile_id`` yet. Runs under the store lock; ``result`` comes from a remote
+        read done *before* the lock. Returns what was created / linked / skipped."""
+        from ai_work_tasks.domain.work_index import merge_work_into_profiles
+        with self.store.lock():
+            local = self.read()
+            if local['role'] != role:
+                raise FileExistsError('当前角色发生变化，请刷新工作台。')
+            before_profiles = {**local, 'profiles': dict(local['profiles'])}
+            data = self.store.read()
+            created_products, created_nodes, skipped = merge_work_into_profiles(
+                local['profiles'], result['groups'], serial)
+            nodes, products = self.profile_index(local)
+            linked = set()
+            # Every copy of a task (local drafts and each weekly record) sees the same binding.
+            copies = [t for t in local['tasks'].values()]
+            for week, bucket in data.items():
+                copies.extend(bucket['tasks'].values())
+            for task in copies:
+                work = task.setdefault('workspace', {})
+                if work.get('profile_id') or task.get('archived'):
+                    continue
+                node = nodes.get(str(task.get('execution_id') or '')) or nodes.get(str(task.get('project_id') or ''))
+                profile = node or products.get(str(task.get('product_id') or ''))
+                if profile:
+                    work['profile_id'] = profile['id']
+                    linked.add(str(task.get('id') or ''))
+            # An auto-created project carries no checkout or branch, so a pending「全部完成」
+            # draft's source is normally unchanged; the same guard as every other profile edit
+            # applies and runs before the weekly data is persisted.
+            self.check_pending_sources(before_profiles, local)
+            if linked:
+                self.store.write(data)
+            atomic(self.path, json_text(local))
+        return {'created_products': created_products, 'created_nodes': created_nodes,
+                'linked': sorted(linked), 'skipped': skipped}
+
+    def record_sync(self, local, **meta):
+        """Persist the synchronisation summary shown as「最后更新」across pages. Never touches
+        tasks / profiles; ``ok`` is False when any step failed so the UI keeps the previous data."""
+        sync = dict(local.get('sync') or {})
+        sync.update(meta)
+        sync['at'] = now().isoformat(timespec='seconds')
+        local['sync'] = sync
+        atomic(self.path, json_text(local))
+        return sync
+
+    def sync_all(self, body):
+        """One synchronisation for every page: assigned tasks → project ownership → Bugs.
+
+        The three steps share one ZenTao client and the 60 s「指派给我」cache, so a background sync
+        costs one round of remote requests no matter how many pages ask. Remote reads happen before
+        the store lock; a failing step is reported and does not undo the others. Nothing is written
+        to ZenTao here.
+        """
+        from ai_work_tasks.application.work_index import assigned_work
+        role = self.read()['role']
+        if not role or body.get('role') != role:
+            raise FileExistsError('当前角色发生变化，请刷新工作台。')
+        if not connections.settings(self.root).get('zentao_ready'):
+            raise ValueError('尚未连接禅道，请先保存禅道连接。')
+        background = body.get('background') is True
+        client = connections.ZenTao(self.root)
+        before = configuration(self.root)
+        warnings, steps = [], {}
+        day = now().date()
+
+        # 1. Assigned tasks (same as the ``sync`` action) — reuse the list the other steps read too.
+        try:
+            tasks = connections.sync(self.root, day, reuse=background)
+            steps['tasks'] = {'ok': True, 'message': tasks['message'], 'count': len(tasks.get('keys', []))}
+            warnings.extend(tasks.get('warnings', []))
+        except ZenTaoError as error:
+            steps['tasks'] = {'ok': False, 'message': str(error)}
+            warnings.append(f'任务同步失败：{error}')
+        if configuration(self.root) != before:
+            raise FileExistsError('连接设置已变化，请重新同步。')
+
+        # 2. Project ownership (products / nodes) + task → node binding.
+        try:
+            result = assigned_work(client, reuse=True)
+            merged = self.merge_project_work(role, result)
+            steps['projects'] = {'ok': True, 'message': f'新增 {len(merged["created_products"])} 个产品、{len(merged["created_nodes"])} 个节点',
+                                 'created_products': merged['created_products'], 'created_nodes': merged['created_nodes'],
+                                 'linked': merged['linked'], 'skipped': merged['skipped']}
+            warnings.extend(result.get('warnings', []))
+        except (ZenTaoError, FileExistsError) as error:
+            steps['projects'] = {'ok': False, 'message': str(error)}
+            warnings.append(f'项目归属失败：{error}')
+
+        # 3. Bugs: list + auto ownership. Read-only on the remote side.
+        try:
+            rows = client.bugs(reuse=True)
+            local = self.read()
+            rows = self.annotate_bugs(rows, local, self.store.read())
+            owned = sum(1 for r in rows if r.get('owner'))
+            auto = sum(1 for r in rows if (r.get('bound') or {}).get('auto'))
+            steps['bugs'] = {'ok': True, 'message': f'{len(rows)} 个 Bug，{owned} 个已识别归属，{auto} 个自动关联任务', 'count': len(rows)}
+        except ZenTaoError as error:
+            steps['bugs'] = {'ok': False, 'message': str(error)}
+            warnings.append(f'Bug 同步失败：{error}')
+
+        ok = all(step['ok'] for step in steps.values())
+        sync = self.record_sync(self.read(), ok=ok, steps=steps, background=background,
+                                counts={'tasks': steps['tasks'].get('count', 0),
+                                        'bugs': steps['bugs'].get('count', 0)})
+        return {'message': '；'.join(f'{label}{step["message"]}' for label, step in
+                                     zip(('任务：', '项目：', 'Bug：'), steps.values())) + ('。' if ok else '（部分失败，已保留上次数据）'),
+                'ok': ok, 'steps': steps, 'warnings': warnings, 'sync': sync}
+
     def bug_action(self, name, body):
         """Bug page: read assigned Bugs and run「绑定任务 → 解决」without holding the store lock
         while talking to ZenTao.
@@ -1204,12 +1391,11 @@ class Workspace:
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
             data = self.store.read()
-            bound = self.bug_bound(local, data)
-            for row in rows:
-                row['bound'] = bound.get(row['id']) or {}
+            rows = self.annotate_bugs(rows, local, data)
             return {'bugs': rows, 'tasks': self.bug_candidates(local, data, api, reuse=body.get('background') is True),
                     'account': local.get('zentao_account') or connections.settings(self.root).get('zentao_account', ''),
-                    'base': connections.settings(self.root).get('zentao_url', '')}
+                    'base': connections.settings(self.root).get('zentao_url', ''),
+                    'sync': local.get('sync') or {}}
         if name == 'bug-open':
             key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
             try:
@@ -1318,6 +1504,31 @@ class Workspace:
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
             return {'message': message + warning}
+        if name == 'bug-unbind':
+            # Remove the manual Bug ↔ task binding. Auto bindings (``bound.auto``) have nothing stored
+            # locally and are dissolved by the user's「取消关注」on the task, not here.
+            key = bug_id(clean(body.get('id', ''), 2000, 'Bug 编号过长。'), self.root)
+            task_key = str(body.get('key') or '').strip()
+            bound = self.bug_bound(local, self.store.read()).get(key)
+            if not bound or (task_key and bound['key'] != task_key):
+                raise ValueError('该 Bug 当前没有绑定任务，请刷新后重试。')
+            with self.store.lock():
+                current = self.read()
+                data = self.store.read()
+                week, task = self.record(current, data, bound['key'])
+                work = task.setdefault('workspace', {})
+                progress = work.setdefault('bugfix', {'bug': '', 'step': BUG_STEPS[0], 'records': []})
+                if str(progress.get('bug') or '') != key:
+                    raise ValueError('该 Bug 的绑定已变化，请刷新后重试。')
+                # Reset the progress record to its initial state; the handling history stays readable.
+                progress.update(bug='', step=BUG_STEPS[0], records=[])
+                history(work, role, f'解除禅道 Bug #{key} 的任务关联')
+                work['updated'] = now().isoformat(timespec='microseconds')
+                if week:
+                    self.store.write(data)
+                else:
+                    atomic(self.path, json_text(current))
+            return {'message': f'已解除 Bug #{key} 与任务的关联。', 'key': bound['key']}
 
     def action(self, name, body, *, staged=None):
         setup = self.setup()
@@ -1335,7 +1546,6 @@ class Workspace:
             # Fill the project tree from the account's own ZenTao work (read remote first, outside
             # the store lock: the requests can take a minute on a VPN).
             from ai_work_tasks.application.work_index import assigned_work
-            from ai_work_tasks.domain.work_index import merge_work_into_profiles
             role = self.read()['role']
             if not role or body.get('role') != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
@@ -1348,45 +1558,12 @@ class Workspace:
                 raise ValueError(str(error)) from error
             if before != configuration(self.root):
                 raise FileExistsError('连接设置已变化，请重新同步。')
-            with self.store.lock():
-                local = self.read()
-                if local['role'] != role:
-                    raise FileExistsError('当前角色发生变化，请刷新工作台。')
-                before_profiles = {**local, 'profiles': dict(local['profiles'])}
-                data = self.store.read()
-                created_products, created_nodes, skipped = merge_work_into_profiles(
-                    local['profiles'], result['groups'], serial)
-                profiles = local['profiles']
-                nodes = {str(p.get('zentao_id') or ''): p for p in profiles.values()
-                         if p.get('parent_id') and p.get('zentao_id')}
-                products = {str(p.get('product_id') or ''): p for p in profiles.values()
-                            if not p.get('parent_id') and p.get('product_id')}
-                linked = set()
-                # Every copy of a task (local drafts and each weekly record) sees the same binding.
-                copies = [t for t in local['tasks'].values()]
-                for week, bucket in data.items():
-                    copies.extend(bucket['tasks'].values())
-                for task in copies:
-                    work = task.setdefault('workspace', {})
-                    if work.get('profile_id') or task.get('archived'):
-                        continue
-                    node = nodes.get(str(task.get('execution_id') or '')) or nodes.get(str(task.get('project_id') or ''))
-                    profile = node or products.get(str(task.get('product_id') or ''))
-                    if profile:
-                        work['profile_id'] = profile['id']
-                        linked.add(str(task.get('id') or ''))
-                # An auto-created project carries no checkout or branch, so a pending「全部完成」
-                # draft's source is normally unchanged; the same guard as every other profile edit
-                # applies and runs before the weekly data is persisted.
-                self.check_pending_sources(before_profiles, local)
-                if linked:
-                    self.store.write(data)
-                atomic(self.path, json_text(local))
-            return {'message': f'已按禅道归属整理项目：新增 {len(created_products)} 个产品、{len(created_nodes)} 个节点'
-                              + (f'，{len(linked)} 项任务已归入对应节点。' if linked else '。'),
-                    'created_products': created_products, 'created_nodes': created_nodes,
-                    'linked': sorted(linked), 'skipped': skipped, 'warnings': result['warnings'],
-                    'counts': result['counts']}
+            merged = self.merge_project_work(role, result)
+            return {'message': f'已按禅道归属整理项目：新增 {len(merged["created_products"])} 个产品、{len(merged["created_nodes"])} 个节点'
+                              + (f'，{len(merged["linked"])} 项任务已归入对应节点。' if merged['linked'] else '。'),
+                    **merged, 'warnings': result['warnings'], 'counts': result['counts']}
+        if name == 'sync-all':
+            return self.sync_all(body)
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
             local = self.read()
@@ -1439,7 +1616,7 @@ class Workspace:
             return accounts.action(self.root, name, body)
         if name.startswith('chat-') or name.startswith('agent-login-'):
             return chat.action(self.root, name, body)
-        if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-quick'):
+        if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-quick', 'bug-unbind'):
             return self.bug_action(name, body)
         if name == 'skills':
             return skills.skills_state(self.root, body.get('role'))

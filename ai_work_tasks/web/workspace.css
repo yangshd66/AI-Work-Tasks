@@ -1626,6 +1626,12 @@ details.stories[open] summary { margin-bottom:12px }
 .update-pref { display:flex; align-items:center; gap:6px; margin-top:10px; font-size:var(--fs-caption) }
 #update-progress { width:100%; height:8px; accent-color:var(--accent) }
 .settings-row-control { flex-shrink:0; max-width:100% }
+/* Settings → 已归档任务 */
+.archive-list { border-top:1px solid var(--border) }
+.archive-row .settings-row-control { display:flex; gap:8px; align-items:center }
+.archive-row button.danger { color:var(--danger) }
+.archive-row button.danger:hover { background:var(--danger-surface); border-color:transparent }
+#archive-search { min-width:260px }
 .settings-note { margin:12px 4px 0; font-size:12px; color:var(--text-muted) }
 .settings-form { display:flex; flex-direction:column; gap:16px }
 .settings-skills-bar { margin:4px 0 14px; align-items:center; gap:12px; flex-wrap:wrap }

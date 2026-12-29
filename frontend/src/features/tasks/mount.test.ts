@@ -1,0 +1,136 @@
+/* @vitest-environment jsdom */
+import { afterEach, describe, expect, it } from 'vitest'
+import { nextTick } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { mountTasks } from './mount'
+import { useTasksStore } from './store'
+import type { WorkspaceTransport } from '../../api/workspaceClient'
+import type { TaskDetail, TaskRow } from './types'
+
+/* Mount the real 我的任务 page on jsdom through the same ``mountTasks`` the legacy shell calls.
+ * The shell owns the detail request and the legacy form, so the test plays the shell: ``resume`` →
+ * read the detail → ``showDetail`` → fill ``#task-legacy-slot``. Verifies the contract the shell
+ * relies on: the slot is rendered before ``showDetail`` resolves and is never patched afterwards,
+ * buttons keep ``data-action`` for the legacy dispatcher, filters do not issue requests. */
+
+const today = '2026-12-29'
+const rows: TaskRow[] = [
+  { key: 'zt-18', id: '18', name: '修复登录', stage: 'dev', status: 'doing', project: '智算平台', week: '2026-12-28', estimate: 8, consumed: 3, remaining: 5, profile_id: 'p1' },
+  { key: 'local-7', id: '7', name: '整理文档', stage: 'dev', status: 'wait', project: '', deadline: '2026-12-31' }
+]
+const detail: TaskDetail = { ...rows[0]!, key: 'zt-18', revision: 'r1', project: '智算平台', history: [{ role: 'dev', text: '开始处理', time: '2026-12-29 09:00' }] }
+const seed = { tasks: rows, profiles: [{ id: 'p1', name: '智算平台' }], role: 'dev', today, week: '2026-12-28', zentaoReady: true, sync: null, tools: {} }
+const hosts: HTMLElement[] = []
+const mounts: ReturnType<typeof mountTasks>[] = []
+
+function mount(transport: WorkspaceTransport) {
+  setActivePinia(createPinia())
+  const el = document.createElement('div')
+  document.body.appendChild(el)
+  hosts.push(el)
+  const m = mountTasks(el, {}, transport, seed)
+  mounts.push(m)
+  return { el, m }
+}
+
+afterEach(() => {
+  mounts.forEach(m => m.unmount()); mounts.length = 0
+  hosts.forEach(h => h.remove()); hosts.length = 0
+  document.dispatchEvent(new Event('aiw:test-done'))
+})
+
+describe('tasks mount', () => {
+  it('lists rows with data-action, selects the first row on resume and emits aiw:task-open', async () => {
+    const calls: string[] = []
+    const transport = (async (action: string) => { calls.push(action); return { date: today, draft: { rows: [] }, logs: [] } }) as WorkspaceTransport
+    const opened: string[] = []
+    document.addEventListener('aiw:task-open', e => opened.push((e as CustomEvent<{ key: string }>).detail.key))
+    const { el, m } = mount(transport)
+    await nextTick(); await new Promise(r => setTimeout(r, 10))
+    const buttons = [...el.querySelectorAll<HTMLButtonElement>('button.row')]
+    expect(buttons.map(b => b.textContent)).toEqual(expect.arrayContaining([expect.stringContaining('修复登录'), expect.stringContaining('整理文档')]))
+    expect(buttons[0]!.dataset.action).toBe('detail')
+    // The shell opens the first row after mounting (no request from Vue, no event either).
+    expect(m.resume()).toBe('zt-18')
+    await nextTick()
+    expect(el.querySelector('button.row.selected')?.textContent).toContain('修复登录')
+    expect(opened).toEqual([])
+    expect(calls.filter(c => c === 'day-state')).toHaveLength(1)
+  })
+
+  it('renders hero + legacy slot on showDetail and never patches the slot content afterwards', async () => {
+    const transport = (async () => ({})) as WorkspaceTransport
+    const { el, m } = mount(transport)
+    await nextTick()
+    expect(m.resume('')).toBe('zt-18')
+    await nextTick()
+    expect(el.textContent).toContain('正在读取任务')
+    await m.showDetail('zt-18', detail)
+    const slot = el.querySelector<HTMLElement>('#task-legacy-slot')
+    expect(slot).not.toBeNull()
+    expect(el.querySelector('.task-hero h2')?.textContent).toContain('修复登录')
+    for (const a of ['finish', 'develop', 'task-chat', 'config', 'archive', 'task-delete', 'goto-project']) expect(el.querySelector(`#detail [data-action=${a}]`), a).not.toBeNull()
+    // The shell fills the slot with the legacy form; a later Vue update (sync seed, day hours) must keep it.
+    const form = document.createElement('form'); form.id = 'legacy-form'; form.innerHTML = '<input name="name" value="未保存的输入">'
+    slot!.appendChild(form)
+    m.update({ ...seed, sync: { at: '2026-12-29T10:00:00', ok: true } as never })
+    await m.rendered()
+    expect(el.querySelector<HTMLInputElement>('#legacy-form input')?.value).toBe('未保存的输入')
+    // Re-opening the same task (refresh) keeps the detail, so the slot is not torn down either.
+    await m.showDetail('zt-18', { ...detail, name: '修复登录（改）' })
+    expect(el.querySelector('.task-hero h2')?.textContent).toContain('修复登录（改）')
+    expect(el.querySelector('#legacy-form')).not.toBeNull()
+  })
+
+  it('shows the error instead of the form when the detail read fails', async () => {
+    const transport = (async () => ({})) as WorkspaceTransport
+    const { el, m } = mount(transport)
+    await nextTick()
+    expect(m.resume('')).toBe('zt-18')
+    await nextTick()
+    expect(el.textContent).toContain('正在读取任务')
+    await m.showDetail('zt-18', null, '任务读取失败。')
+    expect(el.textContent).toContain('任务读取失败。')
+    expect(el.querySelector('#task-legacy-slot')).toBeNull()
+    // Resume keeps the failed selection (the shell decides whether to retry); selecting again reloads.
+    expect(m.resume()).toBe('')
+    m.select('zt-18')
+    await nextTick()
+    expect(el.textContent).toContain('正在读取任务')
+  })
+
+  it('opens the legacy new-task form via select("") and leaves it on resume', async () => {
+    const transport = (async () => ({})) as WorkspaceTransport
+    const { el, m } = mount(transport)
+    await nextTick()
+    m.select('')
+    await nextTick()
+    expect(el.querySelector('.task-hero h2')?.textContent).toBe('新建任务')
+    expect(el.querySelector('#task-legacy-slot')).not.toBeNull()
+    expect(el.querySelector('#legacy-form')).toBeNull()
+    expect(m.resume()).toBe('zt-18')
+    await nextTick()
+    expect(el.textContent).toContain('正在读取任务')
+  })
+
+  it('filters and searches locally without any request', async () => {
+    const calls: string[] = []
+    const transport = (async (action: string) => { calls.push(action); return {} }) as WorkspaceTransport
+    const { el } = mount(transport)
+    await nextTick(); await new Promise(r => setTimeout(r, 10))
+    calls.length = 0
+    const store = useTasksStore()
+    store.setFilter('query', '文档')
+    await nextTick()
+    expect(el.querySelectorAll('button.row')).toHaveLength(1)
+    expect(el.textContent).toContain('整理文档')
+    store.reset(); store.applyFilters({ scope: 'done' })
+    await nextTick()
+    expect(el.textContent).toContain('没有符合条件的任务')
+    store.reset()
+    store.setFilter('project', '智算平台')
+    await nextTick()
+    expect(el.querySelectorAll('button.row')).toHaveLength(1)
+    expect(calls).toEqual([])
+  })
+})

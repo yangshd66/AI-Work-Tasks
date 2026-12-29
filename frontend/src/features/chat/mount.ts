@@ -2,6 +2,7 @@ import { createApp, type App } from 'vue'
 import { createPinia } from 'pinia'
 import ChatPage from './components/ChatPage.vue'
 import { useChatStore } from './store'
+import { parseOpenKey } from './selectors'
 import type { ChatRuntime } from './store'
 import type { ProjectProfile, ProjectTask } from '../projects/types'
 
@@ -26,19 +27,19 @@ export function mountChat(el: Element, icons: Record<string, string>, runtime: C
   app.mount(el)
   const store = useChatStore()
   store.configure(runtime)
-  void store.load(openKey === 'task' ? '' : openKey)
+  // ``task:<key>:<name>`` (first entry from a task) is turned into a task-bound draft by the store;
+  // any other key is a session id to open, '' opens the most recent conversation.
+  void store.load(openKey)
   return {
     app,
     update: context => store.setContext(context.profiles, context.tasks),
     show: key => {
       if (!key) return
-      if (key === 'new') { store.startNew(); return }
-      if (key.startsWith('task:')) {
-        const [, taskKey, ...rest] = key.split(':')
-        store.newForTask(decodeURIComponent(taskKey || ''), decodeURIComponent(rest.join(':') || ''))
-        return
-      }
-      void store.open(key)
+      const target = parseOpenKey(key)
+      if (target.kind === 'new') { store.startNew(); return }
+      if (target.kind === 'task') { store.newForTask(target.key, target.name); return }
+      if (target.kind === 'bug') { store.newForBug(target.id, target.name); return }
+      void store.open(target.id)
     },
     reload: () => store.reload(),
     unmount: () => app.unmount()

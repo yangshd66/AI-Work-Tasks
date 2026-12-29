@@ -2,7 +2,7 @@ import { computed, reactive, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { chatApi, openChatStream, type StreamReader } from './api'
 import type { WorkspaceTransport } from '../../api/workspaceClient'
-import { applyEvent, buildChatTree, emptyPending, providerOf, type ChatTreeView } from './selectors'
+import { applyEvent, buildChatTree, emptyPending, parseOpenKey, providerOf, type ChatTreeView } from './selectors'
 import type {
   ChatBrief, ChatDraft, ChatEvent, ChatPending, ChatProvider, ChatSessionDetail, ChatSessionSummary, ChatState
 } from './types'
@@ -106,8 +106,11 @@ export const useChatStore = defineStore('chat', () => {
       const rt = must()
       const next = await chatApi.state(rt.transport)
       state.value = next
-      if (openId && openId !== 'new') { await open(openId); return }
-      if (openId === 'new') { startNew(); return }
+      const target = parseOpenKey(openId)
+      if (target.kind === 'task') { newForTask(target.key, target.name); return }
+      if (target.kind === 'bug') { newForBug(target.id, target.name); return }
+      if (target.kind === 'session' && target.id) { await open(target.id); return }
+      if (target.kind === 'new') { startNew(); return }
       if (!current.value && !composing.value) {
         const first = [...next.sessions].sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0]
         if (first) await open(first.id); else startNew()
@@ -237,11 +240,30 @@ export const useChatStore = defineStore('chat', () => {
   /** New conversation for a task (legacy shell resolved the task → cwd binding). */
   function newForTask(key: string, name: string) {
     startNew()
-    const task = tasks.value.find(t => t.key === key)
     freshDraft.task_key = key
-    freshDraft.task_name = name || String(task?.name || '')
+    freshDraft.task_name = name
+    bindTaskContext(name)
+  }
+
+  /** New conversation for a Bug that is not bound to a task yet: no task binding, the Bug is only
+   * named in the draft title so the user (and the AI) knows what the thread is about. */
+  function newForBug(id: string, name: string) {
+    startNew()
+    freshDraft.task_key = ''
+    freshDraft.task_name = name ? `Bug #${id} ${name}` : `Bug #${id}`
+  }
+
+  /** Fill ``task_name`` / ``cwd`` of the task-bound draft from the latest product tree + task list. The
+   * shell may hand the ``task:`` key over before ``setContext`` has delivered the lists, so this also
+   * runs again from ``setContext``. */
+  function bindTaskContext(fallbackName = '') {
+    const key = freshDraft.task_key
+    if (!key) return
+    const task = tasks.value.find(t => t.key === key)
+    if (!freshDraft.task_name) freshDraft.task_name = fallbackName || String(task?.name || key)
     const profile = task?.profile_id ? profiles.value.find(p => p.id === task.profile_id) : undefined
-    freshDraft.cwd = String(profile?.local_path || task?.local_path || freshDraft.cwd)
+    const cwd = String(profile?.local_path || task?.local_path || '')
+    if (cwd) freshDraft.cwd = cwd
   }
 
   // ---- streaming ---------------------------------------------------------------------------
@@ -544,8 +566,13 @@ export const useChatStore = defineStore('chat', () => {
     state, profiles, tasks, loading, error, runtime, current, composing, freshKey, opening, pending, sending, stopping,
     query, collapsed, width, folded, layoutReady, runningIds, drafts, freshDraft, popover, files, filesQuery, mention, caret, scrollHint, streamState,
     providers, brief, runningCount, tree, active, provider, draft,
-    configure, load, reload, open, startNew, newInNode, newForTask, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
+    configure, load, reload, open, startNew, newInNode, newForTask, newForBug, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
     activeDraft, draftFor, setMode, setAgent, setModel, setWorkspace, loadFiles, toggleFold, setCollapsed, setWidth, syncRunning,
-    setContext: (p: ProjectProfile[], t: ProjectTask[]) => { profiles.value = p; tasks.value = t }
+    setContext: (p: ProjectProfile[], t: ProjectTask[]) => {
+      profiles.value = p
+      tasks.value = t
+      // A task-bound draft created before the lists arrived gets its working directory now.
+      if (composing.value && freshDraft.task_key) bindTaskContext()
+    }
   }
 })

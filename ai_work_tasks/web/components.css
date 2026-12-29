@@ -301,3 +301,67 @@ sl-details::part(content) {
   min-width: 132px;
   padding-left: 30px;
 }
+
+/* ========== Vue 共享组件（frontend/src/shared/components）==========
+   这些组件复用 workspace.css 的既有类名与令牌；这里只补它们特有的少量规则。 */
+
+/* 优先级 / 严重程度：数字越大越弱 */
+.prio { display:inline-flex; align-items:center; gap:4px; padding:1px 7px; border-radius:999px; font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap }
+.prio.p1 { background:var(--danger-surface); color:var(--danger) }
+.prio.p2 { background:color-mix(in srgb, var(--warn) 16%, transparent); color:var(--warn) }
+.prio.p3 { background:color-mix(in srgb, var(--accent) 14%, transparent); color:var(--accent) }
+.prio.p4 { background:var(--chip); color:var(--text-muted) }
+
+/* 「禅道同步」状态：工作台 / 任务 / Bug / 底栏共用 */
+.sync-status { display:inline-flex; align-items:center; gap:6px; font-size:var(--fs-caption); color:var(--text-muted); white-space:nowrap }
+.sync-status .icon { width:14px; height:14px; color:var(--status-done) }
+.sync-status.error { color:var(--danger) }
+.sync-status.error .icon { color:var(--danger) }
+.sync-status .spinner { width:12px; height:12px; margin:0 }
+.sync-status button.text { min-height:22px; padding:0 4px; font-size:var(--fs-caption) }
+.sync-status.compact .sync-text { max-width:120px; overflow:hidden; text-overflow:ellipsis }
+
+/* 确认弹窗（原生 dialog，样式与旧 #modal 一致） */
+dialog.confirm { width:min(440px,95vw) }
+dialog.confirm .confirm-body { display:flex; flex-direction:column; gap:10px; padding:20px var(--pad) }
+dialog.confirm h3 { font-size:var(--fs-h2) }
+dialog.confirm .confirm-message { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--ink-2); line-height:1.6 }
+dialog.confirm .actions { display:flex; justify-content:flex-end; gap:8px; margin-top:6px }
+
+/* 「显示更多」 */
+.more { margin:10px auto 0; display:block }
+.more-end { text-align:center; margin:8px 0 }
+
+/* ========== 工作台（Vue，frontend/src/features/dashboard）========== */
+.home-page .hero .actions { align-items:center; flex-wrap:wrap; gap:10px }
+.home-page .metrics-grid { grid-template-columns:repeat(4,minmax(0,1fr)) }
+.home-page .metrics-grid.hours-metrics { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.home-page .metrics-grid .metric.bugs { --c1:var(--danger) }
+.home-page .metrics-grid .metric { text-align:left; color:inherit; font:inherit; cursor:pointer }
+.home-page .metrics-grid .metric-slot { display:contents }
+.home-page .home-grid.two { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.hours-chart .chart-head h3 { margin:0 }
+.chart-pager { display:inline-flex; align-items:center; gap:8px; color:var(--text-muted); font-size:var(--fs-caption) }
+.chart-pager .mini { min-height:22px; padding:0 6px }
+.recent-chats { list-style:none; margin:0; padding:0; display:grid; gap:6px }
+.recent-chat { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto auto; align-items:center; gap:10px; width:100%; text-align:left; padding:8px 10px; border-radius:var(--r-md); border:1px solid transparent; background:none; color:var(--ink); font:inherit }
+.recent-chat:hover { background:var(--tint); border-color:var(--line) }
+.recent-chat-title { font-weight:500 }
+.recent-chat-task { color:var(--text-muted); font-size:var(--fs-caption) }
+.recent-chat small { color:var(--text-muted); font-size:var(--fs-caption); white-space:nowrap }
+@media (max-width: 1100px) {
+  .home-page .metrics-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .home-page .home-grid, .home-page .home-grid.two { grid-template-columns:minmax(0,1fr) }
+}
+
+/* ========== Bug 页（Vue，frontend/src/features/bugs）========== */
+.bug-row .tag.auto { background:var(--chip); color:var(--text-muted); margin-left:6px }
+.bug-dialog-body { display:grid; gap:12px; padding:20px var(--pad); min-width:0 }
+.bug-dialog-head h3 { margin:0; font-size:var(--fs-h2); overflow-wrap:anywhere }
+.bug-dialog .bug-steps { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.6 }
+.bug-dialog-bind { gap:10px; flex-wrap:wrap }
+.bug-dialog-bind .link { color:var(--accent); text-decoration:underline; background:none; border:none; padding:0; font:inherit; cursor:pointer }
+.confirm-inline { padding:10px 12px; border-radius:var(--r-md); background:var(--danger-surface); display:grid; gap:8px }
+.confirm-inline .actions { justify-content:flex-end }
+.bug-dialog textarea { width:100%; resize:vertical }
+.bug-page > .blank .warning { margin:0 0 10px }

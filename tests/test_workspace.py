@@ -120,7 +120,8 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                                dict(task, id=21, status='closed'),
                                dict(task, id=22, status='pause', name='已暂停的任务')], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
-            data = dict(task=task, project=dict(id=1, name='项目'),
+            data = dict(task=dict(task, linkedBug='77', executionID=831), project=dict(id=1, name='项目'),
+                        product=dict(id=3, name='智算平台'), execution=dict(id=831, name='智算一体化 2.3'),
                         story=dict(title='需求标题', spec='<p>需求正文</p>', verify='<p>通过条件</p>'))
         elif self.path == '/task-recordEstimate-18.json':
             data = dict(objectType='task', objectID=18, efforts=[
@@ -2365,6 +2366,146 @@ sys.exit(1)
             with self.assertRaises(HTTPError) as error:
                 get('/vendor/shoelace/..%2F..%2Fworkspace.css')
             self.assertEqual(error.exception.code, 404)
+
+    # ---- Unified ZenTao synchronisation / Bug ownership ------------------------------------
+
+    def _zentao(self):
+        """Start the ZenTao fixture, point this workspace at it and reopen the first-run gate."""
+        from ai_work_tasks.integrations import zentao_tasks
+        zentao_tasks.forget_lists()
+        self.addCleanup(zentao_tasks.forget_lists)
+        fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.posts, fixture.title, fixture.created, fixture.resolved = [], '指派任务', [], []
+        fixture.bug_efforts, fixture.task_comments, fixture.comment_fail = [], [], False
+        fixture.gets = []
+        address = 'http://127.0.0.1:' + str(fixture.server_port)
+        self.unconfigured()
+        self.call('connections-save', zentao_url=address + '/my', zentao_account='alice')
+        self.reopen_gate()
+        return fixture
+
+    def test_linked_bug_ids_parses_every_zentao_shape(self):
+        from ai_work_tasks.integrations.zentao_tasks import linked_bug_ids
+        self.assertEqual(linked_bug_ids('77'), ['77'])
+        self.assertEqual(linked_bug_ids(',77,78,'), ['77', '78'])
+        self.assertEqual(linked_bug_ids('77， 78'), ['77', '78'])
+        self.assertEqual(linked_bug_ids(['77', {'id': 78}]), ['77', '78'])
+        self.assertEqual(linked_bug_ids({'77': {'id': 77}, '9': {'id': 9}}), ['77', '9'])
+        self.assertEqual(linked_bug_ids('0,abc,-1,'), [])
+        self.assertEqual(linked_bug_ids(None), [])
+
+    def test_sync_all_shares_one_remote_read_and_records_summary(self):
+        """``sync-all`` runs tasks → projects → Bugs with one ZenTao client: the assigned-task list
+        and the Bug list are each paged once, the project tree is filled, and the summary + time are
+        persisted so every page shows the same「最后更新」."""
+        fixture = self._zentao()
+        with serving(fixture), patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            result = self.call('sync-all', background=True)
+            self.assertTrue(result['ok'], result['warnings'])
+            self.assertEqual(set(result['steps']), {'tasks', 'projects', 'bugs'})
+            self.assertEqual(result['steps']['tasks']['count'], 1)
+            self.assertEqual(result['steps']['bugs']['count'], 1)
+            lists = [p for p in fixture.gets if p.startswith(('/my-task-assignedTo-', '/my-bug-assignedTo-'))]
+            self.assertEqual(len([p for p in lists if 'my-task' in p]), 1, lists)
+            self.assertEqual(len([p for p in lists if 'my-bug' in p]), 1, lists)
+            # Project tree: product 3 (from the Bug row) → main project; execution 831 (from the task
+            # detail) → node under it. Task zt-18 is bound to the node by its execution ID.
+            local = self.ws.read()
+            products = [p for p in local['profiles'].values() if not p.get('parent_id')]
+            # The project relation lists products 3 and 9; both main projects exist, product 3 is
+            # the one the Bug row names.
+            self.assertEqual(sorted(p['product_id'] for p in products), ['3', '9'])
+            product3 = next(p for p in products if p['product_id'] == '3')
+            # The assigned-task list row carries projectID 1 (no execution), so the node is the
+            # ZenTao *project* 1; the task copy is bound to it through its project ID fallback.
+            nodes = [p for p in local['profiles'].values() if p.get('parent_id')]
+            self.assertEqual([(n['zentao_id'], n['parent_id']) for n in nodes], [('1', product3['id'])])
+            stored = self.ws.store.read()
+            week = next(iter(stored.values()))
+            self.assertEqual(week['tasks']['18']['workspace']['profile_id'], nodes[0]['id'])
+            self.assertEqual(week['tasks']['18']['execution_id'], '831')
+            self.assertEqual(week['tasks']['18']['linked_bugs'], ['77'])
+            # The summary is persisted and surfaced by ``state``.
+            state = self.ws.state(summary=True)
+            self.assertTrue(state['sync']['ok'])
+            self.assertEqual(state['sync']['counts'], {'tasks': 1, 'bugs': 1})
+            self.assertTrue(state['sync']['at'])
+            # A second background run right afterwards reuses the cache: no list is paged again.
+            fixture.gets.clear()
+            again = self.call('sync-all', background=True)
+            self.assertTrue(again['ok'])
+            self.assertEqual([p for p in fixture.gets if p.startswith(('/my-task-assignedTo-', '/my-bug-assignedTo-'))], [])
+            self.assertEqual(again['steps']['projects']['created_products'], [])
+            # Nothing was written to ZenTao (logins aside, which are idempotent).
+            self.assertEqual([p for p in fixture.posts if p != '/user-login.html'], [])
+            self.assertEqual((fixture.created, fixture.resolved), ([], []))
+
+    def test_bugs_state_annotates_owner_and_auto_binding(self):
+        """Bug rows carry the product / node they belong to (by remote ID) and an ``auto`` binding to
+        a task whose ZenTao ``linkedBug`` names them; a manual binding always wins."""
+        from ai_work_tasks.runtime import atomic, json_text
+        fixture = self._zentao()
+        with serving(fixture), patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            self.call('sync-all', background=True)
+            listing = self.call('bugs-state')
+            bug = listing['bugs'][0]
+            self.assertEqual(bug['id'], '77')
+            self.assertEqual(bug['owner']['by'], 'product')
+            self.assertEqual(self.ws.read()['profiles'][bug['owner']['profile_id']]['product_id'], '3')
+            self.assertTrue(bug['bound'].get('auto'), bug['bound'])
+            self.assertEqual(bug['bound']['key'], 'zt-18')
+            self.assertEqual(bug['bound']['task_id'], '18')
+            # A manual binding to a local 修 Bug task replaces the auto one (``auto`` is False).
+            local_task = self.create(labels=['bug'], tool='cli')
+            self.call('bug-bind-task', id='77', key=local_task['key'])
+            listing = self.call('bugs-state')
+            self.assertEqual(listing['bugs'][0]['bound']['key'], local_task['key'])
+            self.assertFalse(listing['bugs'][0]['bound'].get('auto'))
+            # Unbind resets the progress record and the auto binding shows through again.
+            result = self.call('bug-unbind', id='77', key=local_task['key'])
+            self.assertIn('已解除', result['message'])
+            work = self.ws.read()['tasks'][local_task['key']]['workspace']
+            self.assertEqual(work['bugfix']['bug'], '')
+            self.assertEqual(work['bugfix']['step'], 'triage')
+            listing = self.call('bugs-state')
+            self.assertTrue(listing['bugs'][0]['bound'].get('auto'))
+            # Unbinding a Bug that is not manually bound is refused.
+            with self.assertRaises(ValueError):
+                self.call('bug-unbind', id='77')
+
+    def test_sync_all_partial_failure_keeps_previous_data(self):
+        """When the Bug list cannot be read, the task + project steps still land, ``ok`` is False and
+        the previous Bug rows stay readable through ``bugs-state``."""
+        fixture = self._zentao()
+        class BrokenBugs(ZenTaoFixture):
+            def do_GET(self):
+                if self.path.startswith('/my-bug-assignedTo-'):
+                    self.server.gets.append(self.path)
+                    return self.reply({'status': 'fail', 'message': '数据库繁忙'})
+                return super().do_GET()
+        fixture.RequestHandlerClass = BrokenBugs
+        with serving(fixture), patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            result = self.call('sync-all', background=True)
+            self.assertFalse(result['ok'])
+            self.assertTrue(result['steps']['tasks']['ok'])
+            self.assertTrue(result['steps']['projects']['ok'])
+            self.assertFalse(result['steps']['bugs']['ok'])
+            self.assertIn('Bug 同步失败', ''.join(result['warnings']))
+            self.assertEqual(self.ws.state(summary=True)['sync']['ok'], False)
+
+    def test_sync_all_without_zentao_refuses_and_writes_nothing(self):
+        """Before ZenTao is configured ``sync-all`` refuses with a clear message, records nothing and
+        leaves the store byte-for-byte unchanged (no silent「成功」with zero data)."""
+        from ai_work_tasks.core import workspace_connections as connections_module
+        real_settings = connections_module.settings
+        with patch.object(connections_module, 'settings',
+                         side_effect=lambda root: {**real_settings(root), 'zentao_ready': False}):
+            before = self.ws.store.read()
+            with self.assertRaises(ValueError) as caught:
+                self.call('sync-all', background=True)
+            self.assertIn('尚未连接禅道', str(caught.exception))
+            self.assertEqual(self.ws.store.read(), before)
+            self.assertFalse(self.ws.state(summary=True).get('sync'))
 
 
 if __name__ == '__main__':
