@@ -35,6 +35,8 @@ MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_IMAGE_TOTAL = 8 * 1024 * 1024
 TURN_TIMEOUT = 900
+# A terminal Codex event completes the turn; allow the CLI a short, independent teardown.
+COMPLETED_PROCESS_GRACE = 2.0
 # Agents whose CLI can answer a single prompt non-interactively. WorkBuddy is desktop-only.
 CHAT_AGENTS = ('codex', 'cursor', 'claude', 'codebuddy', 'dsh')
 EMPTY = ''
@@ -103,7 +105,7 @@ def _summary(session, job=None):
 
 
 def _public_job(job):
-    return dict(state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
+    return dict(id=job.get('id') or '', state=job.get('state') or '', text=job.get('text') or '', error=job.get('error') or '',
                 started=job.get('started') or '', agent=job.get('agent') or '', model=job.get('model') or '',
                 usage=job.get('usage') or {}, duration_ms=job.get('duration_ms') or 0,
                 phase=job.get('_phase') or '', phase_hint=job.get('_phase_hint') or '')
@@ -163,17 +165,19 @@ def _branch(cwd):
 
 
 def _detail(root, sid):
-    sessions = _read(root)
-    session = _find(sessions, sid)
-    if not session:
-        raise ValueError('会话不存在，可能已被删除。')
-    job = _JOBS.get(sid)
-    # Nothing left running for this session: drop the finished job so a later open shows idle.
-    if job and job.get('state') != 'running':
-        _JOBS.pop(sid, None)
-        job = None
-    view = _summary(session, job)
-    view['messages'] = [dict(m) for m in session.get('messages') or []]
+    # Read disk and the in-memory job together: a completed turn is persisted before
+    # its state becomes idle, and a later send must not lose that final message.
+    with _lock:
+        sessions = _read(root)
+        session = _find(sessions, sid)
+        if not session:
+            raise ValueError('会话不存在，可能已被删除。')
+        job = _JOBS.get(sid)
+        if job and job.get('state') != 'running':
+            _JOBS.pop(sid, None)
+            job = None
+        view = _summary(session, job)
+        view['messages'] = [dict(m) for m in session.get('messages') or []]
     view['branch'] = _branch(session.get('cwd') or '')
     return view
 
@@ -427,6 +431,10 @@ def _parse_line(job, parser, line):
 
 
 def _codex_event(job, ev):
+    # Events written during CLI shutdown belong to the old turn. They cannot
+    # alter a result after its authoritative terminal event.
+    if job.get('_terminal'):
+        return
     kind = ev.get('type')
     if kind == 'thread.started' and ev.get('thread_id'):
         job['_thread'] = str(ev['thread_id'])
@@ -435,13 +443,18 @@ def _codex_event(job, ev):
         if item.get('type') == 'agent_message':
             job.setdefault('_parts', []).append(str(item.get('text') or ''))
             job['text'] = '\n\n'.join(p for p in job['_parts'] if p).strip()
-    elif kind == 'turn.completed' and isinstance(ev.get('usage'), dict):
-        job['usage'] = ev['usage']
+    elif kind == 'turn.completed':
+        if isinstance(ev.get('usage'), dict):
+            job['usage'] = ev['usage']
+        job['_terminal'] = 'finished'
     elif kind in ('turn.failed', 'error'):
         err = ev.get('error', ev.get('message', ''))
         if isinstance(err, dict):
             err = err.get('message') or err.get('error') or ''
         job['_err'] = job.get('_err') or str(err)[:2000]
+        if kind == 'turn.failed':
+            job['_err'] = job['_err'] or 'Codex 回合执行失败。'
+            job['_terminal'] = 'error'
 
 
 def _cursor_event(job, ev):
@@ -650,7 +663,9 @@ def _run_custom(root, job, session, text):
 
 def _run(root, sid, job, session):
     state, error, usage = 'finished', '', {}
-    started = time.time()
+    started = time.monotonic()
+    proc, threads = None, []
+    early_terminal = False
     try:
         if job['agent'] == 'custom':
             job['_phase'] = 'thinking'
@@ -686,9 +701,13 @@ def _run(root, sid, job, session):
                     elif stderr_lines:
                         stderr_lines[-1] = line.rstrip()
 
+            terminal_event = threading.Event()
+
             def read_out():
                 for line in proc.stdout:
                     _parse_line(job, parser, line)
+                    if job.get('_terminal'):
+                        terminal_event.set()
 
             threads = [threading.Thread(target=feed, daemon=True),
                        threading.Thread(target=read_out, daemon=True),
@@ -698,12 +717,17 @@ def _run(root, sid, job, session):
             deadline = started + TURN_TIMEOUT
             timed_out = False
             while True:
-                if proc.poll() is not None:
-                    break
                 if job.get('_cancel'):
                     _stop_process(proc)
                     break
-                if time.time() > deadline:
+                if job.get('_terminal'):
+                    # A Codex turn has finished even if its process is still
+                    # shutting down MCP servers. Persist now, reap afterwards.
+                    early_terminal = True
+                    break
+                if proc.poll() is not None:
+                    break
+                if time.monotonic() > deadline:
                     timed_out = True
                     _stop_process(proc)
                     break
@@ -712,10 +736,11 @@ def _run(root, sid, job, session):
                                                         or (job.get('text') or '').strip()):
                     job['_phase'] = 'thinking'
                     job['_phase_hint'] = ''
-                time.sleep(0.15)
-            proc.wait()
-            for thread in threads[1:]:
-                thread.join(timeout=2)
+                terminal_event.wait(timeout=0.15)
+            if not early_terminal:
+                proc.wait()
+                for thread in threads[1:]:
+                    thread.join(timeout=2)
             code = proc.returncode or 0
             if job.get('_cancel'):
                 state = 'stopped'
@@ -724,7 +749,7 @@ def _run(root, sid, job, session):
                 state, error = 'error', '超过 15 分钟仍未结束，已停止。'
             elif job.get('_err'):
                 state, error = 'error', job['_err']
-            elif code != 0 and not (job.get('_stream') or job.get('text') or '').strip():
+            elif code != 0 and not job.get('_terminal'):
                 tail = ' '.join(x for x in stderr_lines if x.strip())[-400:].strip()
                 state, error = 'error', tail or _exit_error(job['agent'], code)
             elif not (job.get('text') or '').strip():
@@ -739,7 +764,7 @@ def _run(root, sid, job, session):
         job.pop('_process', None)
         job.pop('_phase', None)
         job.pop('_phase_hint', None)
-        duration = int((time.time() - started) * 1000)
+        duration = int((time.monotonic() - started) * 1000)
         text = (job.get('text') or '').strip()
         with _lock:
             sessions = _read(root)
@@ -764,6 +789,25 @@ def _run(root, sid, job, session):
             job.update(state=state, error=error if state in ('error', 'stopped') else '', duration_ms=duration,
                        usage=usage, text=text)
             job.pop('_process', None)
+        # The final reply and session/thread ID are already durable and the next
+        # send is unblocked. Keep cleanup local to this old process/job only.
+        if early_terminal and proc is not None:
+            try:
+                proc.wait(timeout=COMPLETED_PROCESS_GRACE)
+            except subprocess.TimeoutExpired:
+                _stop_process(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            finally:
+                for thread in threads:
+                    thread.join(timeout=0.5)
+        if proc is not None:
+            # Drain threads own the pipe while active; close only completed streams.
+            for thread, stream in zip(threads, (proc.stdin, proc.stdout, proc.stderr)):
+                if not thread.is_alive() and stream is not None and not stream.closed:
+                    stream.close()
 
 
 def _usable_agent(root, ident, account_id=''):
@@ -809,13 +853,16 @@ def send(root, body):
     images = body.get('images')
     if not text and not images:
         raise ValueError('请输入消息内容。')
+    original_messages = None
     if body.get('id'):
-        sessions = _read(root)
-        session = _find(sessions, str(body['id']))
-        if not session:
-            raise ValueError('会话不存在，可能已被删除。')
-        if _JOBS.get(session['id'], {}).get('state') == 'running':
-            raise ValueError('当前会话正在回复中，请等待结束或先停止。')
+        with _lock:
+            sessions = _read(root)
+            session = _find(sessions, str(body['id']))
+            if not session:
+                raise ValueError('会话不存在，可能已被删除。')
+            if _JOBS.get(session['id'], {}).get('state') == 'running':
+                raise ValueError('当前会话正在回复中，请等待结束或先停止。')
+            original_messages = list(session.get('messages') or [])
         # A session may switch provider/model/account/workspace between turns.
         if body.get('agent'):
             account_id = str(body.get('account') if body.get('account') is not None else session.get('account') or '')
@@ -837,17 +884,26 @@ def send(root, body):
         sessions = _read(root)
         sessions.append(session)
     sid = session['id']
-    saved, files = _store_images(root, sid, images)
-    stamp = now().isoformat(timespec='seconds')
-    session.setdefault('messages', []).append(dict(id=uuid.uuid4().hex[:12], role='user', text=text,
-                                                   time=stamp, images=saved))
-    if not session.get('title'):
-        first = text.strip().splitlines()[0] if text.strip() else (saved[0]['name'] if saved else '新会话')
-        session['title'] = first[:28]
-    session['updated'] = stamp
     with _lock:
         stored = _read(root)
         existing = _find(stored, sid)
+        if original_messages is not None:
+            if existing is None:
+                raise ValueError('会话不存在，可能已被删除。')
+            # Provider validation runs outside the lock. Recheck before committing
+            # so two sends, or a fast terminal event, cannot overwrite history.
+            if (_JOBS.get(sid, {}).get('state') == 'running'
+                    or (existing.get('messages') or []) != original_messages):
+                raise ValueError('会话已更新，请重新打开后再发送。')
+            session['title'] = existing.get('title') or session.get('title')
+        saved, files = _store_images(root, sid, images)
+        stamp = now().isoformat(timespec='seconds')
+        session.setdefault('messages', []).append(dict(id=uuid.uuid4().hex[:12], role='user', text=text,
+                                                       time=stamp, images=saved))
+        if not session.get('title'):
+            first = text.strip().splitlines()[0] if text.strip() else (saved[0]['name'] if saved else '新会话')
+            session['title'] = first[:28]
+        session['updated'] = stamp
         if existing:
             existing.update(session)
         else:
@@ -865,10 +921,16 @@ def send(root, body):
 
 
 def stop(root, sid):
-    job = _JOBS.get(str(sid or ''))
+    with _lock:
+        job = _JOBS.get(str(sid or ''))
+        if job and job.get('state') == 'running' and not job.get('_terminal'):
+            job['_cancel'] = True
+            process = job.get('_process')
+        else:
+            process = None
     if job and job.get('state') == 'running':
-        job['_cancel'] = True
-        _stop_process(job.get('_process'))
+        if process is not None:
+            _stop_process(process)
         # Give the runner a moment to persist the partial reply.
         for _ in range(40):
             if job.get('state') != 'running':
@@ -883,14 +945,14 @@ def stop(root, sid):
 
 def poll(root, sid):
     sid = str(sid or '')
-    job = _JOBS.get(sid)
-    if job and job.get('state') == 'running':
-        return dict(id=sid, pending=_public_job(job))
-    sessions = _read(root)
-    session = _find(sessions, sid)
-    if not session:
-        raise ValueError('会话不存在，可能已被删除。')
-    return dict(id=sid, pending=None, session=_detail(root, sid), brief=brief(root))
+    with _lock:
+        job = _JOBS.get(sid)
+        if job and job.get('state') == 'running':
+            return dict(id=sid, pending=_public_job(job))
+        # A new send may start concurrently after this snapshot. The frontend
+        # also guards against applying a response to a different pending turn.
+        view = _detail(root, sid)
+        return dict(id=sid, pending=view.get('pending'), session=view, brief=brief(root))
 
 
 def rename(root, sid, title):

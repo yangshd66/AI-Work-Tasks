@@ -384,7 +384,8 @@ class Workspace:
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     local_path=config.get('local_path', ''), repo_name=config.get('repo_name', ''),
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
-                    status=task.get('status', ''), stage=work.get('stage', 'dev'), labels=work.get('labels', []),
+                    status=task.get('status', ''), closed_reason=task.get('closed_reason', ''),
+                    stage=work.get('stage', 'dev'), labels=work.get('labels', []),
                     bug=(work.get('bugfix') or {}).get('bug', ''),
                     estimate=task.get('estimate') or 0, consumed=task.get('consumed') or 0,
                     remaining=task.get('remaining') or 0,
@@ -460,7 +461,8 @@ class Workspace:
             config = resolve(local, task)
             rows.append({'key': key, 'name': task.get('name', '') or work.get('name', ''),
                          'stage': work.get('stage', 'dev'), 'week': week,
-                         'status': task.get('status', ''), 'updated': work.get('updated', '')[:10],
+                         'status': task.get('status', ''), 'closed_reason': task.get('closed_reason', ''),
+                         'updated': work.get('updated', '')[:10],
                          'estimate': task.get('estimate') or 0, 'consumed': task.get('consumed') or 0,
                          'remaining': task.get('remaining') or 0,
                          'project': config.get('project', task.get('project', '')),
@@ -1315,6 +1317,18 @@ class Workspace:
             if name == 'setup-state':
                 return {'setup': setup}
             return connections.action(self.root, name, body)
+        if name == 'work-index':
+            from ai_work_tasks.integrations.workspace_work_index import assigned_work
+            if self.read()['role'] != 'dev' or body.get('role') != 'dev':
+                raise FileExistsError('研发试点工作归类仅供研发角色本人使用。')
+            before = configuration(self.root)
+            try:
+                result = assigned_work(connections.ZenTao(self.root))
+            except ZenTaoError as error:
+                raise ValueError(str(error)) from error
+            if before != configuration(self.root):
+                raise FileExistsError('连接设置已变化，请重新同步工作归类。')
+            return result
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
             local = self.read()

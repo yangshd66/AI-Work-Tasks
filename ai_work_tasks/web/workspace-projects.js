@@ -391,6 +391,7 @@ function showProject(id) {
   if (!p) return showProfiles();
   openedProject=id;
   projectRowFilter = 'current';
+  projectStatusFilter = 'open';
   projectOpenPeriods = [];
   projectPeriodsTouched = false;
   const cfg=inherited(p);
@@ -420,7 +421,7 @@ function showProject(id) {
         <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button>${parent.product_id ? ` <small>· 禅道产品 #${h(parent.product_id)}</small>` : ''}</p>`:''}
       ${projectSummary(p, cfg)}</section>
     <section class="settings stack small-gap"><div class="between"><h2>任务 · ${rows.length}</h2>
-       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
+       <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="project-status-filter" aria-label="按任务状态查看"><option value="open">未完成</option><option value="done">已完成</option><option value="cancelled">已取消</option><option value="all">全部</option></select><select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
        <div id="project-rows"></div></section>
     ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length}${remote.length?'（含禅道关联）':''}</summary>
       <div class="between"><h2>需求</h2>${button('story','新建需求','plus','text')}</div>
@@ -433,10 +434,12 @@ function showProject(id) {
 /* Project task list, grouped by period (a Monday..Sunday week). Each group can be collapsed;
    the group of the current week is open by default, earlier/later weeks start collapsed. */
 let projectRowFilter = 'current';
+let projectStatusFilter = 'open';
 let projectOpenPeriods = [];
 let projectPeriodsTouched = false;
 function projectRows(week, story='') {
-  const all = projectTasks(projectById(openedProject)).filter(t => (!story || t.story === story));
+  const all = projectTasks(projectById(openedProject)).filter(t => (!story || t.story === story)
+    && (projectStatusFilter === 'all' || TaskScope.scopeOf(t) === projectStatusFilter));
   // week === undefined → use the dropdown; '' (全部周期) must not fall back to the stored filter.
   const scope = week === undefined ? projectRowFilter : week;
   const periodOf = t => taskWeek(t);
@@ -447,7 +450,7 @@ function projectRows(week, story='') {
   const expanded = new Set(projectOpenPeriods);
   const periods = [...new Set(rows.flatMap(t => t.weeks?.length ? t.weeks : [periodOf(t)]))].sort().reverse();
   if (!rows.length) {
-    $('#project-rows').innerHTML = '<p class="empty-line">这个周期没有任务。切换到「全部周期」可查看历史任务。</p>';
+    $('#project-rows').innerHTML = '<p class="empty-line">当前状态和周期下没有任务。可切换「已完成」「已取消」或「全部周期」查看历史。</p>';
     return;
   }
   const inPeriod = (t, w) => t.weeks?.length ? t.weeks.includes(w) : periodOf(t) === w;
@@ -467,11 +470,11 @@ function projectRows(week, story='') {
 }
 function taskRowHTML(t) {
   const s = TaskScope.scopeOf(t);
-  const label = {open: statusNames[t.status] || '进行中', done: '已完成', removed: '已删除'}[s];
+  const label = {open: statusNames[t.status] || '未完成', done: '已完成', cancelled: '已取消', removed: '已归档'}[s];
   const period = weekLabel(taskWeek(t));
   const deadline = t.deadline && !t.deadline.startsWith('0000') ? t.deadline.slice(5) : '';
   const late = deadline && t.deadline < state.today && s === 'open';
-  return `<button type="button" class="project-row ${h(t.status)}${s === 'done' ? ' finished' : ''}" data-action="project-detail" ${data(t.key)}>
+  return `<button type="button" class="project-row ${h(t.status)}${s === 'done' || s === 'cancelled' ? ' finished' : ''}" data-action="project-detail" ${data(t.key)}>
     <span class="status ${h(t.status)}">${h(label)}</span>
     <span class="project-row-main">${h(t.name)}<small>${h(t.story || (t.week ? '禅道 #' + t.id : '本机任务'))}</small></span>
     <span class="project-row-time"><small>${h(period.split(' · ')[1] || period)}</small>

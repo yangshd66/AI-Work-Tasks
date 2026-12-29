@@ -36,7 +36,7 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+const pages = {home:'工作台', workindex:'禅道工作', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
 /* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
@@ -251,9 +251,10 @@ let state, task, library, selectedRole, preview, page='home', tab='', query='', 
 let settingsSection = 'appearance', agentsState = null, accountsState = null;
 let expandedAgents = new Set();
 /* 会话（仿 Antumi）：侧栏会话列表、当前会话与运行轮询、输入框草稿、模型/智能体弹层、登录控制台。 */
-let chatState = null, chatSession = null, chatTimer = 0, chatPollSid = '';
+let chatState = null, chatSession = null, chatTimer = 0, chatEpoch = 0, chatPollFailures = 0, chatSending = false;
 /* chatNew：正在准备一条新会话（还没有 session，但已经可以输入首条消息）。 */
 let chatNew = false;
+let workIndex = null, workIndexLoading = false, workIndexError = '', workIndexScope = 'open';
 /* 会话侧栏：本地项目目录树的折叠状态（按路径记在内存里，未记录时按子节点数量默认展开）。 */
 const chatTreeState = new Map();
 let chatDraft = {text:'', images:[], agent:'', model:'', account:'', cwd:'', mode:'agent', task_key:'', task_name:''};
@@ -634,7 +635,7 @@ function showHome() {
   const metrics = [
     ['tasks','进行中任务', mine.length, `${weekLabel(start).split(' · ')[0]} · 含上周遗留`, 'tasks'],
     ['hours','本周工时', weekHours + 'h', `今天 ${todayHours}h · ${trend || '暂无对比'}`, 'clock'],
-    ['done','已完成', rows.filter(r => isFinished(r)).length, `截至本周累计 ${rows.length} 项`, 'check'],
+    ['done','已完成', rows.filter(r => taskScope(r) === 'done').length, `另有 ${rows.filter(r => taskScope(r) === 'cancelled').length} 项已取消`, 'check'],
     ['wait','待推进', mine.filter(r => !r.remaining || Number(r.remaining) > 0).length, '有剩余工时的任务', 'box'],
   ];
   const homeMetrics = [...metrics.map(([cls, label, value, note, symbol]) => `<div class="metric ${cls}">
@@ -862,6 +863,7 @@ function shell() {
   const headerActions = {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
+    workindex:button('work-index-refresh', workIndexLoading ? '正在同步…' : '刷新归类','sync','quiet',workIndexLoading?'disabled':''),
     archive:button('nav','我的任务','back','',data('tasks')),
     bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
     sessions:'',
@@ -881,6 +883,7 @@ function shell() {
     </nav>` : `<nav>
       <small>工作台</small>
       ${nav('home','home')}
+      ${role === 'dev' ? nav('workindex','folder') : ''}
       ${nav('tasks','tasks',`<b id="task-count">${active || ''}</b>`)}
       ${nav('bugs','bug')}
       ${nav('profiles','folder')}
@@ -969,6 +972,14 @@ async function navigate(next, key='', creating=false) {
       return;
     }
     return showScore();
+  }
+  if (page === 'workindex') {
+    if (currentRole() !== 'dev') return navigate('home');
+    workIndex = null;
+    workIndexError = '';
+    workIndexScope = 'open';
+    showWorkIndex();
+    return loadWorkIndex();
   }
   if (page === 'bugs') return showBugs();
   if (page === 'sessions') return showSessions(key);
@@ -1478,7 +1489,7 @@ function listControls() {
   const projects = [...new Set(state.tasks.filter(t=>t.project && t.archived === (page === 'archive')).map(t=>t.project))];
   if (!projects.includes(project)) project = '';
   // 全部 first, but 进行中 stays the default selection (scope='open').
-  const scopes = page === 'archive' ? [['','全部']] : [['','全部'], ['open','进行中'], ['done','已完成'], ['removed','已删除']];
+  const scopes = page === 'archive' ? [['','全部']] : [['open','未完成'], ['done','已完成'], ['cancelled','已取消'], ['','全部'], ['removed','已归档']];
   return `<div class="filters">${search('搜索任务、项目或编号')}
     <div class="inline">
       <div class="week-nav">${button('week-prev','‹','','mini','prev')}${weekPicker()}${button('week-next','›','','mini','next')}</div>
@@ -1500,8 +1511,9 @@ function listEmptyText() {
   if (query.trim() || project) return '没有符合条件的任务，试试清空搜索或项目筛选。';
   const any = state.tasks.filter(t => !t.archived && inWeekView(t, viewWeek));
   if (!any.length) return viewWeek === state.week ? '本周还没有任务。可以同步禅道、导入任务或新建本机任务。' : '这一周没有任务记录。';
-  if (scope === 'open') return any.some(t => taskScope(t) === 'done') ? '本周任务都已完成。' : '没有进行中的任务。';
+  if (scope === 'open') return '当前没有未完成的任务。';
   if (scope === 'done') return '这一周还没有已完成的任务。';
+  if (scope === 'cancelled') return '这一周没有已取消的任务。';
   return '没有符合条件的任务。';
 }
 function refreshList() {
@@ -1512,7 +1524,7 @@ function refreshList() {
   const position = node.scrollTop;
   const shown = rows.slice(0,rowLimit);
   node.innerHTML = shown.map(t => `<button class="row ${t.key === task?.key ? 'selected' : ''} ${isFinished(t) ? 'finished' : ''}${t.missing?.length ? ' incomplete' : ''}" type="button" data-action="detail" ${data(t.key)}${t.missing?.length ? ` data-tip="${h('待完善：' + t.missing.join('、'))}"` : ''}>
-    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}${t.missing?.length ? '<i class="dot" aria-label="有必填项未填写"></i>' : ''}</div>
+    <div class="meta"><span>${t.week ? '#' + h(t.id) : '本机任务'}</span><span class="status ${h(t.status)}">${h(taskScope(t) === 'cancelled' ? '已取消' : statusNames[t.status] || '未开始')}</span>${(t.labels || []).map(id => `<span class="tag task-label label-${h(id)}">${h(LABEL_INFO[id]?.name || id)}</span>`).join('')}${t.bug ? `<span class="tag bug-tag">Bug #${h(t.bug)}</span>` : ''}${t.missing?.length ? '<i class="dot" aria-label="有必填项未填写"></i>' : ''}</div>
     <strong>${h(t.name)}</strong>
     ${hoursCell(t)}${t.week ? todayBadge(t) : ''}
     <div class="meta"><span class="clip">${h(t.project || '未分配项目')}</span>${t.deadline && !t.deadline.startsWith('0000') ? `<span class="${t.deadline < state.today && !isFinished(t) ? 'late' : ''}">${h(t.deadline.slice(5))} 截止</span>`:''}</div>
@@ -2371,6 +2383,100 @@ async function loadBugs(force = true) {
   const sub = $('#bug-sub');
   if (sub) sub.innerHTML = bugSubtitleHTML();
 }
+/* Read-only pilot: the business directory comes from ZenTao, independent of
+   local repository profiles. Entering this view automatically fetches my work. */
+function showWorkIndex() {
+  if (page !== 'workindex') return;
+  const host = $('#content');
+  if (!host) return;
+  const result = workIndex;
+  if (!result && workIndexLoading) {
+    host.innerHTML = loading('正在同步本人任务、Bug 与禅道归属…');
+    return;
+  }
+  if (!result) {
+    host.innerHTML = blank('无法读取禅道工作', h(workIndexError || '进入页面后会自动同步。'), button('work-index-refresh','重新同步','sync','primary'));
+    return;
+  }
+  const byKey = new Map((result.items || []).map(row => [row.key,row]));
+  const completionOf = row => row.completion || (row.closed ? 'done' : 'open');
+  const visible = row => row && (workIndexScope === 'all' || completionOf(row) === workIndexScope);
+  const counts = {open:0, done:0, cancelled:0, all:byKey.size};
+  for (const row of byKey.values()) counts[completionOf(row)] += 1;
+  const all = [...byKey.values()].filter(visible);
+  const count = kind => all.filter(row => row.kind === kind).length;
+  const groups = (result.groups || []).map(group => {
+    const children = (group.projects || []).map(child => {
+      const rows = child.item_keys.map(key => byKey.get(key)).filter(visible);
+      if (!rows.length) return '';
+      return `<details class="work-index-child" open><summary>${h(child.name)} <small>${rows.length} 项</small></summary>
+        ${rows.map(row => `<article class="work-index-row">
+          <div><div class="meta"><span class="tag">${row.kind === 'bug' ? 'Bug' : '任务'} #${h(row.id)}</span><span class="status ${h(row.status)}">${h(completionOf(row) === 'cancelled' ? '已取消' : (row.kind === 'task' ? statusNames[row.status] || row.status_label : row.status_label) || '未知状态')}</span>${row.relationship === 'conflict' ? '<span class="warning">归属待确认</span>' : ''}</div>
+          <strong>${h(row.title || '未命名')}</strong></div>
+          <div class="actions">${row.kind === 'task'
+            ? button('work-index-open','进入任务','arrow','quiet',data(row.id))
+            : button('bug-detail-open','查看 Bug','notes','quiet',data(row.id))}
+          ${row.url ? `<a class="button text" href="${h(row.url)}" target="_blank" rel="noopener">${icon('external')}禅道</a>` : ''}</div>
+        </article>`).join('')}</details>`;
+    }).join('');
+    if (!children) return '';
+    const distinct = new Set((group.projects || []).flatMap(c => c.item_keys).filter(k => visible(byKey.get(k))));
+    return `<section class="card work-index-group"><h3>${h(group.name)} <small>${distinct.size} 项</small></h3>${children}</section>`;
+  }).join('');
+  const warnings = [...(result.warnings || []), ...(workIndexError ? [workIndexError] : [])];
+  host.innerHTML = `<div class="page work-index-page"><div class="between">
+    <div><h2>自动归类 · 本人的禅道工作</h2><p class="hint">按禅道产品、项目、执行与工作项展示。代码仓库仍按需选择；同步只读取，不写回禅道。</p></div>
+    <div class="scopes">${[['open','未完成'],['done','已完成'],['cancelled','已取消'],['all','全部']].map(([id,label]) =>
+      button('work-index-scope',label+' '+counts[id],'',workIndexScope === id?'current':'',data(id))).join('')}</div>
+  </div><div class="work-index-meta"><strong>${count('task')} 条任务 · ${count('bug')} 条 Bug</strong><span class="hint">${h(result.fetched_at?.slice(0,19).replace('T',' ') || '')} · 多产品归属按工作项去重计数${workIndexLoading?' · 正在刷新':''}</span></div>
+    ${warnings.length ? `<details class="source"><summary class="warning">有 ${warnings.length} 条同步提示（未知关系不猜测）</summary>${warnings.map(w=>`<p>${h(w)}</p>`).join('')}</details>` : ''}
+    ${groups || '<div class="nothing">当前没有匹配的禅道工作项。</div>'}</div>`;
+}
+async function loadWorkIndex() {
+  if (workIndexLoading) return;
+  workIndexLoading = true;
+  workIndexError = '';
+  workIndex = null;
+  showWorkIndex();
+  const header = $('.page-head [data-action=work-index-refresh]');
+  if (header) { header.disabled = true; header.innerHTML = icon('sync')+'正在同步…'; }
+  try {
+    workIndex = await post('work-index');
+  } catch (error) {
+    // Do not display stale work items after a failed/changed account refresh.
+    workIndex = null;
+    workIndexError = error.message || '读取禅道工作失败。';
+  } finally {
+    workIndexLoading = false;
+    if (header?.isConnected) { header.disabled = false; header.innerHTML = icon('sync')+'刷新归类'; }
+    showWorkIndex();
+  }
+}
+async function openIndexedTask(id) {
+  if (!/^\d+$/.test(String(id))) throw new Error('任务编号无效。');
+  const key = 'zt-' + id;
+  let row = state.tasks.find(t => t.key === key && !t.archived);
+  if (!row) {
+    // Import to the local working set on demand without asking the developer
+    // to manually enter product/project/repository binding. Remote stays read-only.
+    const result = await post('sync', {links: String(id)});
+    if (!(result.keys || []).includes(key)) throw new Error((result.warnings || []).join('；') || '任务同步失败。');
+    state.tasks = (await load()).tasks;
+    row = state.tasks.find(t => t.key === key && !t.archived);
+  }
+  if (!row) throw new Error('任务已归档，请从原归档入口恢复后再处理。');
+  if (leave()) {
+    resetFilters();
+    viewWeek = taskWeekOf(row) || state.week;
+    await navigate('tasks', key);
+    if (task?.key !== key && page === 'tasks') {
+      scope = '';
+      if ($('.filters')) $('.filters').outerHTML = listControls();
+      refreshList();
+      await openTask(key);
+    }
+  }
+}
 async function openBugDetail(id) {
   const row = (bugsState?.bugs || []).find(b => String(b.id) === String(id)) || {};
   pop(`Bug #${id} 详情`, `<div class="bug-detail"><div class="score-loading"><span class="spinner"></span><span>正在读取禅道 Bug 详情…</span></div></div>`,
@@ -2911,10 +3017,10 @@ function chatMessageHTML(message, pending = false) {
     ? `<small class="chat-usage">${h(usage.input_tokens ? `输入 ${usage.input_tokens}` : '')}${usage.output_tokens ? ` · 输出 ${usage.output_tokens}` : ''}</small>` : '';
   // While the CLI is still starting (cursor-agent needs ~30 s per cold start) say so, instead of
   // three anonymous dots that look like a hang. ``phase`` comes from chat-poll.
-  const phase = pending?.phase || '';
+  const phase = message.phase || '';
   const phaseHTML = pending && !text
     ? (phase === 'starting'
-        ? `<span class="chat-phase"><span class="chat-typing"><i></i><i></i><i></i></span><span class="chat-phase-text">正在启动 ${h(agent ? (chatProvider(agent)?.name || agent) : '智能体')}…${pending.phase_hint ? `<small>${h(pending.phase_hint)}</small>` : ''}</span></span>`
+        ? `<span class="chat-phase"><span class="chat-typing"><i></i><i></i><i></i></span><span class="chat-phase-text">正在启动 ${h(agent ? (chatProvider(agent)?.name || agent) : '智能体')}…${message.phase_hint ? `<small>${h(message.phase_hint)}</small>` : ''}</span></span>`
         : '<span class="chat-typing"><i></i><i></i><i></i></span>')
     : '';
   return `<div class="chat-msg agent${pending ? ' pending' : ''}">
@@ -3007,7 +3113,7 @@ function chatBlockedCard() {
 function showSessions(key = '') {
   const content = $('#content');
   if (!content) return;
-  if (key === 'new') chatNew = true;
+  if (key === 'new') { ++chatEpoch; clearTimeout(chatTimer); chatNew = true; }
   content.innerHTML = `<div class="chat-layout">
     <div id="chat-side">${chatState ? chatListHTML() : `<aside class="chat-side"><div class="agent-loading"><span class="spinner"></span><span>正在读取会话…</span></div></aside>`}</div>
     <section class="chat-main" id="chat-main">${chatState ? chatMainHTML() : ''}</section>
@@ -3170,6 +3276,17 @@ function refreshChat(patch = {}) {
     if (side) side.innerHTML = chatListHTML();
   }
 }
+// A poll updates only the currently streaming bubble, never the saved messages,
+// sidebar, composer or attachments. No DOM update is needed for identical polls.
+function refreshChatPending() {
+  if (page !== 'sessions') return;
+  const thread = $('#chat-thread');
+  const pending = thread && $('.chat-msg.pending', thread);
+  if (!thread || !pending || !chatSession?.pending) { refreshChat(); return; }
+  const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 120;
+  pending.outerHTML = chatMessageHTML(chatSession.pending, true);
+  if (atBottom) scrollChat(true);
+}
 function scrollChat(instant) {
   const box = $('#chat-thread');
   if (!box) return;
@@ -3207,6 +3324,9 @@ function applyChatDefaults(providers) {
   if (!chatDraft.cwd) chatDraft.cwd = (knownPaths()[0] || '');
 }
 async function openChat(id, keepPosition = false) {
+  const epoch = ++chatEpoch;
+  clearTimeout(chatTimer);
+  chatPollFailures = 0;
   if (!id || id === 'new') {
     chatSession = null;
     chatNew = true;
@@ -3214,8 +3334,6 @@ async function openChat(id, keepPosition = false) {
     if (page === 'sessions') refreshChat({composer: true});
     return;
   }
-  clearTimeout(chatTimer);
-  chatPollSid = '';
   chatNew = false;
   if (chatSession?.id !== id) chatSession = null;
   if (page !== 'sessions') return;
@@ -3226,8 +3344,7 @@ async function openChat(id, keepPosition = false) {
   }
   try {
     const result = await post('chat-open', {id});
-    if (page !== 'sessions') return;
-    if (chatSession?.id && chatSession.id !== id) { /* A newer click won the race. */ }
+    if (page !== 'sessions' || epoch !== chatEpoch) return;
     chatSession = result.session;
     chatSession.pending = chatSession.pending || null;
     chatNew = false;
@@ -3239,6 +3356,7 @@ async function openChat(id, keepPosition = false) {
     showSessions();
     if (chatSession.status === 'running' || chatSession.pending) scheduleChatPoll();
   } catch (error) {
+    if (epoch !== chatEpoch) return;
     chatSession = null;
     if (page === 'sessions') {
       refreshChat({composer: true});
@@ -3249,12 +3367,18 @@ async function openChat(id, keepPosition = false) {
 async function pollChatOnce() {
   if (!chatSession?.id || page !== 'sessions') return;
   const sid = chatSession.id;
+  const epoch = chatEpoch;
+  const pending = chatSession.pending;
+  const current = () => page === 'sessions' && epoch === chatEpoch && chatSession?.id === sid;
   try {
     const result = await post('chat-poll', {id: sid});
-    if (!chatSession || chatSession.id !== sid) return;
+    if (!current()) return;
+    if (pending?.id && chatSession.pending?.id !== pending.id) return;
+    chatPollFailures = 0;
     if (result.pending) {
+      const changed = JSON.stringify(chatSession.pending) !== JSON.stringify(result.pending);
       chatSession = {...chatSession, status: 'running', pending: result.pending};
-      refreshChat();
+      if (changed) refreshChatPending();
       scheduleChatPoll();
       return;
     }
@@ -3277,21 +3401,29 @@ async function pollChatOnce() {
       notice(last.error, true);
     }
   } catch (error) {
-    notice(error.message, true);
+    if (!current()) return;
+    chatPollFailures += 1;
+    if (chatPollFailures === 1) notice('会话连接暂时中断，正在自动重试。', true);
+    if (chatSession.pending || chatSession.status === 'running') {
+      scheduleChatPoll(Math.min(5000, 420 * 2 ** Math.min(chatPollFailures, 4)));
+    } else {
+      notice(error.message, true);
+    }
   }
 }
-function scheduleChatPoll() {
+function scheduleChatPoll(delay = 420) {
   clearTimeout(chatTimer);
   if (!chatSession?.id || page !== 'sessions') return;
   chatTimer = setTimeout(async () => {
     await pollChatOnce();
-  }, 420);
+  }, delay);
 }
 function updateChatDraft() {
   const input = $('#chat-input');
   if (input) chatDraft.text = input.value;
 }
 async function chatSend() {
+  if (chatSending) return;
   updateChatDraft();
   if (!chatSession && !chatDraft.agent) throw new Error('请先选择一个智能体。');
   if (!chatDraft.text.trim() && !chatDraft.images.length) throw new Error('请输入消息内容。');
@@ -3301,9 +3433,20 @@ async function chatSend() {
   if (chatSession) body.id = chatSession.id;
   if (chatDraft.images.length) body.images = chatDraft.images.map(i => ({data: i.data, name: i.name}));
   const wasNew = !body.id;
-  const result = await post('chat-send', body);
+  chatSending = true;
+  const epoch = ++chatEpoch;
+  chatPollFailures = 0;
+  clearTimeout(chatTimer);
+  let result;
+  try {
+    result = await post('chat-send', body);
+  } finally {
+    chatSending = false;
+  }
+  if (epoch !== chatEpoch || page !== 'sessions') return;
   chatSession = result.session;
-  chatSession.pending = result.session.pending || {state: 'running', text: '', started: '', agent: body.agent, model: body.model};
+  chatSession.pending = result.session.pending || (result.session.status === 'running'
+    ? {state: 'running', text: '', started: '', agent: body.agent, model: body.model} : null);
   chatNew = false;
   chatState.brief = result.brief || chatState.brief;
   if (state) state.chats = chatState.brief;
@@ -3319,19 +3462,29 @@ async function chatSend() {
   const input = $('#chat-input');
   if (input) input.value = '';
   showSessions();
-  scheduleChatPoll();
+  if (chatSession.pending || chatSession.status === 'running') scheduleChatPoll();
   notice('');
 }
 async function chatStopTurn() {
   if (!chatSession?.id) return;
-  const result = await post('chat-stop', {id: chatSession.id});
+  const sid = chatSession.id;
+  const epoch = ++chatEpoch;
+  clearTimeout(chatTimer);
+  let result;
+  try {
+    result = await post('chat-stop', {id: sid});
+  } catch (error) {
+    if (epoch === chatEpoch && chatSession?.id === sid) scheduleChatPoll();
+    throw error;
+  }
+  if (epoch !== chatEpoch || chatSession?.id !== sid || page !== 'sessions') return;
   chatSession = result.session;
-  chatSession.pending = null;
+  chatSession.pending = result.session.pending || null;
   chatState.brief = result.brief || chatState.brief;
   if (state) state.chats = chatState.brief;
   chatState.sessions = (chatState.sessions || []).map(s => s.id === chatSession.id ? {...s, ...result.session, messages: undefined} : s);
   refreshChat();
-  scheduleChatPoll();
+  if (chatSession.pending || chatSession.status === 'running') scheduleChatPoll();
 }
 function chatRenameDialog() {
   if (!chatSession) return;
@@ -4689,6 +4842,9 @@ async function dispatch(b) {
     }
     case 'chat-open-task': if (leave()) await navigate('tasks', id); break;
     case 'task-chat': await openChatForTask(id || b.dataset.key || ''); break;
+    case 'work-index-refresh': await loadWorkIndex(); break;
+    case 'work-index-scope': workIndexScope = ['open','done','cancelled','all'].includes(id) ? id : 'open'; showWorkIndex(); break;
+    case 'work-index-open': await openIndexedTask(id); break;
     case 'bugs-refresh': await loadBugs(); break;
     case 'bug-scope':
       bugsScope = ['active', 'resolved', 'closed'].includes(id) ? id : 'active';
@@ -5311,7 +5467,8 @@ document.addEventListener('input',event=>{
     updateContext(el.name==='profile_id');
   }
   if (el.name==='tool' && !el.closest('#task-form')) $('#tool-info',el.form).textContent=toolHint(el.value || defaultTool());
-  if (el.id==='week-filter') projectRows(el.value);
+  if (el.id==='week-filter') { projectRowFilter = el.value; projectRows(); }
+  if (el.id==='project-status-filter') { projectStatusFilter = el.value; projectRows(); }
   if (el.name==='sides' && el.closest('#dialog-body')) {
     // Toggling a side shows or hides its configuration block in the project dialog.
     const form = el.form;

@@ -2173,3 +2173,16 @@ dialog.login-dialog footer { padding:14px 24px }
 @media (prefers-reduced-motion:reduce) {
   .chat-typing i, .chat-caret, .chat-item-state.running i, .chat-state.running i, .login-state.running i { animation:none }
 }
+
+/* R&D pilot: read-only ZenTao business directory, separate from code workspace profiles. */
+.work-index-page { display: flex; flex-direction: column; gap: 16px; }
+.work-index-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.work-index-group { padding: 16px 20px; }
+.work-index-group h3 { margin: 0 0 10px; }
+.work-index-group h3 small, .work-index-child summary small { font-size: 12px; color: var(--muted); font-weight: normal; margin-left: 8px; }
+.work-index-child { border-top: 1px solid var(--border); padding: 10px 0; }
+.work-index-child summary { cursor: pointer; font-weight: 600; margin-bottom: 6px; }
+.work-index-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface); margin-top: 6px; }
+.work-index-row > div:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.work-index-row .actions { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 760px) { .work-index-row { align-items: flex-start; flex-direction: column; } }

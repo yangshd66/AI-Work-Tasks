@@ -216,6 +216,17 @@ class ZenTao:
             raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
         return result
 
+    @staticmethod
+    def remote_id(*values):
+        """An explicit positive ZenTao ID. Never derive ownership from a name."""
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get('id')
+            value = str(value or '')
+            if re.fullmatch(r'[1-9]\d{0,9}', value):
+                return value
+        return ''
+
     def task_fields(self, task, users, project):
         key = str(task['id'])
         field = {
@@ -223,7 +234,7 @@ class ZenTao:
             'assignee_account': 'assignedTo', 'status': 'status', 'priority': 'pri',
             'start': 'estStarted', 'deadline': 'deadline', 'estimate': 'estimate',
             'consumed': 'consumed', 'remaining': 'left', 'story': 'storyTitle',
-            'finished_at': 'finishedDate', 'finished_by': 'finishedBy',
+            'finished_at': 'finishedDate', 'finished_by': 'finishedBy', 'closed_reason': 'closedReason',
             'review_url': 'reviewLink', 'review_id': 'reviewId', 'ai': 'finishedByAI',
         }
         result = {name: str(task[source]) if task.get(source) is not None else ''
@@ -235,6 +246,10 @@ class ZenTao:
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
             project_id=str(project.get('id') or ''),
+            business_project_id=self.remote_id(task.get('projectID'), task.get('project'), project.get('id')),
+            product_id=self.remote_id(task.get('productID'), task.get('product')),
+            execution_id=self.remote_id(task.get('executionID'), task.get('execution')),
+            execution_name=plain_text(task.get('executionName'))[:200],
             # Raw type (devel / test / design ...) so the admin flow can place the task in a lane.
             type=str(task.get('type') or ''),
             description=plain_text(task.get('desc') or task.get('storySpec'))[:1500],
@@ -271,6 +286,35 @@ class ZenTao:
             raise ZenTaoError('禅道产品列表格式已变化。')
         found.sort(key=lambda p: (p['raw_status'] == 'closed', p['name']))
         return found
+
+    def project_relation(self, project_id):
+        """Read project ownership from its own view (not from repository names).
+        The company build returns products as a dict keyed by product ID.
+        """
+        ident = self.remote_id(project_id)
+        if not ident:
+            raise ZenTaoError('禅道项目编号无效。')
+        data = self.view(f'/project-view-{ident}.json')
+        project = data.get('project')
+        if not isinstance(project, dict) or self.remote_id(project.get('id')) != ident:
+            raise ZenTaoError(f'禅道没有返回项目 #{ident} 的归属。')
+        products = data.get('products')
+        if not isinstance(products, (dict, list)):
+            raise ZenTaoError(f'禅道没有返回项目 #{ident} 的关联产品。')
+        found = {}
+        for key, row in (products.items() if isinstance(products, dict) else enumerate(products)):
+            if isinstance(row, dict):
+                product_id = self.remote_id(row.get('id'), row.get('product'), key if isinstance(products, dict) else '')
+                name = plain_text(row.get('name') or row.get('title'))[:200]
+            elif isinstance(products, dict) and isinstance(row, str):
+                product_id, name = self.remote_id(key), plain_text(row)[:200]
+            else:
+                continue
+            if product_id:
+                found[product_id] = {'id': product_id, 'name': name}
+        if products and not found:
+            raise ZenTaoError(f'禅道项目 #{ident} 的关联产品格式无法识别。')
+        return {'id': ident, 'name': plain_text(project.get('name'))[:200], 'products': list(found.values())}
 
     def executions(self, product):
         """Executions (iterations / projects) of one product, with task and hour counters."""
@@ -360,6 +404,11 @@ class ZenTao:
         if str(task.get('id')) != key or str(task.get('deleted')) == '1':
             raise ZenTaoError(f'找不到任务 #{key}。')
         result = self.task_fields(task, data.get('users') or {}, data.get('project') or {})
+        result['product_id'] = self.remote_id(result['product_id'], data.get('product'))
+        execution = data.get('execution') or {}
+        if isinstance(execution, dict):
+            result['execution_id'] = self.remote_id(result['execution_id'], execution.get('id'))
+            result['execution_name'] = result['execution_name'] or plain_text(execution.get('name'))[:200]
         story = data.get('story')
         if isinstance(story, dict) and not result['story']:
             result['story'] = plain_text(story.get('title'))
@@ -518,6 +567,11 @@ class ZenTao:
             'assigned_to': users.get(str(bug.get('assignedTo')), str(bug.get('assignedTo') or '')),
             'opened_at': str(bug.get('openedDate') or '')[:10],
             'product': str((product or {}).get('name') or ''),
+            'product_id': self.remote_id(bug.get('productID'), bug.get('product'), (product or {}).get('id')),
+            'project_id': self.remote_id(bug.get('projectID'), bug.get('project')),
+            'project': plain_text(bug.get('projectName'))[:200],
+            'execution_id': self.remote_id(bug.get('executionID'), bug.get('execution')),
+            'execution_name': plain_text(bug.get('executionName'))[:200],
             'module': str(bug.get('moduleTitle') or (bug.get('module') if isinstance(bug.get('module'), str) else '')),
             'os': str(bug.get('os') or ''), 'browser': str(bug.get('browser') or ''),
         }
@@ -580,7 +634,6 @@ class ZenTao:
                 if bug.get('assignedTo') != self.account or str(bug.get('deleted')) == '1':
                     continue
                 row = self.bug_fields(bug, users, {'name': bug.get('productName') or ''})
-                row['product_id'] = str(bug.get('product') or '')
                 row['assigned_date'] = str(bug.get('assignedDate') or bug.get('openedDate') or '')[:10]
                 row['last_edited'] = str(bug.get('lastEditedDate') or '')[:16]
                 deadline = str(bug.get('deadline') or '')

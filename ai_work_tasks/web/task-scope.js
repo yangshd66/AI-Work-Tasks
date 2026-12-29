@@ -6,10 +6,13 @@
    day). The week is always Monday..Sunday.
      open    : unfinished — shown for the viewed week and carried over from earlier weeks
      done    : finished   — history up to and including the viewed week
+     cancelled : cancelled separately from successful completion
      removed : locally archived                                      */
 const TaskScope = (() => {
-  const FINISHED = ['done', 'closed', 'cancel'];
-  const isFinished = t => FINISHED.includes(t.status);
+  const CANCELLED = ['cancel', 'cancelled', 'canceled'];
+  const isCancelled = t => CANCELLED.includes(t.status)
+    || (t.status === 'closed' && CANCELLED.includes(String(t.closed_reason || '').toLowerCase()));
+  const isFinished = t => ['done', 'closed'].includes(t.status) || isCancelled(t);
   const shiftDay = (day, offset) => {
     const d = new Date(day + 'T00:00:00');
     d.setDate(d.getDate() + offset);
@@ -21,7 +24,7 @@ const TaskScope = (() => {
     return shiftDay(day, -dow);
   };
   const weekOf = (t, fallback) => mondayOf(t.task_week || t.week || (t.updated || '').slice(0, 10)) || fallback;
-  const scopeOf = t => t.archived ? 'removed' : isFinished(t) ? 'done' : 'open';
+  const scopeOf = t => t.archived ? 'removed' : isCancelled(t) ? 'cancelled' : isFinished(t) ? 'done' : 'open';
   const inWeekView = (t, week) => {
     const s = scopeOf(t);
     if (s === 'removed') return false;

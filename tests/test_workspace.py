@@ -125,6 +125,9 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                 dict(id=81, account='alice', date=now().date().isoformat(), consumed='2', left='3', work='核对设计')
             ])
         # Product tree for the admin workflow: one product, two executions, a handful of tasks.
+        elif self.path == '/project-view-1.json':
+            data = dict(project=dict(id=1, name='研发项目'),
+                        products={'3': dict(id=3, name='智算平台'), '9': dict(id=9, name='旧产品')})
         elif self.path == '/product-all.json':
             data = dict(products={'3': dict(id=3, name='智算平台', status='normal'),
                                   '9': dict(id=9, name='<b>旧产品</b>', status='closed')})
@@ -290,6 +293,37 @@ class WorkspaceTests(unittest.TestCase):
             with urlopen(request,timeout=3) as reply:
                 self.assertEqual(reply.status, 200)
             self.assertEqual(json.loads(get('/api/workspace?summary=1'))['role'], 'dev')
+
+    def test_work_index_uses_assigned_ids_and_explicit_project_products(self):
+        fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.title = '实际任务名称'
+        fixture.posts, fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], [], []
+        url = f'http://127.0.0.1:{fixture.server_port}'
+        self.configure(zentao=url)
+        # Login file must point to the same fixture; do not contact a real server.
+        (self.root / 'login.md').write_text(f'## 登录地址\n{url}\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
+        before = self.store_snapshot()
+        with serving(fixture):
+            result = self.call('work-index')
+            again = self.call('work-index')
+        keys = [row['key'] for row in result['items']]
+        self.assertIn('task:18', keys)
+        self.assertIn('bug:77', keys)
+        self.assertNotIn('task:19', keys)
+        self.assertNotIn('bug:78', keys)
+        self.assertEqual(keys, [row['key'] for row in again['items']])
+        self.assertEqual(len(keys), len(set(keys)))
+        items = {row['key']: row for row in result['items']}
+        self.assertEqual(items['task:18']['product_ids'], ['3', '9'])
+        self.assertEqual(items['task:18']['project_id'], '1')
+        self.assertEqual(items['bug:77']['product_ids'], ['3'])
+        self.assertEqual(items['bug:77']['relationship'], 'product-only')
+        self.assertEqual(set(fixture.posts), {'/user-login.html'})
+        self.assertEqual(before, self.store_snapshot())
+
+    def store_snapshot(self):
+        return sorted((str(p.relative_to(self.root)), p.read_bytes()) for p in self.root.rglob('*.json')
+                      if not p.name.startswith('.'))
 
     def test_pipeline_and_rework(self):
         self.switch('product')
@@ -1386,6 +1420,114 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 3}}), flus
             # Deleting removes the session and its stored messages.
             self.call('chat-delete', id=sid)
             self.assertEqual(self.call('chat-brief')['count'], 0)
+
+    def test_codex_terminal_event_unblocks_reply_before_cli_shutdown(self):
+        """An explicit terminal event persists the reply, while late CLI output is isolated."""
+        from ai_work_tasks.integrations import workspace_chat as chat
+        script = self.root / 'fake-slow-shutdown.py'
+        gate = self.root / 'release-first-turn'
+        script.write_text("""import json, pathlib, sys, time
+prompt = sys.stdin.read()
+first = sys.argv[1] == 'first'
+if not first:
+    assert sys.argv[1] == 'thread-slow-1'
+def emit(event):
+    print(json.dumps(event), flush=True)
+emit({'type':'thread.started','thread_id':'thread-slow-1'})
+emit({'type':'item.completed','item':{'type':'agent_message','text':'第一轮' if first else '第二轮'}})
+if first:
+    gate = pathlib.Path(sys.argv[2])
+    deadline = time.monotonic() + 5
+    while not gate.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+emit({'type':'turn.completed','usage':{'input_tokens':12,'output_tokens':4}})
+emit({'type':'item.completed','item':{'type':'agent_message','text':'不应出现的迟到内容'}})
+time.sleep(8)
+""", encoding='utf-8')
+        def command(ident, session, model, cwd, mode, first, exe=''):
+            return [sys.executable, str(script), 'first' if first else session['thread'], str(gate)]
+
+        def wait_for(sid, predicate, timeout=3):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                result = self.call('chat-poll', id=sid)
+                if predicate(result):
+                    return result
+                time.sleep(.02)
+            self.fail('模拟回合未及时进入预期状态')
+
+        with patch.object(chat, '_exe', return_value=sys.executable), \
+             patch.object(chat, '_usable_agent', return_value={}), \
+             patch.object(chat, 'build_chat_command', side_effect=command), \
+             patch.object(chat, 'COMPLETED_PROCESS_GRACE', 2.0):
+            sent = self.call('chat-send', text='first', agent='codex', cwd=str(self.root))
+            sid = sent['session']['id']
+            running = wait_for(sid, lambda x: x['pending'] and x['pending']['text'] == '第一轮')
+            first_job = chat._JOBS[sid]
+            first_proc = first_job['_process']
+            self.addCleanup(chat._stop_process, first_proc)
+            self.assertEqual(running['pending']['state'], 'running')
+            self.assertTrue(running['pending']['id'])
+            self.assertIsNone(first_proc.poll())
+            started = time.monotonic()
+            gate.touch()
+            done = wait_for(sid, lambda x: not x['pending'])
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertIsNone(first_proc.poll(), '旧进程尚在清理，不能阻塞回复')
+            self.assertEqual(done['session']['thread'], 'thread-slow-1')
+            self.assertEqual(done['session']['messages'][-1]['text'], '第一轮')
+            self.assertEqual(done['session']['messages'][-1]['usage']['input_tokens'], 12)
+            again = self.call('chat-send', id=sid, text='second', agent='codex')
+            if again['session']['pending']:
+                self.assertNotEqual(again['session']['pending']['id'], running['pending']['id'])
+            next_done = wait_for(sid, lambda x: not x['pending'])
+            self.assertEqual([m['text'] for m in next_done['session']['messages']],
+                             ['first', '第一轮', 'second', '第二轮'])
+            self.assertFalse(next_done['session']['messages'][-1].get('error'))
+            first_proc.wait(timeout=5)
+            self.assertIsNotNone(first_proc.returncode)
+            deadline = time.monotonic() + 1
+            while not first_proc.stdout.closed and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(first_proc.stdout.closed)
+
+    def test_codex_failed_terminal_is_not_success_even_with_partial_text(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        script = self.root / 'fake-failed-chat.py'
+        script.write_text("""import json, sys, time
+sys.stdin.read()
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'部分回复'}}), flush=True)
+print(json.dumps({'type':'turn.failed','error':{'message':'mock failure'}}), flush=True)
+time.sleep(8)
+""", encoding='utf-8')
+        with patch.object(chat, '_exe', return_value=sys.executable), \
+             patch.object(chat, '_usable_agent', return_value={}), \
+             patch.object(chat, 'build_chat_command', return_value=[sys.executable, str(script)]), \
+             patch.object(chat, 'COMPLETED_PROCESS_GRACE', .1):
+            sent = self.call('chat-send', text='test failure', agent='codex', cwd=str(self.root))
+            sid = sent['session']['id']
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                result = self.call('chat-poll', id=sid)
+                if not result['pending']:
+                    break
+                time.sleep(.02)
+            self.assertIsNone(result['pending'])
+            message = result['session']['messages'][-1]
+            self.assertEqual(message['text'], '部分回复')
+            self.assertEqual(message['error'], 'mock failure')
+
+    def test_codex_terminal_without_usage_and_late_events(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        job = {}
+        chat._codex_event(job, {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '已完成'}})
+        self.assertNotIn('_terminal', job)
+        chat._codex_event(job, {'type': 'turn.completed'})
+        self.assertEqual(job['_terminal'], 'finished')
+        chat._codex_event(job, {'type': 'turn.failed', 'error': {'message': 'late error'}})
+        chat._codex_event(job, {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'late text'}})
+        self.assertNotIn('_err', job)
+        self.assertEqual(job['text'], '已完成')
 
     def test_chat_refuses_agents_that_are_not_enabled_or_unknown(self):
         from ai_work_tasks.integrations import workspace_chat as chat
