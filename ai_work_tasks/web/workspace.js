@@ -4012,9 +4012,9 @@ function aboutSection() {
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">软件更新</div>
         <p class="settings-row-description">当前版本：${h(detail(current))}</p>
         ${update.available ? `<p class="settings-row-description">新版本：${h(detail(latest))}</p>` : ''}
-        <p class="settings-row-description">${h(appUpdateInstalling ? '正在验证并准备重启，请稍候…' : appUpdateChecking ? '正在检查本地更新…' : update.message || '检查本地构建。')}</p>
+        <p class="settings-row-description">${h(appUpdateInstalling ? '正在验证并准备重启，请稍候…' : appUpdateChecking ? '正在检查 GitHub 发布与本地更新…' : update.message || '检查 GitHub 发布与本地构建。')}</p>
         ${update.last_result?.message ? `<p class="settings-row-description">上次更新：${h(update.last_result.message)}</p>` : ''}
-        <p class="settings-row-description">更新包经校验后自动安装、重启，保留个人数据。若 AI 会话或工时窗口仍在运行，会等待你完成后再安装。</p></div>
+        <p class="settings-row-description">优先从 GitHub Release 检查新版本并自动下载；更新包经校验后自动安装、重启，保留个人数据。若 AI 会话或工时窗口仍在运行，会等待你完成后再安装。</p></div>
         <div class="actions">${button('app-update-check','检查更新','sync','quiet',appUpdateChecking || appUpdateInstalling ? 'disabled' : '')}
         ${update.available ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">产品</div>

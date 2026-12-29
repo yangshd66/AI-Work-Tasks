@@ -17,7 +17,7 @@ import re
 import plistlib
 # Support both `python desktop/build.py` and `python -m desktop.build`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle
+from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle, publish_github
 
 PRODUCTS = {
     'tasks': dict(app='AI Work Tasks', slug='AI-Work-Tasks', bundle='com.aiwork.tasks',
@@ -171,9 +171,15 @@ if __name__ == '__main__':
     parser.add_argument('--app', choices=('tasks', 'manage', 'both'), default='both',
                         help='打包哪个产品，默认两个都打')
     parser.add_argument('--publish-only', action='store_true', help='macOS 仅生成更新包和 DMG，不建立额外 .app')
+    parser.add_argument('--publish-github', action='store_true',
+                        help='macOS 打包后把更新包和清单发布到 GitHub Release（需要已登录 gh）')
+    parser.add_argument('--notes', default='', help='GitHub Release 的说明文字')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
     build_frontend()
     for product in ('tasks', 'manage') if args.app == 'both' else (args.app,):
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
         build(output, product, publish_only=args.publish_only)
+        if args.publish_github and sys.platform == 'darwin':
+            release = publish_github(output, product, args.notes)
+            print(f'已发布 GitHub Release：{release["url"]}', flush=True)

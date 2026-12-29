@@ -1,6 +1,7 @@
 """Local updater: manifests, safe archives, authorization and update exclusion."""
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
+import io
 import json
 from pathlib import Path
 import platform
@@ -13,7 +14,8 @@ from urllib.error import HTTPError
 from unittest.mock import patch
 import zipfile
 
-from desktop.local_update import LocalUpdater, atomic_json, validate_archive, sha256, INFO, feed_dir
+from desktop.local_update import (LocalUpdater, atomic_json, validate_archive, sha256, INFO, feed_dir,
+                                  github_url)
 from ai_work_tasks.__main__ import TaskServer
 
 
@@ -111,3 +113,93 @@ class LocalUpdateTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(2)
+
+
+class GitHubChannelTests(unittest.TestCase):
+    """The GitHub Release channel downloads into the data dir and feeds the same verifier."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.app = self.root / 'AI Work Tasks.app'
+        self.old = info('old-build', datetime.now(timezone.utc) - timedelta(hours=1))
+        atomic_json(self.app / INFO, self.old)
+        self.updater = LocalUpdater('tasks', self.root / 'data', self.app)
+        self.payload = b'fixture-archive-bytes'
+        self.manifest = dict(info('new-build', datetime.now(timezone.utc)),
+                             archive='AI-Work-Tasks-new-build.zip', size=len(self.payload),
+                             sha256=__import__('hashlib').sha256(self.payload).hexdigest())
+
+    def _github(self, manifest=None, assets=None, fail_download=False):
+        manifest = manifest or self.manifest
+        assets = assets if assets is not None else [manifest['archive'], 'AI-Work-Tasks-latest.json']
+        release = {'tag_name': 'AI-Work-Tasks-v1.2.0-x', 'draft': False, 'prerelease': False,
+                   'assets': [{'name': n, 'browser_download_url': f'https://github.com/x/y/releases/download/v1/{n}'}
+                              for n in assets]}
+        calls = []
+
+        def fake_release(product, repo=None):
+            calls.append(('release', product))
+            return release
+        def fake_json(url, accept='application/vnd.github+json'):
+            calls.append(('json', url))
+            return manifest
+        def fake_download(url, target, limit=512 * 1024 * 1024):
+            calls.append(('download', url))
+            if fail_download:
+                raise OSError('network down')
+            target.write_bytes(self.payload)
+        return calls, fake_release, fake_json, fake_download
+
+    def test_github_release_is_preferred_and_downloaded(self):
+        calls, fake_release, fake_json, fake_download = self._github()
+        with patch('desktop.local_update.fetch_release', fake_release), \
+             patch('desktop.local_update.github_json', fake_json), \
+             patch('desktop.local_update.github_download', fake_download):
+            state = self.updater.state()
+        self.assertTrue(state['available'])
+        self.assertEqual(state['source'], 'github')
+        self.assertEqual(state['latest']['build_id'], 'new-build')
+        self.assertIn(('download', f'https://github.com/x/y/releases/download/v1/{self.manifest["archive"]}'), calls)
+        package = self.updater.remote_dir / self.manifest['archive']
+        self.assertEqual(package.read_bytes(), self.payload)
+
+    def test_hash_mismatch_rejects_github_package(self):
+        bad = dict(self.manifest, sha256='0' * 64)
+        _, fake_release, fake_json, fake_download = self._github(manifest=bad)
+        with patch('desktop.local_update.fetch_release', fake_release), \
+             patch('desktop.local_update.github_json', fake_json), \
+             patch('desktop.local_update.github_download', fake_download):
+            state = self.updater.state()
+        self.assertFalse(state['available'])
+        self.assertIn('校验失败', state['message'])
+
+    def test_falls_back_to_local_feed_when_github_unreachable(self):
+        local = feed_dir(self.root, 'tasks')
+        local.mkdir(parents=True)
+        archive = local / 'AI-Work-Tasks-local-build.zip'
+        archive.write_bytes(b'local-zip')
+        atomic_json(local / 'latest.json', dict(info('local-build', datetime.now(timezone.utc)),
+                                               archive=archive.name, size=archive.stat().st_size,
+                                               sha256=sha256(archive)))
+        def offline(*args, **kwargs):
+            raise OSError('offline')
+        with patch('desktop.local_update.fetch_release', offline):
+            state = self.updater.state()
+        self.assertTrue(state['available'])
+        self.assertEqual(state['source'], 'local')
+        self.assertEqual(state['latest']['build_id'], 'local-build')
+
+    def test_products_never_shadow_each_other(self):
+        """Each product lists its own tag prefix; a Manage release must not look like a Tasks one."""
+        from desktop.local_update import release_prefix
+        self.assertTrue(release_prefix('tasks').startswith('AI-Work-Tasks-'))
+        self.assertNotEqual(release_prefix('tasks'), release_prefix('manage'))
+
+    def test_only_github_hosts_are_allowed(self):
+        for bad in ('http://github.com/x', 'https://evil.example.com/x', 'https://github.com.evil.com/x',
+                    'https://user:pw@github.com/x', 'https://github.com:8443/x'):
+            with self.assertRaises(ValueError):
+                github_url(bad)
+        self.assertEqual(github_url('https://api.github.com/repos/a/b'), 'https://api.github.com/repos/a/b')
