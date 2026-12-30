@@ -7,6 +7,7 @@ import HoursChart from './HoursChart.vue'
 import TaskHoursList from './TaskHoursList.vue'
 import TodoList from './TodoList.vue'
 import RecentChats from './RecentChats.vue'
+import DevTodayTile from '../../development/components/DevTodayTile.vue'
 import LoadingBlock from '../../../shared/components/LoadingBlock.vue'
 import { boardRows, rowWeek } from '../selectors'
 
@@ -58,6 +59,17 @@ onMounted(() => { void store.start() })
       <section class="tile">
         <div class="between"><h3>最近 AI 会话</h3><button type="button" class="text" data-action="nav" data-id="sessions">全部会话</button></div>
         <RecentChats :sessions="view.recentChats" :running="store.seed?.chats?.running || 0" />
+      </section>
+    </div>
+    <div class="home-grid two">
+      <DevTodayTile :transport="store.transport" :tasks="store.input.tasks" :today="store.input.today" />
+      <section class="tile dev-quick">
+        <div class="between"><h3>AI 总结与报告</h3></div>
+        <div class="dev-quick-actions">
+          <button type="button" data-action="nav" data-id="reports"><span>日报 / 周报</span><small>按日期范围从研发记录生成</small></button>
+          <button type="button" data-action="nav" data-id="tasks"><span>任务成果整理</span><small>在任务详情中点「AI 整理工作成果」</small></button>
+          <button type="button" data-action="nav" data-id="bugs"><span>Bug 处理方案</span><small>在 Bug 详情中查看分析与修复记录</small></button>
+        </div>
       </section>
     </div>
   </div>

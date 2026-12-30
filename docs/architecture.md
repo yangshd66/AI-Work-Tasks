@@ -89,6 +89,28 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 **壳层回归测试。** `frontend/src/legacy/shell.test.ts` 在 Node 环境显式 `new JSDOM()` 并 `eval` 真实的 `task-scope.js` + `workspace-projects.js` + `workspace.js`，验证登录后只发一次 `sync-all`、手动同步仍走 `sync`、账号页在首次 / 切换 / 重建后都恰好挂载一个 Vue 节点。端到端用 jsdom 加载真实服务页面与真实 bundle（只伪造 `/api/workspace` 的就绪标志），覆盖菜单、设置分区、返回、⌘B、深链、前进后退、无重复挂载。
 
+## 研发工作自动化（7.0）
+
+**业务关联模型。** 禅道产品 → 主项目、项目 / 执行 → 子项目、需求 → 验收上下文、任务 / Bug → 研发工作对象；工作对象再挂仓库 / 分支 / AI 会话 / 提交 / MR / 验证 / 工时草稿 / 交付记录。复用 `work_index`，不另建模型；关联全部用禅道 / GitLab 的真实 ID。规则集中在 `domain/development.py`（纯函数，不 import integrations）：`commit_targets(subject)` 解析 `task #N` / `fix bug #N` / `#N`，`merge_request_targets(title, description, commits)` 读 MR 标题 / 描述 / 提交里的编号，`delivery_state(state, merged_at)` 只有 **merged** 才算交付（`delivered`），已关闭未合并是 `rejected`，待审阅是 `pending`。`owned_deliveries(candidates, tasks, manual=)` 只把 MR 分给明确引用它的任务：引用多个任务或未引用 → 进 `pending` 让用户确认（同分支多任务不再按"分支上最新 MR"归属）。
+
+**人工修正不被自动覆盖。** 自动关联每次读取时重算，与人工绑定通过 `merge_links(stored, found)` 合并：`禅道任务.json` 顶层 `links[task_id] = {commits, mrs, removed}`，`removed` 永久屏蔽自动发现（解除后不再回来），重新绑定可撤销屏蔽。`_pending()` 列出已合并未引用 / 已关闭未合并 / 待审阅的 MR 和未引用编号的提交，由用户在任务详情「交付物」里逐条「属于本任务 / 不属于」。
+
+**研发记录。** `application/development.record(root, key, task, data)` 把本地 Git（`commits_of`，按天读、按作者）、GitLab MR（`merge_requests_of`，只读）、绑定会话（`sessions_of` 读 `chats.json`）、工时（`hours_of`：草稿 + 已写入）、流转与 Bug 步骤（`transitions_of`）、人工说明（`workspace.notes`）汇成一条时间线；`build_record` + `dedupe_events` 去重，自动事实与人工备注分开（`origin: auto | manual`），每条带 `source`。`fingerprint` 随记录内容变化，供成果整理缓存。
+
+**AI 开发上下文。** `development.context(root, key, task, data, full=, role=)`：「开始 AI 开发」自动收集任务 / 需求 / 验收 / 设计 / Bug 描述 / 本地目录 / 分支 / 技术栈 / 规范 / 近期记录 / 提交 / MR；完整版复用 `workspace_ai.prompt`，轻量版只含名称 / 禅道 / 分支 / 版本 / 技术栈 / 验收；缺失资料列入 `missing` 而不是编造；不读凭据；12000 字截断。前端先在 `dialog` 里预览、可编辑，进会话后 `chatMount.prefill(text)` 只预填不自动发送；有绑定会话就打开最新一条，否则按任务新建。
+
+**AI 整理与报告。** `application/summaries.rule_summary(record, day)` 按事实生成 8 个小节（今日完成 / 进度 / 变更摘要 / Bug 根因方案 / 验证结果 / 未完成及风险 / 交付说明 / 工时内容），每节带 `sources`；没有实际执行过的检查标 `unverified`。`model_summary(..., runner)` 让模型只改写文字、保留来源、失败回退规则文本。结果按 `fingerprint` 缓存在顶层 `summaries`（数据没变就复用）。`report(root, records, kind, start, end)` 生成日报（6 项）/ 周报（8 项），工时分 `written` / `draft`，`to_markdown` / `to_feishu` 导出；草稿存顶层 `reports`，只由用户保存、不自动发送。
+
+**智能工时。** `tasks/work_hour_suggest.suggest(root, day, tasks, records, logs, drafts, hours=, ceiling=, history=)`：只对当天有事实（提交 / 会话 / 验证 / 说明）的活跃任务出建议；小时按变更规模估算并受任务剩余容量与当天余量双重封顶，`basis` 写明"工时为估算"；`ai` 比例无依据留空（不固定 80%）；锁定任务（更晚日期已写入）、已有草稿 / 已写入的任务不再建议；不凑满 8 小时。建议只在内存里，用户在「今日工时 → AI 建议」tab 里逐条改小时 / 内容后「加入草稿」（`dev-accept` → `accept_suggestion` → `save_draft(append=True)`），仍走每日上限 / 锁定 / 版本检查；同一任务重复采纳会被拒绝。
+
+**Bug 处理流程。** Bug 详情末尾的 `BugDevPanel.vue` 折叠块读取绑定任务的研发记录（`dev-record` 支持 `bug` 参数）：显示已有已合并的修复（避免重复提交）、代码 MR / 提交 / 验证步骤、关联任务；「方案草稿」可从记录生成后编辑，「写入处理记录」只把文本填入解决表单（不自动写禅道）；「开始 AI 分析」走与任务相同的会话预填路径。解决与关闭仍分开，未确认不自动解决 / 关闭。
+
+**页面接入。** 任务详情 `#task-legacy-slot` 末尾挂独立子应用 `mountDevPanel(el, icons, transport, key, onDevelop, open)`（动作行常显：开始 AI 开发 / 关联会话 / 添加说明；研发记录 / 交付物 / AI 整理三块 `<details>` 默认折叠）。工作台 `DevTodayTile` 显示今日研发记录 + 待核对交付物（`dev-pending` 展开时才读 GitLab）。`#/reports` 路由挂 `mountReports`。工时对话框新增「AI 建议」tab（壳层 `daySuggestHTML` / `daySuggest` / `daySuggestAccept`）。所有动作经 `WorkspaceTransport` 走 `Workspace.action()` 的 `dev-*` 分支（`development_action` / `report_action`），读在锁外、写在 `store.lock()` 内。
+
+**数据桶兼容。** 7.0 在 `禅道任务.json` 顶层增加 `links` / `summaries` / `reports`，它们不是周桶：`Workspace.records()`、`bug_bound()`、`state()` 等遍历和 `TaskStore.weeks(data)` 都跳过没有 `tasks` 映射的顶层键，老数据无需迁移。
+
+**测试。** `tests/test_development.py`（解析 / 交付状态 / 人工绑定 / MR 归属 / 记录 / 上下文）、`tests/test_summaries.py`（8 小节来源 / 模型改写 / 缓存 / 日报周报 / 工时估算与锁定 / `Workspace.action` 全链路：建议 → 采纳不重复、锁定不建议、报告工时与状态一致、草稿保存删除）；`frontend/src/legacy/shell.test.ts` 覆盖任务详情挂载 / 卸载研发块与 `#/reports`。
+
 ## 迁移顺序及验收门槛
 
 1. **基础**：前端构建、类型、基础组件与一个工作功能。真实浏览器确认 Vue 已挂载，而非回退；对比等尺寸、同主题、同脱敏数据的旧/新页面截图和关键元素位置，确保一致。

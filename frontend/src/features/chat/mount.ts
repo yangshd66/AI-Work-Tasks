@@ -1,4 +1,4 @@
-import { createApp, type App } from 'vue'
+import { createApp, watch, type App } from 'vue'
 import { appPinia } from '../../app/pinia'
 import ChatPage from './components/ChatPage.vue'
 import { useChatStore } from './store'
@@ -14,6 +14,11 @@ export interface ChatMount {
   show: (key: string) => void
   /** Re-read providers + sessions after a login or provider change (keeps the open conversation). */
   reload: () => Promise<void>
+  /** The open session's id ('' on the welcome page / a composing draft with no id yet). Keeps the
+   * hash deep link (#/sessions/<id>) in step when the user switches conversations in-app. */
+  currentKey: () => string
+  /** Put text into the composer of the open draft without sending (used by「开始 AI 开发」). */
+  prefill: (text: string) => void
   unmount: () => void
 }
 
@@ -30,6 +35,12 @@ export function mountChat(el: Element, icons: Record<string, string>, runtime: C
   // ``task:<key>:<name>`` (first entry from a task) is turned into a task-bound draft by the store;
   // any other key is a session id to open, '' opens the most recent conversation.
   void store.load(openKey)
+  // Tell the shell which conversation is open so it can keep the hash deep link (#/sessions/<id>)
+  // in step with in-app switches (sidebar click, delete → new). Same event-bridge pattern as
+  // ``aiw:task-open``; the shell answers with an in-place route replace, never a navigation.
+  const stopWatch = watch(() => store.current?.id || '', id => {
+    document.dispatchEvent(new CustomEvent('aiw:chat-open', { detail: { id } }))
+  })
   return {
     app,
     update: context => store.setContext(context.profiles, context.tasks),
@@ -42,6 +53,8 @@ export function mountChat(el: Element, icons: Record<string, string>, runtime: C
       void store.open(target.id)
     },
     reload: () => store.reload(),
-    unmount: () => app.unmount()
+    currentKey: () => store.current?.id || '',
+    prefill: text => store.prefill(text),
+    unmount: () => { stopWatch(); app.unmount() }
   }
 }

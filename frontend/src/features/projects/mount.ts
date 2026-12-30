@@ -8,7 +8,6 @@ export interface ProjectsMount {
   update: (snapshot: ProjectsSnapshot) => void
   unmount: () => void
 }
-
 /* Mount the project list on an element the legacy shell owns (its id stays for the existing
  * CSS). Buttons inside keep data-action / data-id so the shell's dispatcher keeps handling
  * edit dialogs, archive and navigation; this module only owns rendering, search and folding. */

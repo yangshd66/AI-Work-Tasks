@@ -24,8 +24,14 @@ interface ShellEntry {
   navigate: (page: string, key?: string) => Promise<void>
   shell: () => void
   showSettings: () => void
+  /** Test hooks: the route guard / follow-up registered on the fake root app, and the dirty flag. */
+  hooks: () => { guard: (t: { page: string; key: string }) => boolean; changed: (t: { page: string; key: string }) => void } | null
+  setDirty: (value: boolean) => void
+  route: () => string
+  confirmCount: () => number
+  setConfirm: (value: boolean) => void
 }
-interface ShellWindow extends Record<string, unknown> { __shell: ShellEntry; eval: (code: string) => unknown }
+interface ShellWindow extends Record<string, unknown> { __shell: ShellEntry; eval: (code: string) => unknown; document: Document; location: Location }
 
 const TODAY = '2026-12-30'
 const baseSnapshot = (extra: Record<string, unknown> = {}) => ({
@@ -47,8 +53,7 @@ function borrow(key: string, value: unknown) {
 }
 
 function mountShell(respond: Responder) {
-  const dom = new JSDOM(`<!doctype html><html><body>
-    <div id="app"><div class="blank">正在打开工作台…</div></div>
+  const dom = new JSDOM(`<!doctype html><html><body>    <div id="app"><div class="blank">正在打开工作台…</div></div>
     <dialog id="modal" aria-labelledby="dialog-title"></dialog>
     <dialog id="task-drawer" class="task-drawer" aria-labelledby="drawer-title"><header class="drawer-header"><div><h2 id="drawer-title"></h2><p id="drawer-subtitle"></p></div>
       <button id="drawer-close" class="drawer-close" type="button" data-action="drawer-close">×</button></header><div id="drawer-body" class="drawer-body"></div>
@@ -60,6 +65,8 @@ function mountShell(respond: Responder) {
   const proto = (dom.window as unknown as { HTMLDialogElement: { prototype: HTMLDialogElement } }).HTMLDialogElement.prototype
   proto.showModal = function (this: HTMLDialogElement) { this.open = true }
   proto.close = function (this: HTMLDialogElement) { this.open = false }
+  // jsdom has no layout: the legacy list scrolls the selected row into view after opening it.
+  ;(dom.window as unknown as { Element: { prototype: Element } }).Element.prototype.scrollIntoView = function () {}
   const calls: FetchCall[] = []
   win.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     let body: Record<string, unknown> | undefined
@@ -68,6 +75,47 @@ function mountShell(respond: Responder) {
     calls.push(call)
     return { ok: true, json: async () => respond(call) } as unknown as Response
   })
+  // ``confirm`` is what ``leave()`` asks; count the prompts so a cancelled Back must not re-prompt.
+  // The same object is exposed to the eval'd shell as ``window.__t`` (one shared reference).
+  const counters = { confirms: 0, answer: false, hooks: null as null | { guard: ((t: { page: string; key: string }) => boolean) | null; changed: ((t: { page: string; key: string }) => void) | null } }
+  ;(win as unknown as { __t: typeof counters }).__t = counters
+  win.confirm = () => { counters.confirms++; return counters.answer }
+  // Fake Vue root app: mirrors the real ``mountApp`` contract for routing only (main.ts). The shell
+  // registers ``guard`` (asked before a user-driven change) and ``changed`` (after a confirmed one);
+  // ``silentPush`` / ``silentReplace`` are the shell's own writes and skip the guard, exactly like
+  // the real router's ``shellNavigating`` flag.
+  const appHooks = { guard: null as null | ((t: { page: string; key: string }) => boolean), changed: null as null | ((t: { page: string; key: string }) => void) }
+  const app = {
+    update() {}, setPage() {}, setSettingsSection() {}, setFolded() {}, folded: () => false, returnTo: () => ({ page: 'home' }),
+    accounts() {}, setSyncing() {}, rendered: async () => {
+      // The real layout paints the page header / content slots; the shell fills them right after.
+      win.document.getElementById('app')!.innerHTML = '<header class="page-head"><div class="page-title"><h1></h1><p id="week-caption"></p></div><div class="actions" id="page-actions"></div></header><div id="content"></div>'
+    },
+    setRouteHooks: (guard: typeof appHooks.guard, changed: typeof appHooks.changed) => { appHooks.guard = guard; appHooks.changed = changed },
+    silentPush: async (location: { name: string; params?: Record<string, string> }) => { win.location.hash = hashOf(location) },
+    silentReplace: async (location: { name: string; params?: Record<string, string> }) => { win.location.hash = hashOf(location) },
+    router: { push: async () => {}, replace: async () => {} },
+    unmount() {}
+  }
+  const hashOf = (location: { name: string; params?: Record<string, string> }) => {
+    const key = location.params?.key ?? location.params?.id ?? location.params?.section ?? ''
+    const base: Record<string, string> = { home: '/', tasks: '/tasks', bugs: '/bugs', profiles: '/profiles', sessions: '/sessions', settings: '/settings', reports: '/reports',
+      task: '/tasks', profile: '/profiles', session: '/sessions', 'settings-section': '/settings' }
+    return '#' + (base[location.name] || '/') + (key ? '/' + key : '')
+  }
+  counters.hooks = appHooks
+  win.AIWFrontend = {
+    mountApp: () => app,
+    locationFor: (page: string, key = '') => {
+      if (page === 'tasks' && key) return { name: 'task', params: { key } }
+      if (page === 'profiles' && key) return { name: 'profile', params: { id: key } }
+      if (page === 'sessions' && key) return { name: 'session', params: { id: key } }
+      if (page === 'settings') return key ? { name: 'settings-section', params: { section: key } } : { name: 'settings' }
+      return { name: page }
+    },
+    mountSyncStatus: (el: Element) => { el.innerHTML = '<span>sync</span>'; return { update() {}, unmount() {} } },
+    mountUsageStrip: (el: Element) => { el.innerHTML = '<span>usage</span>'; return { update() {}, unmount() {} } }
+  }
   // The shell resolves these through the global identifiers, not ``window.x``: point them at the window.
   for (const key of ['document', 'navigator', 'location', 'localStorage', 'URLSearchParams', 'CustomEvent', 'Event', 'MutationObserver', 'requestAnimationFrame', 'getComputedStyle']) {
     if (!(key in win)) continue
@@ -78,8 +126,8 @@ function mountShell(respond: Responder) {
   // (``const TaskScope`` in the first script is visible to the second).
   // The scripts are strict-mode: function declarations stay inside the eval scope. Append an
   // explicit export of the entry points under test so the test can drive them like the UI does.
-  win.eval(scopeSrc + '\n' + projectsSrc + '\n' + shellSrc + '\n;window.__shell = {autoSyncAfterLogin, synchronize, navigate, shell, showSettings};')
-  return { calls, win, dom }
+  win.eval(scopeSrc + '\n' + projectsSrc + '\n' + shellSrc + '\n;window.__shell = {autoSyncAfterLogin, synchronize, navigate, shell, showSettings, hooks: () => window.__t.hooks, setDirty: v => markDirty(v), route: () => location.hash, confirmCount: () => window.__t.confirms, setConfirm: v => { window.__t.answer = v }};')
+  return { calls, win, dom, appHooks, counters, hashOf }
 }
 
 afterEach(() => {
@@ -177,5 +225,132 @@ describe('legacy shell · settings → 账号', () => {
     await settle()
     expect(doc.querySelector('[data-vue-accounts]')).not.toBeNull()
     expect(live()).toBe(1)
+  })
+})
+
+describe('legacy shell · router guard (6.0 regression)', () => {
+  const snapshot = (extra: Record<string, unknown> = {}) => baseSnapshot({
+    tasks: [{ key: 'zt-18', id: '18', name: '任务 A', status: 'doing', stage: 'dev', week: '2026-12-28', project_id: 'p1' }],
+    profiles: [{ id: 'p1', project: '产品 A', parent_id: '', product_id: '59', zentao_id: '', stories: [] }],
+    ...extra
+  })
+  const detail = { task: { key: 'zt-18', id: '18', name: '任务 A', revision: 'r1', stage: 'dev', labels: [], resources: [], routes: [], skills: {}, cases: [], history: [], attachments: [], profile_id: 'p1' } }
+
+  async function ready(dev: { panels?: string[]; reports?: Element[]; tasks?: boolean } = {}) {
+    const mounted = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return snapshot()
+      if (call.url.endsWith('/detail')) return detail
+      if (call.url.endsWith('/sync-all')) return { message: 'ok', ok: true, steps: {}, warnings: [], sync: { at: '2026-12-30T09:00:00', ok: true } }
+      return { ok: true }
+    })
+    await settle()
+    // 7.0：任务详情末尾的研发块与「日报周报」页由壳层挂载；fake 记录挂载 / 卸载的顺序。
+    // ``mountTasks`` mirrors the real TasksPage contract: the detail pane exposes ``#task-legacy-slot``
+    // for the shell to fill (the legacy form / week / dev panel render into it).
+    if (dev.tasks) {
+      const frontend = mounted.win.AIWFrontend as Record<string, unknown>
+      frontend.mountTasks = (el: Element) => {
+        el.innerHTML = '<div id="tasks-list">tasks</div><section id="detail" class="detail"><div id="task-legacy-slot"></div></section>'
+        return {
+          update() {}, refresh: async () => {}, applyFilters() {}, resume: (key: string) => key, select() {}, rendered: async () => {}, setDirty() {},
+          showDetail: async (key: string) => { const slot = el.querySelector<HTMLElement>('#task-legacy-slot'); if (slot) slot.dataset.key = key },
+          unmount() { el.innerHTML = '' }
+        }
+      }
+    }
+    const frontend = mounted.win.AIWFrontend as Record<string, unknown>
+    frontend.mountDevPanel = (el: Element, _icons: unknown, _transport: unknown, key: string) => {
+      dev.panels?.push(key); el.innerHTML = `<div data-vue-dev="${key}">dev</div>`
+      return { unmount() { el.innerHTML = '' } }
+    }
+    frontend.mountReports = (el: Element) => {
+      dev.reports?.push(el); el.innerHTML = '<div data-vue-reports>reports</div>'
+      return { unmount() { el.innerHTML = '' } }
+    }
+    return mounted
+  }
+
+  it('cancelling Back / Forward keeps page, URL and form, and prompts exactly once', async () => {
+    const { win, appHooks, counters } = await ready()
+    const shell = win.__shell
+    await shell.navigate('tasks', 'zt-18')
+    await settle()
+    expect(shell.route()).toBe('#/tasks/zt-18')
+    // The user edits the form, then presses Back (→ #/). The router asks the guard once.
+    shell.setDirty(true)
+    shell.setConfirm(false)
+    const guard = appHooks.guard
+    expect(guard).not.toBeNull()
+    expect(guard!({ page: 'home', key: '' })).toBe(false)
+    expect(counters.confirms).toBe(1)
+    // Nothing moved: the URL still names the task and no follow-up navigation ran.
+    expect(shell.route()).toBe('#/tasks/zt-18')
+    expect(appHooks.changed).not.toBeNull()
+    // Asking again for the same cancelled target is one more prompt (not a loop), still no change.
+    expect(guard!({ page: 'home', key: '' })).toBe(false)
+    expect(counters.confirms).toBe(2)
+    expect(shell.route()).toBe('#/tasks/zt-18')
+    shell.setDirty(false)
+  })
+
+  it('confirming the leave runs the follow-up navigation exactly once', async () => {
+    const { win, appHooks, counters } = await ready()
+    const shell = win.__shell
+    await shell.navigate('tasks', 'zt-18')
+    await settle()
+    shell.setDirty(true)
+    shell.setConfirm(true)
+    expect(appHooks.guard!({ page: 'home', key: '' })).toBe(true)
+    expect(counters.confirms).toBe(1)
+    await appHooks.changed!({ page: 'home', key: '' })
+    await settle()
+    expect(shell.route()).toBe('#/')
+    shell.setDirty(false)
+  })
+
+  it('a no-op target (same page, same key) passes without a prompt', async () => {
+    const { win, appHooks, counters } = await ready()
+    const shell = win.__shell
+    await shell.navigate('tasks', 'zt-18')
+    await settle()
+    shell.setDirty(true)
+    expect(appHooks.guard!({ page: 'tasks', key: 'zt-18' })).toBe(true)
+    expect(counters.confirms).toBe(0)
+    shell.setDirty(false)
+  })
+
+  it('writes the selected object into the URL for tasks, sessions, profiles and settings', async () => {
+    const { win } = await ready()
+    const shell = win.__shell
+    await shell.navigate('tasks', 'zt-18'); await settle()
+    expect(shell.route()).toBe('#/tasks/zt-18')
+    await shell.navigate('sessions', 's-42'); await settle()
+    expect(shell.route()).toBe('#/sessions/s-42')
+    await shell.navigate('profiles', 'p1'); await settle()
+    expect(shell.route()).toBe('#/profiles/p1')
+    await shell.navigate('settings', 'accounts'); await settle()
+    expect(shell.route()).toBe('#/settings/accounts')
+    await shell.navigate('bugs'); await settle()
+    expect(shell.route()).toBe('#/bugs')
+  })
+
+  it('7.0: mounts the dev panel inside the task detail, tears it down on leave, and mounts reports on #/reports', async () => {
+    const panels: string[] = []
+    const reports: Element[] = []
+    const { win } = await ready({ panels, reports, tasks: true })
+    const shell = win.__shell
+    const doc = win.document as Document
+    await shell.navigate('tasks', 'zt-18'); await settle()
+    // The panel is mounted once for the opened task inside the legacy slot of the detail.
+    expect(panels).toEqual(['zt-18'])
+    expect(doc.querySelector('[data-vue-dev="zt-18"]')).not.toBeNull()
+    // Leaving the page unmounts it (no stale Vue app left behind on a detached node).
+    await shell.navigate('home'); await settle()
+    expect(doc.querySelector('[data-vue-dev="zt-18"]')).toBeNull()
+    // #/reports renders the reports page through the shell's own branch (not a task list).
+    await shell.navigate('reports'); await settle()
+    expect(shell.route()).toBe('#/reports')
+    expect(reports).toHaveLength(1)
+    expect(doc.querySelector('[data-vue-reports]')).not.toBeNull()
   })
 })

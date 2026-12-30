@@ -265,7 +265,35 @@ let tasksPendingKey = '', dashboardPendingScope = '', dashboardPendingWeek = '';
 function unmountDashboard() { if (dashboardMount) { try { dashboardMount.unmount(); } catch {} dashboardMount = null; } }
 function unmountTasks() { if (tasksMount) { try { tasksMount.unmount(); } catch {} tasksMount = null; } }
 function unmountBugs() { if (bugsMount) { try { bugsMount.unmount(); } catch {} bugsMount = null; } }
-function unmountFeaturePages() { unmountDashboard(); unmountTasks(); unmountBugs(); }
+/* 7.0 研发记录 / 交付物 / AI 整理块（任务详情内）：每次渲染详情时重建（任务切换 → 新 store），壳层只负责
+ * 把「开始 AI 开发」的上下文送进会话页：有绑定会话就打开最新一条并预填，否则按任务新建会话并预填；不自动发送。 */
+let devPanelMount = null;
+/* 下一次渲染任务详情时默认展开的区块（由工作台 / Bug 详情入口设置，用完即清）。 */
+let devPanelOpen = '';
+function unmountDevPanel() { if (devPanelMount) { try { devPanelMount.unmount(); } catch {} devPanelMount = null; } }
+function mountDevPanelFor(taskKey, open = '') {
+  unmountDevPanel();
+  const el = $('#dev-panel-slot');
+  if (!el || !window.AIWFrontend?.mountDevPanel) return;
+  const section = open || devPanelOpen;
+  devPanelOpen = '';
+  devPanelMount = window.AIWFrontend.mountDevPanel(el, icons, featureTransport, taskKey, (_key, payload) => startAiDevelop(taskKey, payload), section);
+}
+async function startAiDevelop(taskKey, payload) {
+  if (!leave()) return;
+  const found = (state.tasks || []).find(t => t.key === taskKey);
+  let existing = null;
+  try {
+    const fresh = await post('chat-state');
+    existing = (fresh.sessions || []).filter(s => s.task_key === taskKey)
+      .sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0] || null;
+  } catch (error) { notice(error.message, true); return; }
+  if (existing) await navigate('sessions', existing.id);
+  else await navigate('sessions', `task:${encodeURIComponent(taskKey)}:${encodeURIComponent(found?.name || taskKey)}`);
+  // The chat mount reads the draft asynchronously; wait a tick before prefilling the composer.
+  setTimeout(() => { try { chatMount?.prefill?.(payload.text); } catch {} }, 60);
+}
+function unmountFeaturePages() { unmountDashboard(); unmountTasks(); unmountBugs(); unmountDevPanel(); unmountReports(); }
 /* 旧壳层 ``post`` 带角色与 CSRF；Vue 各模块通过这个 transport 复用它，``day-state`` 转发到工时 GET。 */
 function featureTransport(action, body) {
   if (action === 'day-state') return request('/api/work-tasks');
@@ -929,6 +957,14 @@ function syncShellProgress() {
   // Reflect the manual ``syncing`` flag on every Vue-rendered sync button (the layout owns them now).
   appMount?.setSyncing(syncing);
 }
+/* Push the shell's latest snapshot into the Vue root so the frame (status bar: hours, sync time,
+   task badge, account usage, agent updates) refreshes without a page switch. Call this after every
+   ``state = await load()`` that is not followed by ``shell()`` (background sync, Bug write-back …). */
+function syncShellSnapshot() {
+  if (!appMount || !state) return;
+  appMount.update(shellSnapshot());
+  appMount.setPage(page, currentRouteKey());
+}
 async function shell() {
   const role = currentRole();
   if (role && state.setup?.ready && window.AIWFrontend?.mountApp) {
@@ -937,7 +973,9 @@ async function shell() {
     if (!appMount) {
       unmountProjects();
       appMount = window.AIWFrontend.mountApp(app, icons, shellSnapshot());
-      appMount.router.afterEach(to => { onRouteChanged(to); });
+      // Back / Forward / typed hash: the router guard asks ``leave()`` once; a confirmed change
+      // comes back through ``onRouteChanged`` to mount the target page.
+      appMount.setRouteHooks(routeGuard, onRouteChanged);
     } else {
       appMount.update(shellSnapshot());
     }
@@ -1030,35 +1068,41 @@ function resetFilters(keepWeek=false) {
 }
 /* ---- 路由（hash 模式，frontend/src/app/router.ts）------------------------------------------
    导航入口仍是 ``navigate()``：它设置壳层变量后调用 ``syncRoute`` 把 hash 对齐（#tasks/<key>、
-   #settings/<section>），由 Vue Router 记录历史；浏览器后退 / 前进触发 ``onRouteChanged``，
-   再回到 ``navigate()`` 挂载对应页面。``routing`` 标志避免两边互相触发。 */
-let routing = false;
+   #sessions/<id>、#settings/<section>），由 Vue Router 记录历史。
+   浏览器后退 / 前进 / 手输 hash 由 Vue Router 的 ``beforeEach`` 守卫先问一次 ``leave()``：
+   用户取消时守卫返回 false，Vue Router 自己恢复原 URL，不触发 ``afterEach``，所以不会重复弹窗、
+   也不会出现 URL 与页面不一致。确认离开后才由 ``afterEach`` → ``onRouteChanged`` 挂载目标页面。
+   ``shellNavigating``（见 main.ts）在壳层自己写路由时跳过守卫，避免两边互相触发。 */
 function routeKey(next, key) {
   if (next === 'settings') return settingsTitle[key] ? key : '';
-  if (next === 'tasks') return key || '';
   return key || '';
+}
+/* The current selection of the page, as the URL should carry it. */
+function currentRouteKey() {
+  if (page === 'settings') return settingsSection;
+  if (page === 'tasks') return task?.key || tasksPendingKey || '';
+  if (page === 'sessions') return chatMount?.currentKey?.() || chatPendingKey || '';
+  if (page === 'profiles') return openedProject || '';
+  return '';
 }
 function syncRoute(push) {
   if (!appMount) return;
-  const target = routeKey(page, page === 'settings' ? settingsSection : (page === 'tasks' ? (task?.key || tasksPendingKey || '') : ''));
-  const location = window.AIWFrontend.locationFor(page, target);
-  routing = true;
-  try {
-    if (push) void appMount.router.push(location).catch(() => {});
-    else void appMount.router.replace(location).catch(() => {});
-  } finally { routing = false; }
+  const location = window.AIWFrontend.locationFor(page, routeKey(page, currentRouteKey()));
+  // Both writes come from ``navigate()`` (which the caller already gated with ``leave()``), so the
+  // router's unsaved-changes guard is skipped; the guard only serves Back / Forward / typed hashes.
+  const write = push ? appMount.silentPush(location) : appMount.silentReplace(location);
+  void write.catch(() => {});
 }
-/* Browser Back / Forward (or a hash typed by hand): reconcile the shell with the new route. */
-async function onRouteChanged(to) {
-  if (routing) return;
-  const target = window.AIWFrontend.routeTarget(to);
-  if (!target.page || (target.page === page && target.key === (page === 'settings' ? settingsSection : ''))) return;
-  if (!leave()) {
-    // The user declined leaving an unsaved form: undo the history step.
-    routing = true;
-    try { void appMount.router.replace({ path: to.fullPath }).catch(() => {}); } finally { routing = false; }
-    return;
-  }
+/* Browser Back / Forward (or a hash typed by hand) ask the guard before leaving; once the change
+   went through, bring the shell in step with it. */
+function routeGuard(target) {
+  if (!target.page) return false;
+  if (target.page === page && target.key === currentRouteKey()) return true;
+  return leave();
+}
+async function onRouteChanged(target) {
+  if (!target.page) return;
+  if (target.page === page && target.key === currentRouteKey()) return;
   await navigate(target.page, target.key);
 }
 async function navigate(next, key='', creating=false) {
@@ -1070,6 +1114,10 @@ async function navigate(next, key='', creating=false) {
   if (page !== next) resetFilters(true);
   page = next;
   if (next === 'settings' && settingsTitle[key]) settingsSection = key;
+  // The selection is recorded before the route is written so the URL already carries it.
+  if (next === 'tasks') tasksPendingKey = key;
+  if (next === 'sessions') chatPendingKey = key;
+  if (next === 'profiles') openedProject = key;
   task = null;
   markDirty(false);
   // Leaving the page drops the open task's form; the drawer must not keep a copy of it either.
@@ -1127,6 +1175,7 @@ async function navigate(next, key='', creating=false) {
     return showScore();
   }
   if (page === 'bugs') return showBugs();
+  if (page === 'reports') return showReports();
   if (page === 'sessions') return showSessions(key);
   if (page === 'profiles') return key && projectById(key) ? showProject(key) : showProfiles();
   if (page === 'settings') {
@@ -1768,11 +1817,34 @@ function onVueBugBound(e) {
 }
 function onVueBugResolved(e) {
   notice(e.detail?.message || '已回写禅道。');
-  void load().then(next => { state = next; if (dashboardMount) dashboardMount.update(dashboardSeed()); if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
+  void load().then(next => { state = next; syncShellSnapshot(); if (dashboardMount) dashboardMount.update(dashboardSeed()); if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
 }
 document.addEventListener('aiw:task-open', onVueTaskOpen);
 document.addEventListener('aiw:bug-bound', onVueBugBound);
 document.addEventListener('aiw:bug-resolved', onVueBugResolved);
+/* Bug 详情「开始 AI 分析」：与任务详情同一条路径（有绑定会话就打开并预填，否则新建会话），不自动发送。 */
+function onVueBugDevelop(e) {
+  const payload = e.detail || {};
+  const key = String(payload.key || '');
+  if (!key) return;
+  void startAiDevelop(key, { text: String(payload.text || ''), full: payload.full !== false });
+}
+document.addEventListener('aiw:bug-develop', onVueBugDevelop);
+/* Bug 详情「关联任务」链接：离开 Bug 页打开任务详情。 */
+function onVueBugOpenTask(e) {
+  const key = e.detail?.key || '';
+  if (!key || !leave()) return;
+  void navigate('tasks', key);
+}
+document.addEventListener('aiw:bug-open-task', onVueBugOpenTask);
+/* The Vue chat screen switched conversations in-app (sidebar click, delete → new): keep
+   #/sessions/<id> in step without navigating. Same-page selection → replace, never a history entry. */
+function onVueChatOpen() {
+  if (page !== 'sessions' || !appMount) return;
+  // A replace to the address the router already shows is a harmless NavigationFailure (caught).
+  syncRoute(false);
+}
+document.addEventListener('aiw:chat-open', onVueChatOpen);
 async function openTask(key,profile_id='',story_id='') {
   const version = ++generation;
   markDirty(false);
@@ -1803,6 +1875,10 @@ async function openTask(key,profile_id='',story_id='') {
   if (!vue) refreshList();
   else if (tasksMount) await tasksMount.showDetail(key, result.task);
   renderTask();
+  // In-page selection: keep #/tasks/<key> (or #/tasks while creating) in step, replacing the entry.
+  // A replace to the address the router already shows resolves as a duplicated-navigation failure
+  // (caught in ``syncRoute``), so no extra "did it change" check is needed here.
+  if (page === 'tasks' && appMount) syncRoute(false);
   if (!key) $('[name=name]')?.focus();
   if (key && !vue) $('.row.selected')?.scrollIntoView({block:'nearest'});
 }
@@ -2045,8 +2121,10 @@ function renderTask(keepPosition=false) {
       <div class="actions">${footerActions(t)}</div></footer>`;
   if (tasksMount && $('#task-legacy-slot')) {
     // Vue 已渲染 hero 与 footer（保存状态 / 保存 / 取消 / 恢复）；旧版表单 / 工时区渲染进它预留的 slot
-    // （Vue 不会 patch 该 slot 的子节点，未保存的输入因此得以保留）。
-    $('#task-legacy-slot').innerHTML = form;
+    // （Vue 不会 patch该 slot 的子节点，未保存的输入因此得以保留）。7.0：研发记录 / 交付物 / AI 整理块挂在
+    // 同一 slot 的末尾（独立 Vue 子应用 ``mountDevPanel``），任务切换时由壳层 ``show()`` 重建。
+    $('#task-legacy-slot').innerHTML = form + (t.key ? '<div id="dev-panel-slot"></div>' : '');
+    if (t.key) mountDevPanelFor(t.key);
   } else {
     detail.innerHTML = `${hero}${form}${footer}`;
   }
@@ -2268,6 +2346,11 @@ async function weekSubmit() {
    the same /api/work-tasks endpoints, so every rule (locked days, daily ceiling, version check)
    stays in one place on the server. */
 let dayState = null, dayTab = 'draft';
+/* 7.0 智能工时建议：按当天研发记录（提交 / 合并请求 / 会话 / 说明）整理出的建议行，只存在内存里；
+ * 用户逐条「加入草稿」后才写入（dev-accept），不会自动凑满 8 小时，也不写入禅道。 */
+let daySuggestions = [];
+let daySuggestDate = '';
+let daySuggestLoading = false;
 function dayRowsOf(taskId) {
   return (dayState?.draft?.rows || []).filter(r => r.task_id === taskId);
 }
@@ -2334,12 +2417,14 @@ function renderDay() {
         ${s.supplement ? `<span class="hint">还可补充到 ${s.supplement.ceiling}h</span>` : ''}</div></div>
     ${blockers.length ? `<p class="message warning">${blockers.map(h).join('；')}</p>` : ''}
     <div class="day-tabs"><button type="button" class="${dayTab === 'draft' ? 'current' : ''}" data-action="day-tab" data-id="draft">工时草稿</button>
+      <button type="button" class="${dayTab === 'suggest' ? 'current' : ''}" data-action="day-tab" data-id="suggest">AI 建议${daySuggestions.length ? ` <span class="chip">${daySuggestions.length}</span>` : ''}</button>
       <button type="button" class="${dayTab === 'stats' ? 'current' : ''}" data-action="day-tab" data-id="stats">每周统计</button>
       ${dayTab === 'draft' ? `<span class="day-batch">
         ${supplementRoom(s) > 0 ? `<button type="button" class="quiet" data-action="day-supplement-open" data-tip="从尚未记工时的任务里补几小时">${icon('plus')}补充工时</button>` : ''}
         <button type="button" class="quiet" data-action="day-generate" id="day-batch-generate" ${s.generation_blockers?.length ? 'disabled' : ''} data-tip="按当天 Git 提交一键生成全部草稿">${icon('sync')}生成任务</button>
         <button type="button" class="primary" data-action="day-submit-all" id="day-batch-submit" ${!draftRows.length || pending.length ? 'disabled' : ''} data-tip="把当天全部草稿一次写入禅道">${icon('check')}全部完成</button>
       </span>` : ''}</div>
+    ${dayTab === 'suggest' ? daySuggestHTML(s) : ''}
     <div ${dayTab === 'draft' ? '' : 'hidden'} id="day-draft-panel">
       ${s.logs.length ? `<details class="day-logged"><summary>禅道已记录 ${s.logs.length} 条 · ${logSum}h</summary>
         ${s.logs.map(l => `<div class="day-row written"><span class="hours-num">${hourText(l.hours)}h</span><span class="clip">${h(l.work)}</span></div>`).join('')}</details>` : ''}
@@ -2353,6 +2438,64 @@ function renderDay() {
   $('#day-batch-submit') && ($('#day-batch-submit').disabled = !draftRows.length || pending.length > 0);
   $('#day-save') && ($('#day-save').disabled = !draftRows.length && !$('[name=task_id]', host)?.value);
   $('#day-date')?.addEventListener('change', e => { if (e.target.value) openDay(e.target.value); });
+  if (dayTab === 'suggest' && !daySuggestLoading && daySuggestDate !== s.date) void daySuggest();
+}
+/* ---- AI 建议（7.0）：读取当天研发记录 → 建议行；每条可改小时 / 内容后加入草稿。没有记录的任务不出现。 ---- */
+function daySuggestHTML(s) {
+  const tasks = new Map(s.tasks.map(t => [t.id, t]));
+  const locked = new Set(s.locked_tasks || []);
+  const hasRow = id => (dayState?.draft?.rows || []).some(r => r.task_id === id) || (dayState?.logs || []).some(l => l.task_id === id);
+  if (daySuggestLoading) return '<p class="hint" id="day-suggest-body">正在按当天研发记录整理工时建议…</p>';
+  const rows = daySuggestions.filter(r => !hasRow(r.task_id));
+  return `<div class="day-suggest" id="day-suggest-body">
+    <div class="between day-suggest-head">
+      <p class="hint" style="margin:0">依据当天的提交、合并请求、AI 会话和人工说明整理；工时为估算，加入草稿后请核对。没有记录的任务不会出现，也不会凑满 8 小时。</p>
+      <button type="button" class="quiet" data-action="day-suggest" id="day-suggest-reload">${icon('sync')}重新整理</button>
+    </div>
+    ${daySuggestions.length && !rows.length ? '<p class="hint">这些任务当天已有草稿或已写入工时，不再重复建议。</p>' : ''}
+    ${!daySuggestions.length ? '<p class="hint">当天没有可整理的研发记录，未生成工时建议。可以先关联代码目录或在任务详情里添加说明。</p>' : ''}
+    ${rows.map(r => {
+      const t = tasks.get(r.task_id), name = t?.name || (state.tasks.find(x => x.id === r.task_id)?.name) || '';
+      const isLocked = locked.has(r.task_id);
+      return `<div class="day-row suggested" data-task="${h(r.task_id)}">
+        <span class="day-task">#${h(r.task_id)} <span class="clip">${h(name)}</span></span>
+        <input type="number" name="hours" min="1" max="12" step="1" value="${hourText(r.hours)}" aria-label="小时" ${isLocked ? 'disabled' : ''}>
+        <input type="text" name="work" maxlength="600" value="${h(r.work)}" aria-label="工作内容" ${isLocked ? 'disabled' : ''}>
+        <span class="day-basis" title="${h(r.basis || '')}">${h(r.basis || '')}${r.ai !== '' && r.ai !== null && r.ai !== undefined ? ` · AI ${hourText(r.ai)}h` : ''}</span>
+        ${isLocked ? '<span class="week-state">更晚日期已写入，不能补录</span>' : `<button type="button" class="mini" data-action="day-suggest-accept" data-id="${h(r.task_id)}">加入草稿</button>`}
+      </div>`;
+    }).join('')}
+  </div>`;
+}
+async function daySuggest() {
+  if (!dayState) return;
+  daySuggestLoading = true;
+  if ($('#day-suggest-body')) $('#day-suggest-body').innerHTML = '<p class="hint">正在按当天研发记录整理工时建议…</p>';
+  try {
+    const result = await post('dev-suggest', {date: dayState.date});
+    daySuggestions = result.suggestions || [];
+    daySuggestDate = dayState.date;
+  } catch (error) {
+    daySuggestions = []; daySuggestDate = '';
+    notice(error.message, true);
+  } finally {
+    daySuggestLoading = false;
+    if (dayTab === 'suggest') renderDay();
+  }
+}
+async function daySuggestAccept(id) {
+  const host = $('#day-suggest-body');
+  const row = host ? $(`.day-row[data-task="${CSS.escape(String(id))}"]`, host) : null;
+  const hours = row ? Number($('[name=hours]', row)?.value || 0) : 0;
+  const work = row ? $('[name=work]', row)?.value : '';
+  if (!(hours >= 1)) throw new Error('工时需为 1–12 的整数小时。');
+  if (!work?.trim()) throw new Error('请填写工作内容。');
+  await post('dev-accept', {date: dayState.date, task_id: id, rows: daySuggestions, work: work.trim(), hours});
+  dayState = await loadDay(dayState.date);
+  daySuggestions = daySuggestions.filter(r => r.task_id !== id);
+  renderDay();
+  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  notice('已加入草稿，确认后才会写入禅道。');
 }
 /*「全部完成」: write every draft row of the day to ZenTao in one go (same server path as the
    footer「确认写入禅道」, so locked-day / ceiling / version checks are unchanged). */
@@ -2587,6 +2730,20 @@ function bugSubtitleHTML() {
   const total = (bugsState.bugs || []).length;
   return `${bugsState.account ? `禅道账号 ${h(bugsState.account)} · ` : ''}共 ${total} 个。读取 Bug 后可绑定到任务，或直接解决并回写禅道。`;
 }
+/* 日报周报页（7.0）：Vue 渲染（范围、生成、编辑、草稿、复制、导出），壳层只提供页面容器与路由。 */
+let reportsMount = null;
+function unmountReports() { if (reportsMount) { try { reportsMount.unmount(); } catch {} reportsMount = null; } }
+function showReports() {
+  const content = $('#content');
+  if (!content) return;
+  if (!window.AIWFrontend?.mountReports) {
+    content.innerHTML = '<div class="card"><p>前端资源（aiw-frontend.js）缺失，请重新打包或刷新页面。</p></div>';
+    return;
+  }
+  content.innerHTML = '<div id="reports-vue"></div>';
+  unmountReports();
+  reportsMount = window.AIWFrontend.mountReports($('#reports-vue'), icons, featureTransport);
+}
 async function loadBugs(force = true, background = false) {
   if (bugsLoading) return;
   if (bugsState && !force) { $('#bug-list-wrap').innerHTML = bugsListHTML(); return; }
@@ -2707,6 +2864,7 @@ async function bugResolveSubmit(id) {
   closeModal(true);
   notice(result.message || `已回写禅道 Bug #${id}。`);
   state = await load();
+  syncShellSnapshot();
   if (page === 'bugs') { bugsState = null; await loadBugs(); }
 }
 function bugOpenTask(key) {
@@ -3562,6 +3720,7 @@ async function checkAgentUpdates(b) {
     agentsState = await post('agents-check');
     agentsState = {...agentsState, checking: false};
     state = await load();
+    syncShellSnapshot();
     const updates = (agentsState.agents || []).filter(r => r.outdated).length;
     notice(updates ? `检查完成：${updates} 个工具可更新。` : '检查完成：已安装的 npm 工具均为最新。');
   } catch (error) {
@@ -3744,7 +3903,10 @@ async function synchronize(links, {background=false}={}) {
     const next = await load();
     state.tasks = next.tasks;
     state.week = next.week;
+    state.usage = next.usage;
+    state.sync = next.sync;
     board = overview = null;
+    syncShellSnapshot();
     // Vue 页面各自持有快照：推最新 tasks / sync 给它们，再按需重读 pipeline / Bug。
     if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
     if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
@@ -3882,6 +4044,7 @@ function autoSyncAfterLogin() {
 async function afterSyncAll() {
   state = await load();
   board = overview = null;
+  syncShellSnapshot();
   if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
   if (tasksMount) tasksMount.update(tasksSeed());
   if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
@@ -4173,6 +4336,8 @@ async function dispatch(b) {
       break;
     }
     case 'chat-open-task': if (leave()) await navigate('tasks', id); break;
+    /* 工作台「今日研发记录」→ 打开任务详情并展开指定区块（record / delivery / summary）。 */
+    case 'open-task-dev': if (leave()) { devPanelOpen = b.dataset.section || 'record'; await navigate('tasks', id); } break;
     case 'task-chat': await openChatForTask(id || b.dataset.key || ''); break;
     case 'bugs-refresh':
       if (bugsMount) { await bugsMount.refresh(false); if (page === 'bugs') bugsMount.update(bugsSeed()); }
@@ -4303,6 +4468,7 @@ async function dispatch(b) {
       updateAccounts(await post('account-rename', {id, label: values.label.trim().slice(0, 80), agent: b.dataset.agent || ''}));
       closeModal(true);
       state = await load();
+      syncShellSnapshot();
       showSettings();
       notice('已改名。');
       break;
@@ -4345,6 +4511,7 @@ async function dispatch(b) {
       try {
         await post(action === 'archive-restore' ? 'restore' : 'task-delete', {key: id, revision: row.revision || ''});
         state = await load();
+        syncShellSnapshot();
         notice(action === 'archive-restore' ? '任务已恢复到清单。' : '任务已永久删除。');
       } catch (error) { notice(error.message, true); }
       finally { b.disabled = false; }
@@ -4363,6 +4530,8 @@ async function dispatch(b) {
     case 'day-open': await openDay(id || state.today); break;
     case 'day-tab': dayTab = id; renderDay(); break;
     case 'day-generate': await dayGenerate(); break;
+    case 'day-suggest': await daySuggest(); break;
+    case 'day-suggest-accept': await daySuggestAccept(id); break;
     case 'day-save': try { await daySave(); } catch (error) { notice(error.message, true); } break;
     case 'day-submit': try { await daySubmit(); } catch (error) { notice(error.message, true); } break;
     case 'day-submit-all': try { await daySubmitAll(); } catch (error) { notice(error.message, true); } break;

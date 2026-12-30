@@ -2388,3 +2388,108 @@ h1.md-h { font-size:1.45em } h2.md-h { font-size:1.3em } h3.md-h { font-size:1.1
   .chat-typing i, .chat-caret, .chat-item-state.running i, .chat-state.running i, .login-state.running i { animation:none }
 }
 
+
+/* ---- 7.0 研发记录 / 交付物 / AI 整理 / 日报周报 / 智能工时 ---- */
+/* 任务详情里的研发块：动作行常显，其余三块默认折叠（次要信息不抢主信息）。 */
+.dev-panel { display:flex; flex-direction:column; gap:12px; margin-top:18px }
+.dev-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.dev-actions .chip { margin-left:auto }
+.dev-actions button { display:inline-flex; align-items:center; gap:6px }
+.dev-actions button .icon { width:15px; height:15px }
+.dev-panel button.mini, .bug-dev button.mini, .dev-delivery button.mini { width:auto; min-height:26px; height:auto; padding:0 10px; font-size:12px; border:1px solid var(--border); border-radius:999px; background:var(--surface) }
+.dev-panel button.mini:hover, .bug-dev button.mini:hover, .dev-delivery button.mini:hover { background:var(--tint) }
+.dev-panel button.mini.active { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 40%, var(--border)); background:var(--accent-bg) }
+.dev-note { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:1px dashed var(--border); border-radius:var(--r-md); background:var(--canvas) }
+.dev-note .actions { justify-content:flex-end }
+.dev-notice { margin:0 }
+.dev-fold { border:1px solid var(--line); border-radius:var(--r-md); background:var(--card); padding:0 14px }
+.dev-fold > summary { display:flex; align-items:center; gap:10px; cursor:pointer; padding:11px 0; font-weight:600; color:var(--ink) }
+.dev-fold > summary::before { content:''; width:6px; height:6px; border-radius:50%; background:var(--muted); flex:none }
+.dev-fold[open] > summary::before { background:var(--accent) }
+.dev-fold > summary .hint { font-weight:400; margin-left:auto }
+.dev-fold > .card, .dev-fold > section { border:0; box-shadow:none; padding:4px 0 12px; margin:0 }
+/* 时间线：按日分组，每条带来源；人工记录与自动读取用不同左边线。 */
+.dev-timeline { display:flex; flex-direction:column; gap:10px }
+.dev-day-head { font-size:11px; font-weight:600; letter-spacing:.04em; color:var(--muted); text-transform:uppercase; margin-bottom:4px }
+.dev-event { display:grid; grid-template-columns:68px minmax(0,1fr) auto; gap:10px; align-items:start; padding:6px 10px 6px 12px; border-left:2px solid var(--line); margin-bottom:4px; border-radius:0 var(--r-md) var(--r-md) 0; background:var(--canvas); font-size:var(--fs-sub) }
+.dev-event.manual { border-left-color:var(--accent); background:var(--accent-bg) }
+.dev-event-kind { color:var(--muted); font-size:11px; font-weight:600; padding-top:2px; white-space:nowrap }
+.dev-event-main { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-width:0 }
+.dev-event-main > :first-child { color:var(--ink); font-weight:500; overflow-wrap:anywhere }
+.dev-source { color:var(--muted); font-size:11px; white-space:nowrap; padding-top:3px }
+.dev-state { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:var(--surface); color:var(--muted); white-space:nowrap }
+.dev-state.delivered { color:var(--green); border-color:color-mix(in srgb, var(--green) 40%, var(--border)); background:var(--accent-bg) }
+.dev-state.pending { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 40%, var(--border)) }
+.dev-state.rejected { color:var(--danger); border-color:color-mix(in srgb, var(--danger) 40%, var(--border)); text-decoration:line-through }
+.dev-rollup { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 10px }
+.dev-rollup .chip { height:24px; min-height:24px; padding:0 9px; font-size:11px }
+.chip.ok { color:var(--green); border-color:color-mix(in srgb, var(--green) 40%, var(--border)); background:var(--accent-bg) }
+.chip.warn { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 40%, var(--border)) }
+/* 交付物核对：待确认 → 已关联 → 手动绑定，顺序固定，待确认默认折叠。 */
+.dev-delivery .between h3 { font-size:var(--fs-h2); margin:2px 0 }
+.dev-pending, .dev-linked { display:flex; flex-direction:column; gap:6px }
+.dev-pending-row, .dev-linked-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 10px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface); font-size:var(--fs-sub) }
+.dev-pending-row > div:first-child { display:flex; flex-wrap:wrap; gap:6px; align-items:center; min-width:0 }
+.dev-pending-row .hint, .dev-linked-row .hint { font-size:11px }
+.dev-linked-row { justify-content:flex-start }
+.dev-linked-row .chip { margin-left:auto }
+.dev-bind { display:flex; gap:6px; align-items:center; margin-top:4px }
+.dev-bind input { flex:1; min-width:0 }
+/* AI 整理：8 小节网格，每节可编辑、可展开来源；无记录 / 未验证小节弱化。 */
+.dev-summary .between h3 { font-size:var(--fs-h2); margin:2px 0 }
+.dev-summary-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:10px }
+.dev-section { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas) }
+.dev-section textarea { width:100%; resize:vertical; font-family:inherit; font-size:var(--fs-sub); line-height:1.6; background:var(--card) }
+.dev-section.empty, .dev-section.unverified { opacity:.75; border-style:dashed }
+.dev-section.unverified > .between strong::after { content:' · 未验证'; color:var(--warn); font-weight:500; font-size:11px }
+.dev-section.warn { border-color:color-mix(in srgb, var(--warn) 40%, var(--line)) }
+.dev-sources { margin:0; padding-left:16px; font-size:11px; color:var(--muted); line-height:1.6 }
+.dev-summary > footer { margin-top:10px }
+/* 开始 AI 开发的上下文预览：原生 dialog，浮层背景用 --surface。 */
+.dev-context { width:min(760px, 94vw); max-height:88vh; overflow:auto; background:var(--surface); color:var(--ink) }
+.dev-context form { display:flex; flex-direction:column; gap:10px }
+.dev-context textarea { width:100%; resize:vertical; font:12px/1.6 ui-monospace, Menlo, monospace; min-height:280px }
+.dev-context menu.actions { justify-content:flex-end }
+.warning-list { margin:0; padding-left:18px; color:var(--warn); font-size:var(--fs-sub) }
+/* 工作台「今日研发记录」tile */
+.dev-today .dev-today-list { display:flex; flex-wrap:wrap; gap:4px 12px; margin:0 }
+.dev-today-row { min-height:24px; padding:0; text-align:left; white-space:normal }
+.dev-pending-head { border-top:1px solid var(--line); padding-top:10px; margin-top:4px }
+.dev-pending-list { margin:0; padding-left:16px; display:flex; flex-direction:column; gap:6px; font-size:var(--fs-sub) }
+.dev-pending-list li { display:flex; flex-wrap:wrap; gap:6px; align-items:baseline }
+.dev-pending-list .hint { font-size:11px }
+/* 日报周报页 */
+.reports-page { display:flex; flex-direction:column; gap:14px }
+.reports-range { display:flex; flex-wrap:wrap; align-items:end; gap:10px }
+.reports-range label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted) }
+.reports-range .scopes { margin-left:auto }
+.reports-section { display:flex; flex-direction:column; gap:8px }
+.reports-section textarea { width:100%; resize:vertical; font-family:inherit; font-size:var(--fs-sub); line-height:1.65; background:var(--canvas) }
+.reports-drafts { display:flex; flex-direction:column; gap:6px }
+.reports-drafts-row { display:flex; align-items:center; gap:10px; padding:6px 10px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface); font-size:var(--fs-sub) }
+.reports-drafts-row .hint { margin-left:auto }
+.reports-metrics { display:flex; flex-wrap:wrap; gap:6px }
+/* 今日工时 → AI 建议 tab */
+.day-row.suggested { grid-template-columns:minmax(160px,1.2fr) 64px minmax(0,2fr) minmax(0,1.2fr) auto; border-style:dashed; background:var(--accent-bg) }
+.day-basis { font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.day-suggest-head { margin-bottom:8px }
+.day-tabs .chip { height:18px; min-height:18px; padding:0 6px; font-size:10px; margin-left:4px; vertical-align:middle }
+/* Bug 详情 → AI 分析修复（折叠块，挂在详情末尾） */
+.bug-dev { border:1px solid var(--line); border-radius:var(--r-md); background:var(--canvas); padding:0 12px; font-size:var(--fs-sub) }
+.bug-dev > summary { display:flex; align-items:center; gap:10px; padding:10px 0; cursor:pointer; font-weight:600 }
+.bug-dev > summary .hint { font-weight:400; margin-left:auto }
+.bug-dev-title { display:inline-flex; align-items:center; gap:6px }
+.bug-dev-title .icon { width:15px; height:15px; color:var(--accent) }
+.bug-dev > .stack { padding-bottom:12px }
+.bug-dev-sub > summary { cursor:pointer; color:var(--muted); padding:4px 0; font-weight:500 }
+.bug-dev-list { margin:4px 0 0; padding-left:16px; display:flex; flex-direction:column; gap:4px; line-height:1.6 }
+.bug-dev-list code { font-size:11px; color:var(--muted) }
+.bug-dev-plan { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface) }
+.bug-dev-plan textarea { width:100%; resize:vertical; font-family:inherit; font-size:var(--fs-sub); background:var(--card) }
+.bug-dev-plan .actions { justify-content:flex-end }
+@media (max-width:980px) {
+  .dev-event { grid-template-columns:56px minmax(0,1fr) }
+  .dev-source { grid-column:2 }
+  .day-row.suggested { grid-template-columns:minmax(120px,1fr) 56px minmax(0,1.6fr) auto }
+  .day-basis { display:none }
+}

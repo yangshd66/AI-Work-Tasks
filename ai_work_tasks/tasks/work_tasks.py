@@ -23,7 +23,7 @@ from ai_work_tasks.tasks.work_task_plan import (
     DAILY_CEILING, DAILY_EXTENDED, DAILY_TARGET, FINISHABLE, MAX_DRAFT_ROWS, daily_gap, finish_date,
     generation_blockers, gitlab_repositories, has_code_source, hour_units, locked_before, normalize_mapping, project_activity,
     proposals, repo_catalog, supplemental_proposals, versions_for,
-    work_content, connect_gitlab, gitlab_project, latest_delivery,
+    work_content, connect_gitlab, gitlab_project, merge_requests, owned_deliveries,
 )
 
 # Keep the page and its API on the same version for the lifetime of this service.
@@ -216,13 +216,23 @@ class TaskStore:
         return data.setdefault(monday(day).isoformat(), {'tasks': {}, 'days': {}, 'logs': {}})
 
     @staticmethod
+    def weeks(data):
+        """``{monday: bucket}`` for the real week buckets of ``data``, newest first.
+
+        7.0 stores task-level state at the top level too (``links`` / ``summaries`` / ``reports``);
+        those keys are not weeks and must never be walked as such.
+        """
+        return {start: bucket for start, bucket in sorted(data.items(), reverse=True)
+                if isinstance(bucket, dict) and isinstance(bucket.get('tasks'), dict)}
+
+    @staticmethod
     def draft(week, day):
         draft = week['days'].get(day.isoformat(), {'rows': [], 'note': '', 'version': ''})
         return normalize_pending_draft(draft, day, week['tasks'])
 
     @staticmethod
     def copies(data, key):
-        return {start: week['tasks'][key] for start, week in sorted(data.items()) if key in week['tasks']}
+        return {start: week['tasks'][key] for start, week in TaskStore.weeks(data).items() if key in week['tasks']}
 
     @staticmethod
     def history(data):
@@ -231,7 +241,7 @@ class TaskStore:
         The weekly files only keep their own days, so "has this task already been written on a
         later day?" can only be answered by looking at all of them.
         """
-        return {ident: log for week in data.values() for ident, log in week.get('logs', {}).items()}
+        return {ident: log for week in TaskStore.weeks(data).values() for ident, log in week.get('logs', {}).items()}
 
     def attachments(self, data, key):
         attachments = {item['id']: item for task in self.copies(data, key).values()
@@ -250,6 +260,31 @@ class TaskStore:
         except OSError:
             return '已保存，任务资料清单将在下次打开「开发」时刷新。'
         return ''
+
+    # Development links (manual commit / merge-request bindings) live at the top level of the
+    # store: they are facts about a task, not about a week, so no weekly bucket owns them.
+    @staticmethod
+    def links(data):
+        return data.get('links') or {}
+
+    def save_links(self, data, key, links):
+        data.setdefault('links', {})[key] = links
+        self.write(data)
+        return links
+
+    def link(self, data, key, kind, value, *, repo='', remove=False, **extra):
+        """Bind / unbind a commit or merge request to a task on the user's request.
+
+        Manual bindings survive every later automatic refresh; a removed link is remembered so
+        the automatic reading stops proposing it. Rules live in ``domain.development``.
+        """
+        from ai_work_tasks.domain.development import add_link, remove_link
+        current = self.links(data).get(key) or {}
+        links = remove_link(current, kind, value, repo=repo) if remove else add_link(current, kind, value, repo=repo, **extra)
+        return self.save_links(data, key, links)
+
+    def task_links(self, data, keys):
+        return {key: self.links(data).get(key) or {} for key in keys}
 
     def upload(self, day, key, stream, length, name):
         self.task_for(self.read(), day, key)
@@ -290,7 +325,7 @@ class TaskStore:
             scope = body.get('scope')
             keys = {key}
             if scope == 'project' and project:
-                latest = {item['id']: item for _, week in sorted(data.items()) for item in week['tasks'].values()}
+                latest = {item['id']: item for _, week in sorted(data.items()) for item in week.get('tasks', {}).values()}
                 selected = latest[key]
                 if not same_project(task, selected):
                     raise ValueError('这项任务已转到其他项目，请从最近一周打开任务配置。')
@@ -394,7 +429,7 @@ class TaskStore:
             # What "补充工时" may still add today: room up to the ceiling, and how much the tasks
             # can actually take (so the picker never offers hours that cannot be placed).
             'supplement': self.supplement_room(day, tasks, week, data),
-            'weeks': [self.task_summary(value, key) for key, value in sorted(data.items(), reverse=True)],
+            'weeks': [self.task_summary(value, key) for key, value in TaskStore.weeks(data).items()],
         }
 
     def supplement_room(self, day, tasks, week, data=None):
@@ -911,8 +946,10 @@ class TaskStore:
             finished_at = now().strftime('%Y-%m-%d %H:%M')
             if monday(now().date()) != monday(day):
                 finished_at = day.isoformat() + ' 19:00'
-        # Resolve the delivery merge request outside the lock (GitLab API call).
-        delivery = self.delivery_for(task, day)
+        # Resolve the delivery merge request outside the lock (GitLab API call). The store snapshot
+        # taken under the lock supplies the sibling tasks sharing this repo / version, so only a
+        # request that names this task can complete it.
+        delivery = self.delivery_for(task, day, data=data)
         manual = clean(body.get('review_url', ''), 350, '交付物链接最多 350 字。')
         if manual:
             gitlab = service_url(configuration(self.root).get('gitlab_url'))
@@ -921,7 +958,8 @@ class TaskStore:
                 raise ValueError('交付物链接须为本人 GitLab 的合并请求地址。')
             delivery = {'url': manual, 'id': suffix[1]}
         if not delivery:
-            raise ValueError('未找到该任务的交付物合并请求。请先在 GitLab 提交合并请求，或核对任务的仓库和版本配置。')
+            raise ValueError('未找到明确属于该任务的已合并请求。请在 GitLab 核对合并请求是否引用了任务编号，'
+                             '或在任务详情中人工绑定交付物。')
         item = {
             'id': serial(), 'task_id': key, 'mode': 'finish',
             'work': clean(body.get('work', ''), 600, '完成备注最多 600 字。') or '完成',
@@ -969,7 +1007,15 @@ class TaskStore:
             return max(1, min(24, gap, int(remaining) or 24))
         return 1
 
-    def delivery_for(self, task, day):
+    def delivery_for(self, task, day, data=None):
+        """The merged request that *this* task owns, or ``None`` when it must be confirmed by hand.
+
+        The same branch usually carries several tasks, so "the newest merged request on the
+        branch" is not a delivery for every one of them. Only a request that names this task
+        (or a Bug bound to it) counts; manual bindings win; anything ambiguous is left to the
+        user and reported as「待核对」by the caller.
+        """
+        from ai_work_tasks.tasks.work_task_plan import owned_deliveries
         settings = configuration(self.root)
         version = (task.get('mapping') or {}).get('version') or task.get('workspace', {}).get('branch') or ''
         repo = (task.get('mapping') or {}).get('repo', '')
@@ -983,12 +1029,28 @@ class TaskStore:
                 folder, project_path = repo_catalog(repo, root=self.root), ''
             api = connect_gitlab(root=self.root, folder=folder)
             project = project_path or gitlab_project(folder, self.root)
-            return latest_delivery(api, project, version, day,
-                                   gitlab=service_url(settings.get('gitlab_url')),
-                                   author=settings.get('gitlab_account'),
-                                   suffixes=settings.get('branch_suffixes', ['dev']))
+            siblings = [task]
+            if data is not None:
+                week = self.week(data, day)
+                siblings = [row for row in week['tasks'].values()
+                            if self._same_delivery_scope(row, task, version)]
+            candidates = merge_requests(api, project, version, day,
+                                        gitlab=service_url(settings.get('gitlab_url')),
+                                        author=settings.get('gitlab_account'),
+                                        suffixes=settings.get('branch_suffixes', ['dev']), limit=40)
+            manual = self.task_links(data, [row['id'] for row in siblings]) if data is not None else {}
+            found, _pending = owned_deliveries(candidates, siblings, manual=manual)
+            return found.get(task['id'])
         except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
             return None
+
+    @staticmethod
+    def _same_delivery_scope(row, task, version):
+        mapping = task.get('mapping') or {}
+        other = row.get('mapping') or {}
+        return (other.get('repo', '') == mapping.get('repo', '')
+                and (other.get('version') or row.get('workspace', {}).get('branch') or '') == version
+                and (row.get('local_path') or '') == (task.get('local_path') or ''))
 
     def supplement(self, week, day, tasks, logs, history=(), hours=None, ceiling=DAILY_CEILING):
         draft = self.draft(week, day)
@@ -1073,6 +1135,49 @@ class TaskStore:
             return dict(self.state(day_id, data), warnings=warnings, supplemented=extra, hours_gap=gap,
                         ceiling=ceiling)
 
+    def suggest(self, day, body):
+        """Smart hour suggestions for ``day`` from the development records (read-only).
+
+        Suggestions are not drafts: nothing is written until the user accepts one through
+        ``task-accept``. A task with no facts on the day gets no suggestion (no padding), and a
+        task with written hours on a later day is never proposed (``locked_before``).
+        """
+        from ai_work_tasks.tasks.work_hour_suggest import suggest
+        day_id = day.isoformat()
+        initial = self.state(day_id)
+        tasks = [task for task in initial['tasks'] if task.get('active')]
+        requested = {}
+        for key, value in (body.get('hours') or {}).items():
+            if str(value).strip():
+                requested[str(key)] = int(value)
+        records = body.get('_records') or {}
+        rows = suggest(self.root, day, tasks, records, initial['logs'], initial['draft']['rows'],
+                       hours=requested or None, ceiling=int(body.get('ceiling') or DAILY_TARGET),
+                       history=self.history(self.read()).values())
+        return dict(initial, suggestions=rows, suggested=sum(row['hours'] for row in rows))
+
+    def accept_suggestion(self, week, day, body, *, data=None):
+        """Move one accepted suggestion into the draft (user action; the draft is still not sent)."""
+        from ai_work_tasks.tasks.work_hour_suggest import accept
+        task_key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
+        rows = body.get('rows') or []
+        if not isinstance(rows, list):
+            raise ValueError('建议内容无效。')
+        picked = [row for row in rows if isinstance(row, dict) and row.get('task_id') == task_key and row.get('status') == 'suggested']
+        if not picked:
+            raise ValueError('该建议已处理，请刷新。')
+        row = accept(picked, task_key, work=body.get('work'), hours=body.get('hours'))
+        draft = self.draft(week, day)
+        # The same suggestion must never land twice (double click, stale list): a task that already
+        # has a draft row or a written log on the day is refused, and the user edits that row instead.
+        if any(r.get('task_id') == task_key and r.get('status') == 'draft' for r in draft['rows']):
+            raise ValueError(f'#{task_key} 当天已有工时草稿，请直接修改那一行，不要重复添加。')
+        if any(log.get('task_id') == task_key for log in week['logs'].values()):
+            raise ValueError(f'#{task_key} 当天已写入禅道，不能再添加草稿。')
+        self.save_draft(week, day, {'version': draft['version'], 'rows': [row], 'note': draft['note']}, append=True,
+                        history=self.history(data if data is not None else {}).values())
+        return self.draft(week, day)
+
     def generate(self, day, body):
         day_id = day.isoformat()
         moment = now()
@@ -1123,6 +1228,15 @@ class TaskStore:
         day = workday(body.get('date'))
         if action == 'generate':
             return self.generate(day, body)
+        if action == 'suggest':
+            return self.suggest(day, body)
+        if action == 'task-accept':
+            with disk_lock(self.root, 'work-tasks.lock'):
+                data = self.read()
+                week = self.week(data, day)
+                self.accept_suggestion(week, day, body, data=data)
+                self.write(data)
+            return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': body.get('task_id')}, data))
         if action == 'supplement':
             return self.supplement_manually(day, body)
         if action == 'finish':

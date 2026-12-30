@@ -1,5 +1,5 @@
 """Personal pipeline. ZenTao fields stay upstream-owned; decisions stay on this device."""
-from datetime import date
+from datetime import date, timedelta
 import re
 import shutil
 from urllib.parse import urlsplit
@@ -337,7 +337,11 @@ class Workspace:
 
     def records(self, local, data):
         records = {key: ('', task) for key, task in local['tasks'].items()}
+        # ``data`` also carries 7.0 top-level buckets (``links`` / ``summaries`` / ``reports``) that
+        # are not weeks: only buckets with a ``tasks`` mapping are scanned.
         for week, bucket in sorted(data.items()):
+            if not isinstance(bucket, dict) or not isinstance(bucket.get('tasks'), dict):
+                continue
             for key, task in bucket['tasks'].items():
                 ident = 'zt-' + key
                 if task.get('active', True):
@@ -411,6 +415,8 @@ class Workspace:
         if summary:
             by_key = {item['key']: item for item in tasks}
             for week, bucket in sorted(data.items()):
+                if not isinstance(bucket, dict) or not isinstance(bucket.get('tasks'), dict):
+                    continue
                 for key, stored in bucket['tasks'].items():
                     item = by_key.get('zt-' + key)
                     if item and stored.get('active', True) and item['profile_id'] == resolve(local, stored)['profile_id']:
@@ -1127,6 +1133,8 @@ class Workspace:
         """Which task each Bug is bound to: local tasks first, then this week's ZenTao tasks."""
         bound = {}
         for week, bucket in sorted(data.items()):
+            if not isinstance(bucket, dict) or not isinstance(bucket.get('tasks'), dict):
+                continue
             for key, task in bucket['tasks'].items():
                 bug = str((task.get('workspace', {}).get('bugfix') or {}).get('bug') or '')
                 if bug and task.get('active', True):
@@ -1275,7 +1283,8 @@ class Workspace:
             # Every copy of a task (local drafts and each weekly record) sees the same binding.
             copies = [t for t in local['tasks'].values()]
             for week, bucket in data.items():
-                copies.extend(bucket['tasks'].values())
+                if isinstance(bucket, dict) and isinstance(bucket.get('tasks'), dict):
+                    copies.extend(bucket['tasks'].values())
             for task in copies:
                 work = task.setdefault('workspace', {})
                 if work.get('profile_id') or task.get('archived'):
@@ -1530,6 +1539,161 @@ class Workspace:
                     atomic(self.path, json_text(current))
             return {'message': f'已解除 Bug #{key} 与任务的关联。', 'key': bound['key']}
 
+    def development_action(self, name, body):
+        """Development records, delivery links and the AI dev context (7.0).
+
+        Reads go outside the store lock: the record assembles Git and GitLab facts that can take
+        seconds. Writes (manual links) take the lock, persist to the store and return the refreshed
+        record so the page shows the effect immediately.
+        """
+        from ai_work_tasks.application import development as dev
+        from ai_work_tasks.application import summaries
+        local, data = self.read(), self.store.read()
+        role = local['role']
+        if not role or body.get('role') != role:
+            raise FileExistsError('当前角色发生变化，请刷新工作台。')
+        if name == 'dev-pending':
+            return {'pending': dev.pending_deliveries(self.root, data, self.records(local, data)),
+                    'today': now().date().isoformat()}
+        if name in ('dev-report', 'dev-report-save', 'dev-report-list', 'dev-report-delete'):
+            return self.report_action(name, body, local, data)
+        if name == 'dev-suggest':
+            # Smart hours need no task key: records are read (outside the store lock: Git / GitLab)
+            # for every active task of the day, then the store turns them into suggestions without
+            # writing anything.
+            day = body.get('date')
+            records = {}
+            try:
+                records = {t['id']: dev.record(self.root, k, t, data, start=day, end=day)
+                           for k, (w, t) in self.records(local, data).items() if w and t.get('active')}
+            except (OSError, ValueError, KeyError):
+                records = {}
+            payload = {k: v for k, v in body.items() if k != '_records'}
+            payload['_records'] = records
+            return self.store.suggest(date.fromisoformat(str(day)[:10]) if day else now().date(), payload)
+        if name == 'dev-accept':
+            return self.store.mutate('task-accept', {'date': body.get('date') or now().date().isoformat(), **body})
+        key = str(body.get('key') or '').strip()
+        bug = str(body.get('bug') or '').strip()
+        if not key and bug:
+            bound = self.bug_bound(local, data).get(bug)
+            key = bound['key'] if bound else ''
+        if not key:
+            raise ValueError('请指定任务或 Bug。')
+        if name in ('dev-link', 'dev-unlink', 'dev-note'):
+            with self.store.lock():
+                data = self.store.read()
+                current = self.read()
+                _week, task = self.record(current, data, key)
+                if name == 'dev-note':
+                    text = clean(body.get('text', ''), 2000, '说明最多 2000 字。')
+                    if not text:
+                        raise ValueError('请填写说明内容。')
+                    work = task.setdefault('workspace', {})
+                    work.setdefault('notes', []).append({'id': serial(), 'at': now().isoformat(timespec='seconds'), 'text': text})
+                    work['updated'] = now().isoformat(timespec='microseconds')
+                    self.store.write(data) if _week else atomic(self.path, json_text(current))
+                else:
+                    kind = 'mr' if body.get('kind') == 'mr' else 'commit'
+                    value = clean(body.get('value', ''), 200, '关联对象过长。')
+                    if not value:
+                        raise ValueError('请填写要关联的提交或合并请求编号。')
+                    dev.link(data, key, kind, value, remove=name == 'dev-unlink', repo=str(body.get('repo') or ''))
+                    self.store.write(data)
+            local, data = self.read(), self.store.read()
+            _week, task = self.record(local, data, key)
+            record_ = dev.record(self.root, key, task, data)
+            return {'links': record_['links'], 'record': record_}
+        _week, task = self.record(local, data, key)
+        if name == 'dev-context':
+            return dev.context(self.root, key, task, data, full=body.get('full') is not False, role=role)
+        if name == 'dev-summarize':
+            record_ = dev.record(self.root, key, task, data)
+            fingerprint = record_['fingerprint']
+            cached = summaries.cached(self.root, data, key, fingerprint)
+            if cached and not body.get('force'):
+                return {'summary': cached['summary'], 'cached': True, 'fingerprint': fingerprint, 'record': record_}
+            summary = summaries.model_summary(self.root, task, record_, body.get('day'), runner=self._summary_runner(body))
+            with self.store.lock():
+                data = self.store.read()
+                summaries.store_summary(data, key, fingerprint, summary, body.get('day') or now().date().isoformat())
+                self.store.write(data)
+            return {'summary': summary, 'cached': False, 'fingerprint': fingerprint, 'record': record_}
+        if name == 'dev-summary-state':
+            record_ = dev.record(self.root, key, task, data)
+            cached = summaries.cached(self.root, data, key, record_['fingerprint'])
+            return {'summary': cached['summary'] if cached else None, 'cached': bool(cached), 'fingerprint': record_['fingerprint']}
+        return {'record': dev.record(self.root, key, task, data, start=body.get('start'), end=body.get('end'))}
+
+    def _summary_runner(self, body):
+        """A read-only model call through the existing run layer, or ``None`` when no model is set."""
+        if body.get('engine') == 'rules':
+            return None
+        model = str(body.get('model') or self.read().get('defaults', {}).get('model') or '').strip()
+        if not model:
+            return None
+
+        def run(job_key, text):
+            job = {'key': job_key, 'model': model, 'local_path': '', 'tool': 'cli'}
+            self.runs.start(job, 'product', text, kind='summary')
+            import time
+            deadline = time.monotonic() + 1800
+            while time.monotonic() < deadline:
+                state = next((j for j in self.runs.state() if j['id'] == job_key or j.get('task') == job_key), None)
+                if state and state['state'] in ('finished', 'error', 'stopped'):
+                    if state['state'] != 'finished':
+                        raise ValueError(state.get('result') or 'AI 整理失败。')
+                    return state.get('result') or ''
+                time.sleep(0.5)
+            raise ValueError('AI 整理超时。')
+        return run
+
+    def report_action(self, name, body, local, data):
+        from ai_work_tasks.application import development as dev
+        from ai_work_tasks.application import summaries
+        kind = 'weekly' if body.get('kind') == 'weekly' else 'daily'
+        end = body.get('end') or now().date().isoformat()
+        start = body.get('start') or (end if kind == 'daily' else (date.fromisoformat(str(end)[:10]) - timedelta(days=6)).isoformat())
+        try:
+            start_day = __import__('datetime').date.fromisoformat(str(start)[:10])
+            end_day = __import__('datetime').date.fromisoformat(str(end)[:10])
+        except ValueError:
+            raise ValueError('日期格式应为 YYYY-MM-DD。')
+        if start_day > end_day:
+            start_day, end_day = end_day, start_day
+        if name == 'dev-report':
+            records = {}
+            for k, (w, t) in self.records(local, data).items():
+                if w and t.get('active'):
+                    try:
+                        records[k] = dev.record(self.root, k, t, data, start=start_day, end=end_day)
+                    except (OSError, ValueError):
+                        continue
+            result = summaries.report(self.root, records, kind, start_day, end_day)
+            result['markdown'] = summaries.to_markdown(result)
+            result['feishu'] = summaries.to_feishu(result)
+            return result
+        with self.store.lock():
+            data = self.store.read()
+            reports = data.setdefault('reports', {})
+            if name == 'dev-report-list':
+                return {'reports': [{'id': ident, 'kind': r.get('kind'), 'start': r.get('start'), 'end': r.get('end'),
+                                     'updated': r.get('updated'), 'title': r.get('title')} for ident, r in sorted(reports.items(), key=lambda kv: kv[1].get('updated', ''), reverse=True)[:50]]}
+            if name == 'dev-report-delete':
+                ident = clean(body.get('id', ''), 64, '报告编号过长。')
+                if ident not in reports:
+                    raise ValueError('报告草稿不存在。')
+                reports.pop(ident)
+                self.store.write(data)
+                return {'removed': ident}
+            ident = clean(body.get('id', ''), 64, '报告编号过长。') or serial()
+            reports[ident] = {'id': ident, 'kind': kind, 'start': start_day.isoformat(), 'end': end_day.isoformat(),
+                              'updated': now().isoformat(timespec='seconds'), 'title': clean(body.get('title', ''), 200, '标题过长。'),
+                              'sections': {k: str(v)[:4000] for k, v in (body.get('sections') or {}).items() if k in summaries.report_sections(kind)},
+                              'markdown': clean(body.get('markdown', ''), 20000, '报告过长。')}
+            self.store.write(data)
+            return {'report': reports[ident]}
+
     def action(self, name, body, *, staged=None):
         setup = self.setup()
         if not setup['ready'] and name not in SETUP_ACTIONS:
@@ -1599,6 +1763,10 @@ class Workspace:
             if not local['role'] or body.get('role') != local['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             return {'task': self.view(local, data, key, *self.record(local, data, key))}
+        if name in ('dev-record', 'dev-context', 'dev-link', 'dev-unlink', 'dev-pending', 'dev-suggest', 'dev-accept',
+                    'dev-summarize', 'dev-summary-state', 'dev-report', 'dev-report-save', 'dev-report-list', 'dev-report-delete',
+                    'dev-note'):
+            return self.development_action(name, body)
         if name == 'zentao-create':
             # Writes to the upstream system. Role check first, and outside the store lock because
             # the import step takes that lock itself.

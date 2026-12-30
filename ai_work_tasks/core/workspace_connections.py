@@ -141,7 +141,8 @@ def save_settings(root, body):
         cfg['tool_order'] = list(dict.fromkeys(order))
 
         if any(cfg['zentao_' + field] != public['zentao_' + field] for field in ('url', 'account')):
-            if public['zentao_url'] and any(w['tasks'] for w in store.read().values()):
+            # Only week buckets carry ``tasks``; 7.0's top-level ``links`` / ``summaries`` / ``reports`` do not.
+            if public['zentao_url'] and any(isinstance(w, dict) and w.get('tasks') for w in store.read().values()):
                 raise ValueError('当前目录已有禅道记录，更换站点或账号请使用新的数据目录。')
         added, retired = [], []
         try:

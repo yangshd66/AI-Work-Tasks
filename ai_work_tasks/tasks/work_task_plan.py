@@ -16,6 +16,7 @@ from ai_work_tasks.runtime import TZ, atomic, configuration, json_text, local_pa
 from ai_work_tasks.tasks.work_task_evidence import git, git_root, identity, local_project, read_repo, repositories
 from ai_work_tasks.tasks.work_task_routes import component_score, route_component_scopes
 
+from ai_work_tasks.domain.development import delivery_state, eligible_delivery, merge_request_targets
 from ai_work_tasks.integrations.zentao_tasks import SameSiteRedirect, ZenTaoError
 FINISHABLE = {'wait', 'doing', 'pause', 'suspend'}
 DAILY_TARGET = 8       # the reference load for a day; below it the page nudges to supplement
@@ -288,9 +289,18 @@ def connect_gitlab(root, folder):
     return api
 
 
-def latest_delivery(api, project, version, day, *, gitlab, author, suffixes=('dev',)):
+def merge_requests(api, project, version, day, *, gitlab, author, suffixes=('dev',), limit=200):
+    """The author's merge requests touching ``version`` (source or target) created up to ``day``.
+
+    Returns a list of ``{'iid', 'url', 'title', 'state', 'delivery', 'source_branch', 'target_branch',
+    'created_at', 'updated_at', 'commits', 'project'}`` newest first. ``delivery`` is the domain
+    bucket (``delivered`` / ``pending`` / ``rejected`` / ``unknown``): a closed-but-unmerged request is
+    ``rejected`` and callers must not use it as a delivery. Commits are read lazily per request (one
+    extra API call each) and capped at ``limit`` requests overall.
+    """
     prefix = f'projects/{quote(project, safe="")}/merge_requests?'
     until = (day + timedelta(days=1)).isoformat() + 'T00:00:00+08:00'
+    rows = []
     for page in range(1, 11):
         params = {
             'author_username': author, 'state': 'all', 'order_by': 'created_at', 'sort': 'desc',
@@ -309,11 +319,85 @@ def latest_delivery(api, project, version, day, *, gitlab, author, suffixes=('de
             if created > day:
                 continue
             ident = str(item.get('iid', ''))
-            if re.fullmatch(r'[1-9]\d*', ident):
-                return {'url': f'{gitlab}/{project}/-/merge_requests/{ident}', 'id': ident}
-        if len(results) < 100:
+            if not re.fullmatch(r'[1-9]\d*', ident):
+                continue
+            rows.append({
+                'iid': ident, 'url': f'{gitlab}/{project}/-/merge_requests/{ident}', 'project': project,
+                'title': item.get('title') or '', 'description': item.get('description') or '',
+                'state': item.get('state') or '',
+                'merged_at': item.get('merged_at') or '',
+                'source_branch': item.get('source_branch') or '', 'target_branch': item.get('target_branch') or '',
+                'created_at': item.get('created_at') or '', 'updated_at': item.get('updated_at') or '',
+            })
+            if len(rows) >= limit:
+                break
+        if len(results) < 100 or len(rows) >= limit:
             break
-    return None
+    for row in rows:
+        row['delivery'] = delivery_state(row['state'], row['merged_at'])
+        try:
+            commits = api(f'projects/{quote(project, safe="")}/merge_requests/{row["iid"]}/commits?per_page=100')
+            row['commits'] = [{'sha': str(c.get('id', ''))[:12], 'subject': c.get('title') or c.get('message', '')}
+                              for c in commits if isinstance(c, dict)] if isinstance(commits, list) else []
+        except (ValueError, OSError):
+            row['commits'] = []
+    return rows
+
+
+def task_links(root, tasks):
+    """Manual commit / merge-request bindings the user made for ``tasks`` (top-level ``links``)."""
+    try:
+        data = json.loads((Path(root) / '禅道任务.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    links = data.get('links') or {}
+    return {task['id']: links.get(task['id']) or {} for task in tasks if links.get(task['id'])}
+
+
+def owned_deliveries(candidates, tasks, *, manual=None):
+    """Assign merged merge requests to the tasks / Bugs that explicitly name them.
+
+    ``candidates`` are rows from :func:`merge_requests` (newest first); ``tasks`` are the finishing
+    tasks of one repository / version. A request belongs to a task only when its title, description
+    or a commit subject names that task's ZenTao id (or a Bug bound to it); otherwise it is left for
+    the user to confirm. Manual bindings (``{'task_id': {'mrs': [...]}}``) are honoured first and
+    never downgraded. Returns ``(deliveries, pending)``: ``deliveries`` maps ``task_id -> row`` for
+    requests that are merged, ``pending`` lists ``{'iid', 'title', 'url', 'reason'}`` for everything
+    that could not be assigned unambiguously.
+    """
+    deliveries, pending = {}, []
+    bugs_of = {}
+    for task in tasks:
+        for bug in task.get('bugs', ()) or ():
+            ident = str((bug or {}).get('id', '') if isinstance(bug, dict) else bug)
+            if ident:
+                bugs_of.setdefault(ident, []).append(task['id'])
+    taken = set()
+    for task in tasks:
+        bound = [str(item.get('value', '')) for item in ((manual or {}).get(task['id']) or {}).get('mrs', ())
+                 if item.get('source') == 'manual']
+        for value in bound:
+            row = next((c for c in candidates if c['iid'] == value or c['url'] == value), None)
+            if row and eligible_delivery(row['state'], row['merged_at']) and task['id'] not in taken:
+                deliveries[task['id']] = row
+                taken.add(task['id'])
+    for row in candidates:
+        if not eligible_delivery(row['state'], row['merged_at']):
+            continue
+        targets = merge_request_targets(row['title'], row.get('description', ''), row.get('commits', ()))
+        owners = [t['id'] for t in tasks if t['id'] in targets['tasks'] or any(t['id'] in bugs_of.get(b, ()) for b in targets['bugs'])]
+        owners = [owner for owner in owners if owner not in deliveries]
+        if len(owners) == 1:
+            deliveries[owners[0]] = row
+        elif len(owners) > 1:
+            # Several finishing tasks are named by one request: the user must pick which one it completes.
+            pending.append({'iid': row['iid'], 'title': row['title'], 'url': row['url'], 'tasks': owners,
+                            'reason': '合并请求同时引用了多个任务，请确认它完成的是哪一个。'})
+        elif not targets['tasks'] and not targets['bugs']:
+            # Names no task at all: a candidate for the user, never an automatic finish.
+            pending.append({'iid': row['iid'], 'title': row['title'], 'url': row['url'], 'tasks': [t['id'] for t in tasks],
+                            'reason': '合并请求没有引用任务编号，请确认它是否属于当前任务。'})
+    return deliveries, pending
 
 
 def generation_blockers(tasks):
@@ -801,15 +885,17 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
                 delivery_repo = repo_catalog(repo, root=root) if repo and local_path else folder
                 if api is None:
                     api = connect(root, delivery_repo)
-                delivery = latest_delivery(api, gitlab_project(delivery_repo, root), version, day,
-                                           gitlab=service_url(settings.get('gitlab_url')),
-                                           author=settings.get('gitlab_account'), suffixes=suffixes)
+                candidates = merge_requests(api, gitlab_project(delivery_repo, root), version, day,
+                                            gitlab=service_url(settings.get('gitlab_url')),
+                                            author=settings.get('gitlab_account'), suffixes=suffixes, limit=40)
+                found, waiting = owned_deliveries(candidates, finishing, manual=task_links(root, finishing))
             except (OSError, ValueError, KeyError, ImportError, subprocess.SubprocessError):
-                delivery = None
-            if delivery:
-                deliveries.update((task['id'], delivery) for task in finishing)
-            else:
-                notes.append(f'{names} 暂无可核验的本人合并请求，请核对版本与交付物。')
+                found, waiting = {}, []
+            deliveries.update(found)
+            for item in waiting:
+                notes.append(f'{names} 的合并请求 !{item["iid"]}「{item["title"][:30]}」{item["reason"]}')
+            if not found and not waiting:
+                notes.append(f'{names} 暂无可核验的本人已合并请求，请核对版本与交付物。')
     unassigned = []
     for sha, commit in evidence_by_commit.items():
         assignments = assign_commit(commit, list(commit_tasks[sha].values()), commit_scopes[sha], available_files[sha])
@@ -859,8 +945,10 @@ def proposals(root, day, tasks, logs, existing, *, connect=connect_gitlab):
             delivery = deliveries[key]
             rows.append(dict(task_id=key, mode='finish', work='完成', hours=guess, code_size=size,
                              finished_at=day.isoformat() + ' 19:00', review_url=delivery['url'],
-                             ai=80, basis=('交付物取此分支范围内最新的本人合并请求。' if (task.get('mapping') or {}).get('version')
-                                          else '交付物取此仓库内最新的本人合并请求。') +
+                             review_id=delivery.get('id', ''), review_title=delivery.get('title', ''),
+                             ai=80, basis=('交付物取此分支范围内本人已合并的请求' + (f' !{delivery["id"]}' if delivery.get('id') else '') + '。'
+                                           if (task.get('mapping') or {}).get('version')
+                                           else '交付物取此仓库内本人已合并的请求。') +
                              git_basis + ('本次耗时为估算，请核对。' if guess else '请核对是否有额外实际耗时。')))
         elif guess:
             available = max(1, slots - len(rows) - len(reserved))

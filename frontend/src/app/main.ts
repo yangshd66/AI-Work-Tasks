@@ -30,16 +30,32 @@ export interface AppMount {
   /** Resolves after the layout painted ``#content`` / ``#page-actions`` / ``#settings-body`` for the
    * current page, so the shell can fill them synchronously (same contract as the feature mounts). */
   rendered: () => Promise<void>
+  /** Push the route without running the guard (the shell already moved to another page). */
+  silentPush: (location: { name: string; params?: Record<string, string> }) => Promise<void>
+  /** Replace the route without running the guard (the shell already moved: in-page selection). */
+  silentReplace: (location: { name: string; params?: Record<string, string> }) => Promise<void>
+  /** Register the shell's veto (``guard``, asked before Back / Forward / hash changes) and its
+   * follow-up (``changed``, after any navigation that went through). Returns the previous pair. */
+  setRouteHooks: (guard: RouteGuard, changed: (target: { page: PageKey; key: string }, to: { fullPath: string }) => void) => void
   unmount: () => void
 }
 
 const SECTIONS: SettingsSection[] = ['appearance', 'general', 'shortcuts', 'workspace', 'connections', 'agents', 'accounts', 'skills', 'archive', 'about']
 
+/** Decide whether a route change that the shell did not initiate may go ahead.
+ *
+ * The shell registers this through ``AppMount``; it runs ``leave()`` (the unsaved-changes confirm)
+ * exactly once per navigation attempt. Returning ``false`` makes Vue Router abort the navigation
+ * and restore the previous URL itself — no ``router.replace`` dance, no second confirm.
+ * ``keyOf``/``pageOf`` give the shell the page + selection the user is heading to so it can ignore
+ * a no-op (same page, same key). */
+export type RouteGuard = (to: { page: PageKey; key: string }) => boolean
+
 /** Mount the Vue root on ``#app`` (replacing the legacy「正在打开工作台…」placeholder). The shell
  * calls this once after its first ``load()``; afterwards it only pushes snapshots and page changes.
- * The router is the navigation source of truth: ``router.push`` is what nav buttons end up in, and
- * ``router.afterEach`` reports the resulting page back to the shell so it can mount the feature page
- * for it (one renderer per region). */
+ * The router is the navigation source of truth: ``router.push`` is what nav buttons end up in,
+ * ``beforeEach`` gives the shell one chance to veto an unsaved leave, and ``router.afterEach``
+ * reports the resulting page back to the shell so it can mount the feature page for it. */
 export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot): AppMount {
   const app = createApp(RootApp, { icons })
   const pinia = appPinia()
@@ -56,6 +72,34 @@ export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot)
 
   const syncingHandler = (e: Event) => { shell.syncing = !!(e as CustomEvent<{ syncing?: boolean }>).detail?.syncing }
   document.addEventListener('aiw:syncing', syncingHandler)
+
+  /* Navigation ownership. ``shellNavigating`` is true while the shell drives ``router.push`` /
+   * ``replace`` itself (its own ``navigate()`` already asked ``leave()``); the guard then lets the
+   * change through without a second confirm. Browser Back / Forward, a typed hash and deep links
+   * arrive with the flag down and must pass ``guard``. */
+  let shellNavigating = false
+  let guard: RouteGuard | null = null
+
+  router.beforeEach(to => {
+    if (shellNavigating) return true
+    const target = routeTarget(to)
+    if (!guard) return true
+    return guard(target)
+  })
+  // Confirmed navigations (any source) are reported to the shell, which mounts the matching page.
+  router.afterEach(to => { onRouteChanged?.(routeTarget(to), to) })
+  /** Set by the shell through ``afterEach``; called after every navigation that was not vetoed. */
+  let onRouteChanged: ((target: { page: PageKey; key: string }, to: { fullPath: string }) => void) | null = null
+
+  /** Run ``push`` / ``replace`` with the guard bypassed (the shell already confirmed). */
+  async function silent(method: 'push' | 'replace', location: { name: string; params?: Record<string, string> }) {
+    shellNavigating = true
+    try {
+      await router[method](location)
+    } catch {
+      /* NavigationFailure (same route / redirected) is not an error for the shell. */
+    } finally { shellNavigating = false }
+  }
 
   return {
     app,
@@ -80,6 +124,15 @@ export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot)
     setSyncing: value => { shell.syncing = value },
     accounts: next => { accounts.replace(next) },
     rendered: () => nextTick().then(() => undefined),
+    /** Shell-issued route writes: skip the unsaved-changes guard (``navigate()`` already ran it). */
+    silentPush: location => silent('push', location),
+    silentReplace: location => silent('replace', location),
+    /** Register the shell's veto + follow-up. ``guard`` is asked before a user-driven change
+     * (Back / Forward / hash); ``changed`` runs after any change that went through. */
+    setRouteHooks: (guardFn: RouteGuard, changed: (target: { page: PageKey; key: string }, to: { fullPath: string }) => void) => {
+      guard = guardFn
+      onRouteChanged = changed
+    },
     unmount: () => {
       document.removeEventListener('aiw:syncing', syncingHandler)
       app.unmount()

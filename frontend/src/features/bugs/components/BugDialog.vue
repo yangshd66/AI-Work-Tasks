@@ -4,6 +4,7 @@ import { useBugsStore } from '../store'
 import { candidateHint, candidateLabel, detailFacts, shortLink } from '../selectors'
 import { RESOLUTIONS } from '../types'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import BugDevPanel from './BugDevPanel.vue'
 import { useIcons } from '../../../shared/composables/useIcons'
 
 /** Right-side drawer: Bug detail (repro steps, links, ZenTao history), task binding (change / unlink)
@@ -12,7 +13,7 @@ import { useIcons } from '../../../shared/composables/useIcons'
  * handling consistent with the legacy modal. */
 const store = useBugsStore()
 const icons = useIcons()
-const emit = defineEmits<{ (e: 'resolve-submit', id: string): void; (e: 'bind-submit', id: string, key: string, createNew: boolean): void; (e: 'unbind', id: string): void; (e: 'close'): void }>()
+const emit = defineEmits<{ (e: 'resolve-submit', id: string): void; (e: 'bind-submit', id: string, key: string, createNew: boolean): void; (e: 'unbind', id: string): void; (e: 'close'): void; (e: 'develop', payload: { key: string; text: string; full: boolean }): void; (e: 'openTask', key: string): void }>()
 
 const id = computed(() => store.dialogs.detail || store.dialogs.bind || store.dialogs.resolve)
 const mode = computed(() => (store.dialogs.detail ? 'detail' : store.dialogs.bind ? 'bind' : store.dialogs.resolve ? 'resolve' : ''))
@@ -91,6 +92,10 @@ function submitBind() {
             <button type="button" class="quiet" data-action="bug-chat" :data-id="id">进入会话</button>
             <button v-if="detail.raw_status !== 'closed'" type="button" class="primary" data-action="bug-resolve-open" :data-id="id">解决 Bug</button>
           </div>
+          <!-- 7.0 处理流程：研发记录 / 合并请求 / 验证 / 方案草稿，折叠在详情末尾。 -->
+          <BugDevPanel :bug-id="id" :bound-key="row?.bound?.key" :bound-name="row?.bound?.name"
+            @develop="p => emit('develop', p)" @open-task="k => emit('openTask', k)"
+            @fill-resolve="t => { store.openResolve(id); store.resolveForm.comment = t }" />
         </template>
       </section>
 

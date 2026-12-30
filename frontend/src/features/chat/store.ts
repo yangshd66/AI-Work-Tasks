@@ -245,6 +245,18 @@ export const useChatStore = defineStore('chat', () => {
     bindTaskContext(name)
   }
 
+  /** Put prepared text into the composer of the open draft (never sends it). Used by「开始 AI 开发」:
+   *  the context is shown first so the user can trim it; sending stays a separate click. */
+  function prefill(text: string) {
+    const target = activeDraft()
+    if (!target) return
+    const value = String(text || '').trim()
+    if (!value) return
+    // Avoid pasting the same context twice when the button is clicked again.
+    if (target.text && target.text.includes(value.slice(0, 200))) return
+    target.text = target.text ? target.text.replace(/\s+$/, '') + '\n\n' + value : value
+  }
+
   /** New conversation for a Bug that is not bound to a task yet: no task binding, the Bug is only
    * named in the draft title so the user (and the AI) knows what the thread is about. */
   function newForBug(id: string, name: string) {
@@ -566,7 +578,7 @@ export const useChatStore = defineStore('chat', () => {
     state, profiles, tasks, loading, error, runtime, current, composing, freshKey, opening, pending, sending, stopping,
     query, collapsed, width, folded, layoutReady, runningIds, drafts, freshDraft, popover, files, filesQuery, mention, caret, scrollHint, streamState,
     providers, brief, runningCount, tree, active, provider, draft,
-    configure, load, reload, open, startNew, newInNode, newForTask, newForBug, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
+    configure, load, reload, open, startNew, newInNode, newForTask, newForBug, prefill, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
     activeDraft, draftFor, setMode, setAgent, setModel, setWorkspace, loadFiles, toggleFold, setCollapsed, setWidth, syncRunning,
     setContext: (p: ProjectProfile[], t: ProjectTask[]) => {
       profiles.value = p

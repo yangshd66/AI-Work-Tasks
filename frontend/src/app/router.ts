@@ -10,7 +10,7 @@ import { createRouter, createWebHashHistory, type RouterHistory } from 'vue-rout
  * ``features/<x>/mount`` (shared Pinia, shared transport) into the layout's content slot. The router
  * is the single source of truth for *where the user is* — navigation, back / forward and deep links
  * all go through it — and the root app reacts to ``route`` changes. */
-export type AppRouteName = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings'
+export type AppRouteName = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports'
 
 export const WORK_PAGES: { name: AppRouteName; path: string; label: string }[] = [
   { name: 'home', path: '/', label: '工作台' },
@@ -18,7 +18,8 @@ export const WORK_PAGES: { name: AppRouteName; path: string; label: string }[] =
   { name: 'bugs', path: '/bugs', label: 'Bug' },
   { name: 'profiles', path: '/profiles', label: '项目' },
   { name: 'sessions', path: '/sessions', label: '会话' },
-  { name: 'settings', path: '/settings', label: '设置' }
+  { name: 'settings', path: '/settings', label: '设置' },
+  { name: 'reports', path: '/reports', label: '日报周报' }
 ]
 
 const PassThrough = { render: () => null }
@@ -38,6 +39,7 @@ export function createAppRouter(history?: RouterHistory) {
       { name: 'session', path: '/sessions/:id', component: PassThrough },
       { name: 'settings', path: '/settings', component: PassThrough },
       { name: 'settings-section', path: '/settings/:section', component: PassThrough },
+      { name: 'reports', path: '/reports', component: PassThrough },
       { path: '/:pathMatch(.*)*', redirect: '/' }
     ]
   })

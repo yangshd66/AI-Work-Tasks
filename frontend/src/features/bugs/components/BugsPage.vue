@@ -29,6 +29,9 @@ async function onResolve(id: string) {
 async function onUnbind(id: string) {
   try { await actions.unbind(id) } catch (e) { store.bindError = (e as Error).message || '解除关联失败。' }
 }
+/* 7.0：Bug 详情里的「打开任务」「开始 AI 分析」由壳层处理（导航 / 会话预填），和绑定成功的桥接方式一致。 */
+function openTask(key: string) { document.dispatchEvent(new CustomEvent('aiw:bug-open-task', { detail: { key } })) }
+function develop(payload: { key: string; text: string; full: boolean }) { document.dispatchEvent(new CustomEvent('aiw:bug-develop', { detail: payload })) }
 </script>
 <template>
   <div class="page bug-page">
@@ -62,6 +65,6 @@ async function onUnbind(id: string) {
         <EmptyState v-if="!store.shown.length" :title="store.hasAny ? '没有符合条件的 Bug。' : '禅道里没有指派给你的 Bug。'" />
       </div>
     </div>
-    <BugDialog @resolve-submit="onResolve" @bind-submit="onBind" @unbind="onUnbind" />
+    <BugDialog @resolve-submit="onResolve" @bind-submit="onBind" @unbind="onUnbind" @open-task="openTask" @develop="develop" />
   </div>
 </template>

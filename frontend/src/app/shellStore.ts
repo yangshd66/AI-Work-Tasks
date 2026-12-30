@@ -6,7 +6,7 @@ import { defineStore } from 'pinia'
  * the status bar and the settings center read from here instead of re-parsing the DOM. */
 
 export type Role = 'product' | 'ui' | 'dev' | 'qa' | 'admin' | ''
-export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings'
+export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports'
 
 export interface ShellConnections {
   zentao_ready?: boolean
@@ -35,7 +35,7 @@ export interface ShellSnapshot {
 
 export const ROLE_NAMES: Record<Exclude<Role, ''>, string> = { product: '产品', ui: 'UI', dev: '研发', qa: '测试', admin: '管理员' }
 export const PAGE_NAMES: Record<PageKey | 'overview' | 'competence' | 'company' | 'archive', string> = {
-  home: '工作台', tasks: '我的任务', bugs: 'Bug', profiles: '项目', sessions: '会话', settings: '设置',
+  home: '工作台', tasks: '我的任务', bugs: 'Bug', profiles: '项目', sessions: '会话', settings: '设置', reports: '日报周报',
   overview: '工作流', competence: '能力视图', company: '公司设置', archive: '已归档'
 }
 
