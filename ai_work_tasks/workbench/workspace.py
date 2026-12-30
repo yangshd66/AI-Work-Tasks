@@ -1,12 +1,14 @@
 """Personal pipeline. ZenTao fields stay upstream-owned; decisions stay on this device."""
 from datetime import date, timedelta
+import json
 import re
 import shutil
+import uuid
 from urllib.parse import urlsplit
 
 from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills, workspace_accounts as accounts, workspace_chat as chat
 from ai_work_tasks.core import workspace_connections as connections
-from ai_work_tasks.runtime import atomic, configuration, json_text, now
+from ai_work_tasks.runtime import atomic, configuration, disk_lock, json_text, now
 from pathlib import Path
 from ai_work_tasks.tasks.work_tasks import TaskStore, clean, monday, parse_resources, parse_routes, serial, task_configuration
 from ai_work_tasks.tasks.work_task_evidence import local_project
@@ -1310,6 +1312,139 @@ class Workspace:
         return {'created_products': created_products, 'created_nodes': created_nodes,
                 'linked': sorted(linked), 'skipped': skipped}
 
+    def node_bind(self, body):
+        """Mirror one remote product + execution into the local tree for the new-task wizard.
+
+        The wizard offers every product / execution the account may see in ZenTao, bound or not.
+        When the user picks an unbound one, this creates (or reuses, by remote ID) the product and
+        node so the task has a project to inherit from. Auto-created profiles carry no repositories:
+        the task starts without a checkout and the folder is filled in later. Read-only upstream.
+        """
+        from ai_work_tasks.domain.work_index import merge_work_into_profiles
+        role = self.read()['role']
+        if not role or body.get('role') != role:
+            raise FileExistsError('当前角色发生变化，请刷新工作台。')
+        product_id = str(body.get('product') or '').strip()
+        node_id = str(body.get('id') or '').strip()
+        if not (product_id.isdigit() and node_id.isdigit()):
+            raise ValueError('请先选择禅道产品与项目 / 执行。')
+        product_name = field(body, 'product_name', 200) or f'产品 #{product_id}'
+        node_name = field(body, 'name', 200) or f'项目 #{node_id}'
+        with self.store.lock():
+            local = self.read()
+            group = {'id': product_id, 'name': product_name, 'url': '', 'projects': [
+                {'id': node_id, 'execution_id': node_id, 'name': node_name, 'url': '', 'item_keys': []}]}
+            created_products, created_nodes, _ = merge_work_into_profiles(local['profiles'], [group], serial)
+            nodes, products = self.profile_index(local)
+            node = nodes.get(node_id) or products.get(product_id)
+            atomic(self.path, json_text(local))
+        return {'profile_id': node['id'] if node else '', 'created': bool(created_products or created_nodes),
+                'created_products': created_products, 'created_nodes': created_nodes}
+
+    # ---- 8.0 需求管理（产品经理） ---------------------------------------------------------
+    # 需求保存在数据目录的「需求.json」（与禅道任务分开），阶段规则在 domain.requirements（纯函数）。
+    # 本地保存不写禅道；真实写回禅道需求走 story-confirm（人工确认后调用 ZenTao）。
+    @property
+    def requirements_path(self):
+        return self.root / '需求.json'
+
+    def requirements_read(self):
+        try:
+            return json.loads(self.requirements_path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return {'requirements': [], 'tasks': [], 'cases': [], 'bugs': []}
+
+    def requirement_action(self, name, body):
+        from ai_work_tasks.domain import requirements as rules
+        local = self.read()
+        role = local['role']
+        if not role or body.get('role') != role:
+            raise FileExistsError('当前角色发生变化，请刷新工作台。')
+        if role == 'admin':
+            raise FileExistsError('需求管理仅对产品 / UI / 研发 / 测试角色开放。')
+        if name == 'requirements-list':
+            data = self.requirements_read()
+            rows = data['requirements']
+            if body.get('archived') is not True:
+                rows = [r for r in rows if not r.get('archived')]
+            if body.get('stage'):
+                rows = [r for r in rows if r['stage'] == body['stage']]
+            if body.get('bucket'):
+                today = date.today().isoformat()
+                rows = [r for r in rows if rules.bucket_of(r, today) == body['bucket']]
+            return {'requirements': rows, 'tasks': data['tasks'], 'cases': data['cases'], 'bugs': data['bugs'],
+                    'today': date.today().isoformat()}
+        if name == 'requirements-get':
+            data = self.requirements_read()
+            ident = field(body, 'id', 60)
+            req = next((r for r in data['requirements'] if r['id'] == ident), None)
+            if not req:
+                raise FileNotFoundError('需求不存在。')
+            return {'requirement': req, 'tasks': [t for t in data['tasks'] if t.get('req_id') == ident],
+                    'cases': [c for c in data['cases'] if c.get('req_id') == ident],
+                    'bugs': [b for b in data['bugs'] if b.get('req_id') == ident]}
+        ident = field(body, 'id', 60)
+        with disk_lock(self.root, 'requirements.lock'):
+            data = self.requirements_read()
+            rows = data['requirements']
+            if name == 'requirements-save':
+                doc = body.get('doc') or {}
+                document = {k: clean(doc.get(k, ''), 20000, f'请检查 {k}，最多 20000 字。') for k in rules.DOC_SECTIONS}
+                basics = {k: field(body, k, size) for k, size in (('title', 200), ('owner', 100), ('source', 100), ('due', 10),
+                                                                   ('product_id', 60), ('project_id', 60))}
+                priority = body.get('priority', 3)
+                if priority not in (1, 2, 3, 4):
+                    raise ValueError('优先级需要是 1–4。')
+                needs_ui = body.get('needs_ui') is not False
+                existing = next((r for r in rows if r['id'] == ident), None)
+                if existing:
+                    merged = dict(existing, **basics, needs_ui=needs_ui, priority=priority)
+                    updated = rules.edit_after_handoff(merged, document, by=basics['owner'] or existing.get('owner', ''),
+                                                       time=now().isoformat(timespec='seconds'))
+                else:
+                    stamp = now().isoformat(timespec='seconds')
+                    updated = dict(id=ident or 'r' + uuid.uuid4().hex[:8], code=rules.next_code(rows), **basics,
+                                   priority=priority, needs_ui=needs_ui, doc=document, stage='draft', version=1,
+                                   created_at=stamp, updated_at=stamp, revisions=[],
+                                   logs=[{'time': stamp, 'role': 'product', 'actor': basics['owner'], 'from': 'draft', 'to': 'draft',
+                                          'note': '创建需求草稿', 'deliverable': ''}])
+                data['requirements'] = [updated] + [r for r in rows if r['id'] != updated['id']]
+                atomic(self.requirements_path, json_text(data))
+                return {'requirement': updated}
+            req = next((r for r in rows if r['id'] == ident), None)
+            if not req:
+                raise FileNotFoundError('需求不存在。')
+            if name == 'requirements-transition':
+                option = {'to': body.get('to'), 'open_bugs': any(b.get('status') == 'active' and b.get('req_id') == ident
+                                                                   for b in data['bugs'])}
+                updated, tasks = rules.apply_transition(req, [t for t in data['tasks'] if t.get('req_id') == ident], option,
+                                                        role=role, actor=body.get('actor') or role, time=now().isoformat(timespec='seconds'),
+                                                        note=field(body, 'note', 2000), deliverable=field(body, 'deliverable', 500))
+                data['requirements'] = [updated if r['id'] == ident else r for r in rows]
+                data['tasks'] = [t for t in data['tasks'] if t.get('req_id') != ident] + tasks
+                atomic(self.requirements_path, json_text(data))
+                return {'requirement': updated, 'tasks': tasks}
+            if name == 'requirements-split':
+                rows_in = rules.validate_split(body.get('tasks') or [], req.get('needs_ui', True))
+                data['tasks'] = [t for t in data['tasks'] if t.get('req_id') != ident]
+                stamp = now().isoformat(timespec='seconds')
+                for i, t in enumerate(rows_in, 1):
+                    t.update(id=t['id'] or f'{ident}-{i}', req_id=ident)
+                data['tasks'] += rows_in
+                note = f'拆分为 {len(rows_in)} 个任务'
+                req['logs'] = [{'time': stamp, 'role': 'product', 'actor': body.get('actor') or role, 'from': req['stage'], 'to': req['stage'],
+                                'note': note, 'deliverable': ''}] + req.get('logs', [])[:rules.MAX_LOGS]
+                req['updated_at'] = stamp
+                atomic(self.requirements_path, json_text(data))
+                return {'tasks': rows_in, 'requirement': req}
+            if name == 'requirements-archive':
+                req['archived'] = body.get('archived') is True
+                req['logs'] = [{'time': now().isoformat(timespec='seconds'), 'role': 'product', 'actor': body.get('actor') or role,
+                                'from': req['stage'], 'to': req['stage'], 'note': '归档' if req['archived'] else '恢复', 'deliverable': ''}] + req.get('logs', [])
+                atomic(self.requirements_path, json_text(data))
+                return {'requirement': req}
+        raise FileNotFoundError('未知的需求操作。')
+
     def record_sync(self, local, **meta):
         """Persist the synchronisation summary shown as「最后更新」across pages. Never touches
         tasks / profiles; ``ok`` is False when any step failed so the UI keeps the previous data."""
@@ -1735,6 +1870,14 @@ class Workspace:
                     **merged, 'warnings': result['warnings'], 'counts': result['counts']}
         if name == 'sync-all':
             return self.sync_all(body)
+        if name == 'node-bind':
+            # Bind one ZenTao product + execution the new-task wizard offered (by remote ID) so a
+            # local task can be created there. Auto-created projects carry no repositories; the
+            # checkout is supplied later on the task. Nothing is written to ZenTao.
+            return self.node_bind(body)
+        if name.startswith('requirements-'):
+            # 8.0 需求管理：本地保存与流转（domain.requirements 校验），不写禅道。
+            return self.requirement_action(name, body)
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.
             local = self.read()

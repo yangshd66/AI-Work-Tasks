@@ -1,5 +1,7 @@
 import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
+import { usePreviewStore } from '../features/preview/store'
+import { ROLE_META, ROLE_PAGES, SHARED_PAGES, type RolePage } from '../features/roles'
 
 /** Global shell state the Vue root application owns in 6.0. The legacy ``workspace.js`` hands over
  * its snapshot (role, setup gate, connections, usage, nav badge) and the current page; the layout,
@@ -98,9 +100,21 @@ export const useShellStore = defineStore('shell', () => {
   const roleName = computed(() => (role.value ? ROLE_NAMES[role.value] : ''))
   const settingsTitle = computed(() => SETTINGS_SECTIONS.find(s => s.id === settingsSection.value)?.label || '设置')
 
+  /* 8.0 role preview: while active the layout swaps its menu for the previewed role's menu and
+   * shows the「角色预览 · 示例数据」strip. The bound role (``role``) is untouched. */
+  const preview = usePreviewStore()
+  const previewActive = computed(() => preview.active)
+  const previewRole = computed(() => preview.role)
+  const previewMeta = computed(() => ROLE_META[preview.role])
+  /** Menu entries to show right now: the previewed role's pages, or the real workbench nav. */
+  const workNav = computed<RolePage[]>(() => preview.active
+    ? [...ROLE_PAGES[preview.role], ...SHARED_PAGES]
+    : [{ key: 'home', label: PAGE_NAMES.home, icon: 'home', group: 'work' }, { key: 'tasks', label: PAGE_NAMES.tasks, icon: 'tasks', group: 'work' }, { key: 'bugs', label: PAGE_NAMES.bugs, icon: 'bug', group: 'work' }, { key: 'profiles', label: PAGE_NAMES.profiles, icon: 'folder', group: 'work' }, { key: 'sessions', label: PAGE_NAMES.sessions, icon: 'terminal', group: 'space' }])
+
   return {
     snapshot, page, pageKey, settingsSection, returnTo, folded, syncing, openTasks,
     role, isAdmin, ready, zentaoReady, usage, roleName, settingsTitle,
+    previewActive, previewRole, previewMeta, workNav,
     replace, patch, setFolded, enterSettings
   }
 })

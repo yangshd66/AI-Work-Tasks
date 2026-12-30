@@ -274,7 +274,16 @@ def action(root, name, body):
             # A task opened directly on a project has no execution: it belongs to the node bound to
             # that project (matched by business project id), and to the product that project is in.
             row_project = str(row.get('business_project_id') or row.get('project_id') or '')
-            if execution and row_execution != execution and row_project not in project_ids:
+            if execution:
+                # An iteration task carries its execution: it belongs to that execution *only*, so
+                # two executions of the same project never see each other's tasks. The project match
+                # is reserved for project-level tasks (no execution at all).
+                if row_execution:
+                    if row_execution != execution:
+                        continue
+                elif row_project not in project_ids:
+                    continue
+            elif project and row_project != project:
                 continue
             if product and row_product != product and not (not row_product and row_project in project_ids):
                 continue
@@ -343,10 +352,15 @@ def action(root, name, body):
             raise ValueError('请检查预计工时。')
         project = str(body.get('project') or '')
         if not project.isdigit():
-            raise ValueError('请先为子项目绑定禅道项目。')
+            raise ValueError('请先选择禅道项目 / 执行。')
         ident = ZenTao(root).create_task(project, row)
         result = sync(root, workday(body.get('day')), ident)
         result.update(id=ident, url=f'/task-view-{ident}.html')
+        # The task now exists upstream. Mirror its product / execution into the local project tree so
+        # the developer never has to maintain the project by hand: the wizard passes the remote
+        # product and node names it offered, and an auto-created project carries no repositories —
+        # the task simply starts without a checkout and the folder can be filled in later.
+        result['binding'] = bind_created_task(root, ident, body, result)
         return result
     if name == 'connections-test':
         service = body.get('service')
@@ -454,3 +468,59 @@ def sync(root, day, links=None, reuse=False):
         if synced:
             store.write(data)
     return {'message': f'已更新本周 {len(synced)} 项任务。', 'warnings': warnings, 'keys': synced}
+
+
+def bind_created_task(root, ident, body, result):
+    """Give a task just created in ZenTao its local home (product → node), without asking the
+    developer to maintain projects.
+
+    The wizard names the ZenTao *product* (``product``: remote id) and the *project / execution*
+    (``project``: remote id, ``execution_name``) the task was created in. Both are mirrored into
+    the local tree through ``merge_work_into_profiles`` — matched by remote ID only, so an existing
+    binding is reused and never duplicated. The new task's local copies are then bound to that node
+    the same way ``merge_project_work`` does it. An auto-created project carries no repositories;
+    the task starts without a checkout and the folder can be supplied later. Never writes ZenTao.
+    """
+    from ai_work_tasks.domain.work_index import merge_work_into_profiles
+    from ai_work_tasks.tasks.work_tasks import serial
+    local = read_workspace(root)
+    if not local.get('role'):
+        return {'profile_id': '', 'created': False}
+    product_id = str(body.get('product') or '').strip()
+    node_id = str(body.get('project') or '').strip()
+    if not (product_id.isdigit() and node_id.isdigit()):
+        return {'profile_id': '', 'created': False}
+    product_name = str(body.get('product_name') or '')[:200] or f'产品 #{product_id}'
+    node_name = str(body.get('execution_name') or '')[:200] or f'项目 #{node_id}'
+    with TaskStore(root).lock():
+        local = read_workspace(root)
+        group = {'id': product_id, 'name': product_name, 'url': '', 'projects': [
+            {'id': node_id, 'execution_id': node_id, 'name': node_name, 'url': '', 'item_keys': []}]}
+        created_products, created_nodes, _ = merge_work_into_profiles(local['profiles'], [group], serial)
+        nodes, products = _profile_index(local)
+        node = nodes.get(node_id) or products.get(product_id)
+        profile_id = node['id'] if node else ''
+        store = TaskStore(root)
+        data = store.read()
+        linked = []
+        for week, bucket in data.items():
+            if not (isinstance(bucket, dict) and isinstance(bucket.get('tasks'), dict)):
+                continue
+            for key, task in bucket['tasks'].items():
+                if str(key) == str(ident) and not (task.get('workspace') or {}).get('profile_id'):
+                    task.setdefault('workspace', {})['profile_id'] = profile_id
+                    linked.append(key)
+        if linked:
+            store.write(data)
+        if created_products or created_nodes:
+            atomic(root / 'workspace.json', json_text(local))
+    return {'profile_id': profile_id, 'created': bool(created_products or created_nodes),
+            'linked': linked, 'created_products': created_products, 'created_nodes': created_nodes}
+
+
+def _profile_index(local):
+    nodes = {str(p.get('zentao_id') or ''): p for p in local['profiles'].values()
+             if p.get('parent_id') and p.get('zentao_id')}
+    products = {str(p.get('product_id') or ''): p for p in local['profiles'].values()
+                if not p.get('parent_id') and p.get('product_id')}
+    return nodes, products

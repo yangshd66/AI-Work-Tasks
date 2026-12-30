@@ -944,18 +944,19 @@ async function projectAction(action,id,el) {
   if (action==='wizard-new-form') {
     const nodeValue=$('#dialog-body [name=wizard_node]')?.value;
     if (!nodeValue) return notice('请先选择禅道项目 / 执行。',true);
+    const product=remoteWizardProduct();
     const node=projectById(wizardNodeProfile[nodeValue] || '');
-    if (!node) {
-      // The execution is visible in ZenTao but not bound here: say so instead of silently creating
-      // an unbound task. Binding is one click (同步禅道归属) and keeps repositories inheriting.
-      return notice('该项目 / 执行尚未绑定到本工作台，请先在「项目」页点「同步禅道归属」，或选择已绑定的项目 / 执行。',true);
-    }
+    // A node the account may see in ZenTao but has not bound here is fine: the task is created
+    // upstream and its product / execution are mirrored into the local tree afterwards (by remote
+    // ID, nothing is duplicated). The developer does not have to maintain the project first.
+    const remote=!node ? {id:nodeValue, name:nodeSelectName(nodeValue), product_id:product?.id || '', product_name:product?.name || ''} : null;
     // Repositories come from the admin-maintained product binding; a project without any is still
     // usable (the task simply starts without a checkout), but say so instead of guessing by name.
-    const bound=['frontend','backend'].some(side=>reposForSide(node,side).length);
+    const bound=node && ['frontend','backend'].some(side=>reposForSide(node,side).length);
     closeModal(true);
-    if (!bound) notice('「'+projectLabel(node)+'」尚未绑定代码仓库，任务将不带代码目录创建；请联系管理员在产品里维护仓库关联。');
-    return newTaskDialog(node.id);
+    if (!node) notice(`「${remote.name}」尚未绑定到本工作台，任务将在禅道创建后自动归入「${remote.product_name}」。本机目录可稍后在任务里补充。`);
+    else if (!bound) notice('「'+projectLabel(node)+'」尚未绑定代码仓库，任务将不带代码目录创建；本机目录可稍后在任务里补充。');
+    return newTaskDialog(node?.id || '', '', remote);
   }
   if (action==='wizard-import') {
     // Explicit click = human confirmation. Importing reads the task from ZenTao into this week's
@@ -1013,16 +1014,21 @@ async function projectAction(action,id,el) {
     if (values.estimate && !(Number(values.estimate) >= 0)) throw new Error('请检查预计工时。');
     if (values.estStarted && values.deadline && values.estStarted > values.deadline) throw new Error('截止日期不能早于开始日期。');
     const profileId=id || openedProject;
+    // A node taken straight from ZenTao (not bound here): its product / execution ride along so the
+    // server can mirror them into the local tree once the task exists upstream.
+    const remote=el.dataset.remoteId ? {product:el.dataset.productId, product_name:el.dataset.productName,
+      execution_name:el.dataset.remoteName} : {};
     if (action==='zentao-create') {
       // Writing to ZenTao is upstream and visible to the whole team: always confirm first.
-      if (!confirm(`将在禅道项目 #${id} 创建任务「${values.name.trim()}」并导入本周清单。\n指派给：${values.assignedTo || '自己'} · 预计 ${values.estimate || 0} 小时\n确认写入禅道？`)) return;
-      const result=await post('zentao-create',{...values,project:id,day:state.week});
+      if (!confirm(`将在禅道${remote.product?'执行':'项目'} #${id} 创建任务「${values.name.trim()}」并导入本周清单。\n指派给：${values.assignedTo || '自己'} · 预计 ${values.estimate || 0} 小时\n确认写入禅道？`)) return;
+      const result=await post('zentao-create',{...values,project:id,day:state.week,...remote});
       closeModal(true);
       state=await load();
       await navigate('tasks','',true);
       // The imported task is bound to this sub project through its ZenTao project id.
       await openTask('zt-'+result.id);
-      return notice(result.message || '已在禅道创建任务。');
+      const binding=result.binding || {};
+      return notice((result.message || '已在禅道创建任务。') + (binding.created ? ` 已自动归入「${remote.product_name || '产品'}」。` : '') + (binding.profile_id && !['frontend','backend'].some(side=>reposForSide(projectById(binding.profile_id),side).length) ? ' 本机目录可稍后在任务里补充。' : ''));
     }
     // Local task: ZenTao-only fields are folded into the description so nothing is lost.
     const notes=[
@@ -1031,7 +1037,16 @@ async function projectAction(action,id,el) {
       values.estimate ? `预计工时：${values.estimate} 小时` : '',
       values.deadline ? `截止日期：${values.deadline}` : '',
     ].filter(Boolean).join('\n');
-    const body={name:values.name,profile_id:profileId,story_id:values.story_id || '',
+    // A remote node without a local binding is bound first (by remote ID, through the normal merge
+    // path) so the local task has a project to inherit from; no repositories are implied.
+    let boundProfile=profileId;
+    if (el.dataset.remoteId && !profileId) {
+      const made=await post('node-bind',{id:el.dataset.remoteId, name:el.dataset.remoteName,
+        product:el.dataset.productId, product_name:el.dataset.productName});
+      boundProfile=made.profile_id || '';
+      state=await load();
+    }
+    const body={name:values.name,profile_id:boundProfile,story_id:values.story_id || '',
       requirement:[notes,values.desc || ''].filter(Boolean).join('\n\n'),acceptance:values.acceptance || '',
       task_week:values.estStarted || state.week,inherit_skills:true,selected:[],resources:[],cases:[],routes:''};
     const result=await post('save',body);
@@ -1086,6 +1101,17 @@ let wizardVersion = 0;
 /* Node select value → bound local profile id (empty when that execution is not bound yet), kept
    current by the open wizard so the dispatcher can open the new-task form for the right project. */
 let wizardNodeProfile = {};
+/* Remote products / executions as read from ZenTao by the open wizard, plus the node names it
+   offered, so the dispatcher can describe an unbound node when the task is created upstream. */
+let wizardRemoteProducts = [];
+let wizardNodeNames = {};
+function remoteWizardProduct() {
+  const id=$('#dialog-body [name=wizard_product]')?.value || '';
+  return wizardRemoteProducts.find(p=>(p.profile_id||p.id)===String(id)) || null;
+}
+function nodeSelectName(value) {
+  return wizardNodeNames[value] || $('#dialog-body [name=wizard_node] option[value="'+CSS.escape(value)+'"]')?.textContent || value;
+}
 function taskWizard(profileId='') {
   const seed=projectById(profileId);
   const productProfile=seed ? (seed.parent_id ? projectById(seed.parent_id) : seed) : null;
@@ -1139,6 +1165,7 @@ function taskWizard(profileId='') {
     const pick=items.some(([id])=>id===selected)?selected:'';
     nodeSelect.innerHTML=`<option value="">选择项目 / 执行…</option>`+items.map(([id,text])=>`<option value="${h(id)}" ${id===pick?'selected':''}>${h(text)}</option>`).join('');
     nodeSelect.value=pick;
+    wizardNodeNames=Object.fromEntries(items);
     // Remember which local profile each offered node stands for (bound executions only).
     const product=remoteProduct();
     wizardNodeProfile=Object.fromEntries(items.map(([id])=>{
@@ -1190,6 +1217,7 @@ function taskWizard(profileId='') {
       const result=await post('zentao-wizard-tree',{});
       if (!document.contains(body)) return;
       remoteProducts=(result.products||[]).filter(p=>p.id);
+      wizardRemoteProducts=remoteProducts;
       const hint=body.querySelector('#wizard-tree-hint');
       if (hint) hint.textContent=(result.warnings||[]).join('；');
       const current=productSelect.value;
@@ -1229,16 +1257,19 @@ async function importExisting(remoteId, node, el) {
 /* New task: a ZenTao-style form. Same fields work for both targets —
    "仅本机创建" saves a local task, "在禅道创建" posts to ZenTao then imports it. */
 const ZENTAO_TYPES = {devel:'开发',test:'测试',design:'设计',study:'研究',discuss:'讨论',affair:'事务',misc:'管理',story:'需求',install:'实施'};
-async function newTaskDialog(profileId, storyId='') {
+async function newTaskDialog(profileId, storyId='', remote=null) {
   const p=projectById(profileId);
   const stories=p?.stories || [];
   const story=stories.find(s=>s.id===storyId);
-  const zt=p?.zentao_id;
+  // ZenTao target: the bound sub project's id, or — for a node the wizard offered straight from
+  // ZenTao — the remote execution id. Both post to the same create form; the latter also mirrors
+  // the product / execution into the local tree once the task exists upstream.
+  const zt=p?.zentao_id || remote?.id || '';
   const canZentao=Boolean(zt && state.connections.zentao_ready);
   const today=state.today || '';
   const defaultStart=today, defaultEnd=shiftDay(today,7);
   const storyChoices={'':'不关联',...choiceMap(stories,s=>s.title)};
-  pop('新建任务' + (p?` · ${projectLabel(p)}`:''),
+  pop('新建任务' + (p?` · ${projectLabel(p)}`:remote?` · ${remote.name}（禅道 #${remote.id}）`:''),
     `<div class="grid">${input('name','任务名称',story?.title || '','本周要完成什么？','maxlength="500"')}
       ${select('type','任务类型',ZENTAO_TYPES,'devel')}</div>
     <div class="grid">${select('pri','优先级',{1:'1 · 最高',2:'2 · 较高',3:'3 · 普通',4:'4 · 较低'},3)}
@@ -1249,12 +1280,13 @@ async function newTaskDialog(profileId, storyId='') {
       ${input('deadline','截止日期',defaultEnd,'','type="date"')}
       ${canZentao?input('assignedTo','指派给',state.connections.zentao_account || '','留空则指派给自己','maxlength="100"'):''}</div>
     ${canZentao?'':'<p class="hint">该子项目未绑定禅道项目或禅道尚未连接，只能在本机创建任务。绑定后即可直接在禅道创建。</p>'}
+    ${remote?'<p class="hint">禅道创建后自动归入「'+h(remote.product_name)+'」下的「'+h(remote.name)+'」，本机目录可稍后补充。</p>':''}
     ${area('desc','任务描述',story?.requirement || '','目标、范围和注意事项',5,20000)}
     ${area('acceptance','验收条件',story?.acceptance || '','怎样算完成',3,8000)}
     <p class="hint">本机创建：工时、开始日期会记入任务，截止日期写入任务说明。禅道创建：所有字段按禅道任务提交，创建后自动导入本周清单。</p>`,
     button('close','取消')+
-    button('task-create','仅本机创建','check','',data(profileId||''))+
-    (canZentao?button('zentao-create','在禅道创建','external','primary',`${data(zt)} disabled`):''),'task-create',true);
+    button('task-create','仅本机创建','check','',`${data(profileId||'')}${remote?` data-remote-id="${h(remote.id)}" data-remote-name="${h(remote.name)}" data-product-id="${h(remote.product_id)}" data-product-name="${h(remote.product_name)}"`:''}`)+
+    (canZentao?button('zentao-create','在禅道创建','external','primary',`${data(zt)} disabled${remote?` data-remote-id="${h(remote.id)}" data-remote-name="${h(remote.name)}" data-product-id="${h(remote.product_id)}" data-product-name="${h(remote.product_name)}"`:''}`):''),'task-create',true);
   $('[name=name]')?.focus();
   if (canZentao) {
     const sel=$('#dialog-body [name=module]');

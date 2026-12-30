@@ -119,11 +119,18 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01'),
                                dict(task, id=21, status='closed'),
-                               dict(task, id=22, status='pause', name='已暂停的任务')], pager={'pageTotal': 1})
+                               dict(task, id=22, status='pause', name='已暂停的任务'),
+                               *getattr(self.server, 'extra_tasks', [])], pager={'pageTotal': 1})
         elif self.path == '/task-view-18.json':
             data = dict(task=dict(task, linkedBug='77', executionID=831), project=dict(id=1, name='项目'),
                         product=dict(id=3, name='智算平台'), execution=dict(id=831, name='智算一体化 2.3'),
                         story=dict(title='需求标题', spec='<p>需求正文</p>', verify='<p>通过条件</p>'))
+        elif self.path == '/task-recordEstimate-62720.json':
+            data = dict(objectType='task', objectID=62720, efforts=[])
+        elif self.path == '/task-view-62720.json':
+            # The task the wizard fixture creates: the template row, scoped to execution 831.
+            data = dict(task=dict(task, id=62720, executionID=831), project=dict(id=1, name='项目'),
+                        product=dict(id=3, name='智算平台'), execution=dict(id=831, name='智算一体化 2.3'))
         elif self.path == '/task-recordEstimate-18.json':
             data = dict(objectType='task', objectID=18, efforts=[
                 dict(id=81, account='alice', date=now().date().isoformat(), consumed='2', left='3', work='核对设计')
@@ -1060,7 +1067,7 @@ class WorkspaceTests(unittest.TestCase):
             self.reopen_gate()
             form = self.call('zentao-form', project='831')
             self.assertEqual(form['modules']['4135'], '/统一监控')
-            with self.assertRaisesRegex(ValueError, '请先为子项目绑定禅道项目'):
+            with self.assertRaisesRegex(ValueError, '请先选择禅道项目 / 执行'):
                 self.call('zentao-create', project='', name='x')
             with self.assertRaisesRegex(ValueError, '请填写任务名称'):
                 self.call('zentao-create', project='831', name='')
@@ -1072,6 +1079,45 @@ class WorkspaceTests(unittest.TestCase):
                              ('新建的禅道任务', 'devel', '2', '4135', '8'))
             self.assertEqual(sent['assignedTo[]'], 'alice')
 
+    def test_create_task_for_unbound_node_binds_product_and_node(self):
+        """Picking a product / execution the account may see in ZenTao but has not bound locally is
+        enough to create a task: the product and node are mirrored into the local tree by remote ID
+        (no duplicates on a second run), the imported task is bound to the node, and nothing requires
+        a repository — the task starts without a checkout. Nothing is written to ZenTao."""
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
+            fixture.posts, fixture.created = [], []
+            fixture.title = '上游标题'
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            self.configure(zentao=address)
+            (self.root / 'login.md').write_text(f'## 登录地址\n{address}\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
+            result = self.call('zentao-create', project='831', name='未绑定节点上的任务', type='devel', pri=3,
+                               product='9', product_name='旧产品', execution_name='新迭代')
+            self.assertEqual(result['id'], '62720')
+            self.assertTrue(result['binding']['created'])
+            local = self.ws.read()
+            product = next(p for p in local['profiles'].values() if p.get('product_id') == '9')
+            node = next(p for p in local['profiles'].values() if p.get('zentao_id') == '831')
+            self.assertEqual((node['parent_id'], node['project'], node['repositories']), (product['id'], '新迭代', []))
+            self.assertEqual(result['binding']['profile_id'], node['id'])
+            # The imported copy is bound to the new node and has no checkout.
+            detail = self.call('detail', key='zt-62720')['task']
+            self.assertEqual((detail['profile_id'], detail['local_path']), (node['id'], ''))
+            self.assertEqual(result['binding']['linked'], ['62720'])
+            # A second task in the same node reuses the binding instead of creating a second copy.
+            again = self.call('zentao-create', project='831', name='第二个任务', product='9', product_name='旧产品', execution_name='新迭代')
+            self.assertFalse(again['binding']['created'])
+            self.assertEqual(again['binding']['profile_id'], node['id'])
+            self.assertEqual(len([p for p in self.ws.read()['profiles'].values() if p.get('zentao_id') == '831']), 1)
+            # The local-only path binds the node the same way before saving.
+            bound = self.call('node-bind', id='832', name='运维迭代', product='9', product_name='旧产品')
+            self.assertEqual(bound['created_nodes'], [bound['profile_id']])
+            self.assertEqual(self.ws.read()['profiles'][bound['profile_id']]['project'], '运维迭代')
+            with self.assertRaisesRegex(ValueError, '请先选择禅道产品与项目'):
+                self.call('node-bind', id='832', product='')
+            with self.assertRaisesRegex(ValueError, '请先选择禅道项目 / 执行'):
+                self.call('zentao-create', project='', name='x')
+
     def test_new_task_wizard_reads_accessible_products_and_project_level_tasks(self):
         """The wizard's two reads: every ZenTao product the account may see (not only the bound ones)
         with its executions and the local bindings, and the user's open tasks for one node — tasks
@@ -1080,6 +1126,10 @@ class WorkspaceTests(unittest.TestCase):
              patch.dict(os.environ, no_proxy='127.0.0.1'):
             fixture.title = '登录页开发'
             fixture.posts, fixture.created = [], []
+            # Iteration tasks carry their execution: #23 belongs to execution 832 only, although its
+            # project (1) is the same as execution 831's.
+            fixture.extra_tasks = [dict(id=23, name='运维迭代任务', assignedTo='alice', status='doing', type='devel',
+                                        projectID=1, executionID=832, deadline='2026-12-28')]
             address = 'http://127.0.0.1:' + str(fixture.server_port)
             # configure() writes a fixed site into login.md; point it at the fixture afterwards.
             self.configure(zentao=address)
@@ -1104,11 +1154,16 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual([t['id'] for t in tasks], ['20', '18', '22'])
             self.assertEqual(tasks[1]['execution_id'], '')
             self.assertEqual(self.call('zentao-my-open', product='3')['tasks'][0]['id'], '20')
-            # The sibling execution of the same project sees the same project-level tasks (they belong to the project).
-            self.assertEqual([t['id'] for t in self.call('zentao-my-open', execution='832')['tasks']], ['20', '18', '22'])
-            # A node the account cannot resolve is still filtered by execution id alone.
+            # The sibling execution of the same project sees the same project-level tasks (they belong
+            # to the project), but NOT #23, which carries execution 832: an iteration task is matched
+            # by its execution only, so two executions of one project never mix their tasks.
+            self.assertEqual([t['id'] for t in self.call('zentao-my-open', execution='832')['tasks']], ['20', '23', '18', '22'])
+            self.assertEqual([t['id'] for t in self.call('zentao-my-open', project='1')['tasks']], ['20', '18', '22'])
+            # A node the account cannot resolve still lists execution-bound tasks of that execution and
+            # falls back to the execution id alone for project-level tasks (none here).
             with patch.object(ZenTao, 'project_relation', side_effect=ZenTaoError('x')), \
                  patch.object(ZenTao, 'view', side_effect=ZenTaoError('x')):
+                self.assertEqual([t['id'] for t in self.call('zentao-my-open', execution='832')['tasks']], ['23'])
                 self.assertEqual(self.call('zentao-my-open', execution='831')['tasks'], [])
             with self.assertRaisesRegex(ValueError, '禅道项目编号无效'):
                 self.call('zentao-my-open', execution='abc')

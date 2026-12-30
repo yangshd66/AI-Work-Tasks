@@ -38,3 +38,8 @@ export type { DevRecord, WorkSummary, HourSuggestion, Report, ReportDraft } from
 export { mountSyncStatus, type SyncStatusMount } from '../features/work-index/mount'
 export { fetchWorkIndex } from '../features/work-index/api'
 export { buildWorkIndexView } from '../features/work-index/selectors'
+/* 8.0 role preview: the bottom-left role menu mounts this on #content; the shell stops rendering
+ * its own pages until the user exits the preview. */
+export { mountPreview, type PreviewMount } from '../features/preview/mount'
+export type { PreviewPending } from '../features/preview/store'
+export { isEmployeeRole } from '../features/roles'

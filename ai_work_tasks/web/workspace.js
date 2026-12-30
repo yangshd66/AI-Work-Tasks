@@ -260,6 +260,39 @@ const LOGIN_AGENTS = ['codex', 'claude', 'cursor'];
 /* 工作台 / 我的任务 / Bug 三个页面由 Vue 渲染（frontend/src/features/{dashboard,tasks,bugs}）。
    壳层只保留：挂载点、导航、CSRF token、传输函数、旧版任务编辑表单与工时区、各种弹窗。 */
 let dashboardMount = null, tasksMount = null, bugsMount = null;
+/* 8.0 角色预览：左下角角色菜单选择某个员工角色后，壳层把 #content 交给 mountPreview，并停止渲染
+   自己的页面，直到用户退出。实际绑定角色（currentRole()）不变；预览数据只在内存里。
+   previewPending 记住进入前的页面 / 路由 key / 滚动位置，退出时 navigate() 回去即可恢复。 */
+let previewMount = null;
+function unmountPreview() { if (previewMount) { try { previewMount.unmount(); } catch {} previewMount = null; } }
+async function previewEnter(role) {
+  if (!window.AIWFrontend?.mountPreview) return notice('前端资源缺失，无法打开角色预览。', true);
+  if (!previewMount) {
+    const keep = { page, key: currentRouteKey(), scroll: $('#content')?.scrollTop || 0 };
+    unmountFeaturePages(); unmountProjects(); unmountChat();
+    $('#content').innerHTML = '<div id="preview-vue" class="preview-host"></div>';
+    previewMount = window.AIWFrontend.mountPreview($('#preview-vue'), icons);
+    previewMount.enter(role, keep);
+  } else previewMount.switchTo(role);
+  // The URL keeps the real page; the preview is an overlay on the workbench, not a route of its own.
+  syncShellSnapshot();
+}
+async function previewExit() {
+  const back = previewMount ? previewMount.exit() : null;
+  unmountPreview();
+  if (back) { await navigate(back.page || 'home', back.key || ''); const c = $('#content'); if (c && back.scroll) c.scrollTop = back.scroll; }
+  else await navigate(page);
+}
+function previewIsOn() { return !!previewMount; }
+document.addEventListener('aiw:preview', event => {
+  const d = event.detail || {};
+  if (d.exit) return void previewExit();
+  if (d.reset) { previewMount?.reset(); return; }
+  if (d.role && window.AIWFrontend?.isEmployeeRole?.(d.role)) {
+    if (previewIsOn()) { previewMount.switchTo(d.role); syncShellSnapshot(); }
+    else if (leave()) void previewEnter(d.role);
+  }
+});
 /* 任务页筛选状态由 Vue store 持有；壳层只记住「进入任务页时要打开哪个任务 / 哪个分类与周」。 */
 let tasksPendingKey = '', dashboardPendingScope = '', dashboardPendingWeek = '';
 function unmountDashboard() { if (dashboardMount) { try { dashboardMount.unmount(); } catch {} dashboardMount = null; } }
@@ -1128,6 +1161,8 @@ async function onRouteChanged(target) {
   await navigate(target.page, target.key);
 }
 async function navigate(next, key='', creating=false) {
+  // 8.0 角色预览期间壳层不切换页面：侧栏按钮由 Vue 布局直接驱动预览 store（见 dispatch 'nav'）。
+  if (previewIsOn() && !creating) { appMount?.setPage(next, key); return; }
   clearTimeout(searchTimer);
   generation++;
   const previous = page;
@@ -4324,7 +4359,10 @@ async function dispatch(b) {
   switch (action) {
     case 'choose-role': await chooseRole(selectedRole); break;
     case 'setup-save': await saveSetup(b); break;
-    case 'nav': if (leave()) await navigate(id, b.dataset.section || ''); break;
+    case 'nav':
+      // During the role preview the nav buttons drive the previewed role's pages, not the real workbench.
+      if (previewIsOn() && id !== 'settings') { previewMount.open(id); appMount?.setPage(id); break; }
+      if (leave()) await navigate(id, b.dataset.section || ''); break;
     case 'chat-new': await openChatForNew(); break;
     case 'chat-context-save': {
       const value = formData($('#dialog-body'));

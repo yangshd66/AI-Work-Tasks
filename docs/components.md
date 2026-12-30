@@ -97,6 +97,12 @@ menuItem('account-delete', '删除', 'trash', 'danger', data(a.id))
 
 状态栏、账号卡、悬停卡共用一个 `.meter`（`workspace.css`），由 `meterHTML(pct)` 生成，按用量自动取色：<60% 主色、60–85% 警告色、≥85% 危险色。这是项目自己的 CSS 组件，不属于第三方库，但同样在 `components.css` 之外维护。
 
+## 角色菜单与预览条（8.0）
+
+左下角「研发 · 角色已锁定」按钮（`button.who`）弹出的是 `.role-menu`，不是 `sl-dropdown`：它是 Vue `MainLayout.vue` 的一部分，用 `role="menu"` / `role="menuitem"` + `aria-expanded` 手写，原因是折叠态需要固定定位到侧栏图标下方（`left:60px; width:260px`），且菜单项要标注「当前绑定」并触发 `aiw:preview` 事件而不是 `data-action`。新写需要折叠态定位的侧栏弹层时沿用这个模式；页面内的下拉仍优先 `sl-dropdown`。
+
+预览期间的 `.preview-strip`（顶部条）、`.pm-row`（工作台 / 列表行按钮）、`.tag.<stage>`（需求阶段色：`draft / review / handoff / ui / dev / qa / acceptance / release / done`）、`.req-*`（需求详情 / 编辑）、`.ai-panel`（AI 助手）都是项目自己的类，统一定义在 `workspace.css` 末尾「8.0 · 多角色工作台」区块。它们只用现有令牌（`--surface`、`--text`、`--line`、`--accent` 等），不引入新变量；深浅色与五套配色下自动跟随，不需要额外覆盖。
+
 ## 升级流程
 
 1. **Shoelace**：从 npm 下载新版本的 tarball（`npm pack @shoelace-style/shoelace@<ver>` 或从 jsDelivr 拉 `.tgz`），用其中的 `package/cdn/{components,chunks,themes,shoelace-autoloader.js}` 覆盖 `web/vendor/shoelace/` 对应目录。`assets/icons/` 只保留内置组件实际用到的图标（见上）。升级后**务必**在浏览器里确认 `window.customElements.get('sl-dropdown')` 为函数且控制台无报错。

@@ -1,0 +1,203 @@
+"""Requirement workflow rules — the server-side mirror of ``frontend/src/features/requirements/domain.ts``.
+
+A requirement (需求) is the product manager's artefact. It moves through its own stages
+independently of the child tasks it is split into; finishing one design / dev / test task never
+completes the requirement. Every transition is recorded with who did it, when, from → to, a note
+and an optional deliverable.
+
+Pure functions only: no I/O, no ZenTao, no clock (callers pass ``time``). The same stage names,
+transition table and task rules as the front end live here so the server can validate what the
+browser sends and the front end can be tested against the same expectations.
+"""
+from __future__ import annotations
+
+STAGES = ('draft', 'review', 'handoff', 'ui', 'dev', 'qa', 'acceptance', 'release', 'done')
+LABELS = dict(zip(STAGES, ('草稿', '待评审', '待交接', 'UI 设计', '研发中', '测试中', '待验收', '待发布', '已发布')))
+#: Which role owns each stage (the one that moves the requirement forward from it).
+OWNER = {'draft': 'product', 'review': 'product', 'handoff': 'product', 'ui': 'ui', 'dev': 'dev', 'qa': 'qa',
+         'acceptance': 'product', 'release': 'product', 'done': 'product'}
+AFTER_HANDOFF = frozenset(('ui', 'dev', 'qa', 'acceptance', 'release', 'done'))
+TASK_KINDS = ('ui', 'frontend', 'backend', 'test')
+TASK_STATUSES = ('pending', 'doing', 'done', 'rejected', 'reopened')
+#: Stages whose forward transition insists these task kinds are all ``done``.
+STAGE_TASKS = {'ui': ('ui',), 'dev': ('frontend', 'backend'), 'qa': ('test',)}
+DOC_SECTIONS = ('background', 'goal', 'scenarios', 'features', 'pages', 'rules', 'exceptions', 'acceptance', 'attachments')
+MAX_LOGS = 300
+
+
+class Rejected(ValueError):
+    """A transition the rules do not allow; the message is shown to the user as-is."""
+
+
+def new_document():
+    return {key: '' for key in DOC_SECTIONS}
+
+
+def transitions_for(stage, role, needs_ui=True):
+    """``[{action, to, needs_note, kind}]`` a role may pick from ``stage``; ``kind`` is
+    forward / reject / skip. Rejections need a note."""
+    if stage not in STAGES:
+        return []
+    forward = lambda action, to, kind='forward': {'action': action, 'to': to, 'needs_note': False, 'kind': kind}
+    reject = lambda action, to: {'action': action, 'to': to, 'needs_note': True, 'kind': 'reject'}
+    table = {
+        'draft': {'product': [forward('提交评审', 'review')]},
+        'review': {'product': [forward('评审通过，进入交接', 'handoff')]},
+        'handoff': {'product': [forward('无需设计，直接进入研发', 'dev', 'skip')] if not needs_ui
+                                 else [forward('交接 UI 设计', 'ui')]},
+        'ui': {'ui': [forward('提交设计', 'dev')],
+               'product': [reject('退回需求补充', 'handoff')]},
+        'dev': {'dev': [forward('提交测试', 'qa')],
+                'product': [reject('退回研发', 'dev')]},
+        'qa': {'qa': [forward('测试通过', 'acceptance'), reject('退回研发', 'dev')]},
+        'acceptance': {'product': [forward('验收通过', 'release'), reject('退回 UI', 'ui'),
+                                   reject('退回研发', 'dev'), reject('退回测试', 'qa')]},
+        'release': {'product': [forward('确认已发布', 'done')]},
+        'done': {},
+    }
+    return table[stage].get(role, [])
+
+
+def missing_for_submit(requirement, level):
+    """Basics (and, for handoff, the document) that must be filled before ``review`` / ``handoff``."""
+    missing = []
+    if not (requirement.get('title') or '').strip():
+        missing.append('需求名称')
+    if not requirement.get('product_id'):
+        missing.append('所属产品')
+    if not (requirement.get('owner') or '').strip():
+        missing.append('负责人')
+    if level == 'handoff':
+        doc = requirement.get('doc') or {}
+        labels = dict(zip(DOC_SECTIONS, ('需求背景', '业务目标', '用户场景', '功能说明', '页面及交互说明', '业务规则', '异常场景', '验收条件', '附件及关联文档')))
+        for key in DOC_SECTIONS:
+            if key == 'attachments':
+                continue
+            if not (doc.get(key) or '').strip():
+                missing.append(labels[key])
+        if requirement.get('needs_ui', True) and not (doc.get('attachments') or '').strip():
+            missing.append('附件及关联文档（Figma 链接）')
+    return missing
+
+
+def apply_transition(requirement, tasks, option, *, role, actor, time, note='', deliverable=''):
+    """Validate and apply ``option``; returns ``(requirement, tasks)`` as new objects (no mutation)."""
+    stage = requirement['stage']
+    allowed = {o['to']: o for o in transitions_for(stage, role, requirement.get('needs_ui', True))}
+    target = option.get('to')
+    if target not in allowed:
+        raise Rejected('当前阶段不允许该操作，或当前角色无权执行。')
+    rule = allowed[target]
+    if rule['needs_note'] and not (note or '').strip():
+        raise Rejected('请写明退回原因或待补充内容。')
+    if role == 'product' and target in ('review', 'handoff') and stage in ('draft', 'review'):
+        level = 'review' if target == 'review' else 'handoff'
+        missing = missing_for_submit(requirement, level)
+        if missing:
+            raise Rejected('还不能提交：缺少 ' + '、'.join(missing) + '。')
+    # Forward out of ui / dev / qa insists the matching child tasks are done (if any were split).
+    if rule['kind'] != 'reject' and stage in STAGE_TASKS:
+        kinds = STAGE_TASKS[stage]
+        mandatory = [t for t in tasks if t.get('kind') in kinds]
+        open_ = [t for t in mandatory if t.get('status') != 'done']
+        if mandatory and open_:
+            names = '、'.join(sorted({'UI 设计' if t['kind'] == 'ui' else '测试' if t['kind'] == 'test' else '研发'
+                                     for t in open_}))
+            raise Rejected(f'{names}任务尚未完成，不能进入下一步。')
+    # QA may not pass with an open Bug (the caller passes ``open_bugs`` through ``option``).
+    if rule['kind'] != 'reject' and stage == 'qa' and option.get('open_bugs'):
+        raise Rejected('存在未解决 Bug，不能判定测试通过。')
+    logs = [{'time': time, 'role': role, 'actor': actor, 'from': stage, 'to': target, 'note': note,
+             'deliverable': deliverable}] + list(requirement.get('logs') or [])
+    next_tasks = [dict(t) for t in tasks]
+    if target in ('ui', 'dev', 'qa') and rule['kind'] == 'reject':
+        # Going back reopens the matching child tasks so the fix / regression is tracked there.
+        kinds = {'ui': ('ui',), 'dev': ('frontend', 'backend'), 'qa': ('test',)}[target]
+        for task in next_tasks:
+            if task.get('kind') in kinds and task.get('status') == 'done':
+                task['status'] = 'reopened'
+            if target == 'dev' and task.get('kind') == 'test' and task.get('status') != 'pending':
+                task['status'] = 'reopened'
+    if target == 'acceptance':
+        for task in next_tasks:
+            if task.get('kind') == 'test':
+                task['status'] = 'done'
+    if target == 'done':
+        for task in next_tasks:
+            task['status'] = 'done'
+    updated = dict(requirement, stage=target, rejected=rule['kind'] == 'reject', logs=logs[:MAX_LOGS], updated_at=time)
+    return updated, next_tasks
+
+
+def edit_after_handoff(requirement, document, *, by, time):
+    """Document edited after handoff: bump the version, keep the previous one as a revision and
+    log a「请下游重新确认」entry. Draft / review edits do not version."""
+    stage = requirement['stage']
+    doc = requirement.get('doc') or {}
+    changed = any((document.get(k) or '') != (doc.get(k) or '') for k in DOC_SECTIONS)
+    if not changed:
+        return requirement
+    if stage not in AFTER_HANDOFF:
+        return dict(requirement, doc=dict(document), updated_at=time)
+    version = int(requirement.get('version') or 1) + 1
+    previous = int(requirement.get('version') or 1)
+    revision = {'version': previous, 'time': requirement.get('updated_at') or time, 'by': by,
+                'summary': f'交接后修改（v{previous} → v{version}）', 'doc': dict(doc)}
+    logs = [{'time': time, 'role': 'product', 'actor': by, 'from': stage, 'to': stage,
+             'note': f'需求内容更新为 v{version}，请下游重新确认', 'deliverable': ''}] + list(requirement.get('logs') or [])
+    return dict(requirement, doc=dict(document), version=version, updated_at=time,
+                revisions=[revision] + list(requirement.get('revisions') or []), logs=logs[:MAX_LOGS])
+
+
+def bucket_of(requirement, today):
+    """The dashboard bucket a requirement falls into ('' when none)."""
+    if requirement.get('archived'):
+        return ''
+    if requirement.get('rejected'):
+        return 'rejected'
+    stage = requirement['stage']
+    if stage == 'draft':
+        return 'incomplete'
+    if stage == 'review':
+        return 'review'
+    if stage == 'handoff':
+        return 'handoff'
+    if stage == 'acceptance':
+        return 'acceptance'
+    if (requirement.get('due') or '') and requirement['due'] <= today and stage != 'done':
+        return 'due'
+    return ''
+
+
+def next_code(existing, prefix='REQ'):
+    """``REQ-004`` after the highest existing number."""
+    highest = 0
+    for item in existing:
+        digits = ''.join(ch for ch in str(item.get('code') or '') if ch.isdigit())
+        highest = max(highest, int(digits) if digits else 0)
+    return f'{prefix}-{highest + 1:03d}'
+
+
+def validate_split(tasks, needs_ui):
+    """Normalise the split rows sent by the browser: known kind, non-empty title, owner, numbers."""
+    rows = []
+    for raw in tasks:
+        if not isinstance(raw, dict) or raw.get('kind') not in TASK_KINDS:
+            raise Rejected('任务类型无效。')
+        kind = raw['kind']
+        if kind == 'ui' and not needs_ui:
+            continue
+        title = str(raw.get('title') or '').strip()
+        owner = str(raw.get('owner') or '').strip()
+        if not title or not owner:
+            raise Rejected('每个任务都需要名称和负责人。')
+        try:
+            estimate = max(0, min(1000, int(raw.get('estimate') or 0)))
+        except (TypeError, ValueError):
+            raise Rejected('预估工时需要是数字。')
+        depends = [d for d in (raw.get('dependsOn') or raw.get('depends_on') or []) if isinstance(d, str)]
+        rows.append({'id': str(raw.get('id') or ''), 'kind': kind, 'title': title[:200], 'note': str(raw.get('note') or '')[:2000],
+                     'owner': owner[:100], 'estimate': estimate, 'start': str(raw.get('start') or '')[:10],
+                     'end': str(raw.get('end') or '')[:10], 'depends_on': depends, 'acceptance': str(raw.get('acceptance') or '')[:2000],
+                     'status': 'pending', 'deliverables': []})
+    return rows
