@@ -225,38 +225,63 @@ def side_repos(project, side):
     return [project] if project.get('local_path') or project.get('gitlab') else []
 
 
-def backend_repos(project, parent):
-    """Backend repositories a task on ``project`` may pick, in order.
+def _own_rows(project, side):
+    """Raw rows a project registered for ``side`` itself, not filtered for usability.
 
-    A main project lists its own. A sub project lists the main project's repositories first — each
-    overridden with the branch the sub project chose for it — followed by repositories the sub project
-    registered itself (services only it ships). Placeholder rows (no checkout or link) are skipped, so
-    ``repo_index`` counts usable repositories only, exactly like ``side_repos`` always did.
+    Repository blocks come first; the older shapes (``backend.repos[]`` for the backend side) are read
+    only when the project has no blocks for that side yet. Sub projects use these rows to pick a
+    branch per inherited repository and to register repositories only they ship.
+    """
+    blocks = [r for r in repositories_of(project) if r.get('side') == side]
+    if blocks:
+        return blocks
+    if side == 'backend':
+        return [r for r in (project.get('backend') or {}).get('repos', []) if isinstance(r, dict)]
+    # The flat frontend checkout is the older shape of a main project, never a sub project override.
+    return [project] if not project.get('parent_id') and (project.get('local_path') or project.get('gitlab')) else []
+
+
+def chained_repos(project, parent, side):
+    """Repositories of ``side`` a task on ``project`` may pick, in order.
+
+    A main project lists its own. A sub project without rows of its own inherits the product's
+    repositories as they are. A sub project that did register rows lists the product's repositories
+    first — each overridden with the branch the sub project chose for it — followed by repositories
+    the sub project registered itself (services only it ships). Placeholder rows (no checkout or
+    link) are skipped, so ``repo_index`` counts usable repositories only, for both sides alike.
 
     Repository blocks are matched by GitLab path, then by position, so a sub project keeps pointing at
-    the same repository when the main project reorders its blocks.
+    the same repository when the product reorders its blocks.
     """
-    own_blocks = [r for r in repositories_of(project) if r.get('side') == 'backend']
+    own_blocks = [r for r in repositories_of(project) if r.get('side') == side]
     if not project.get('parent_id'):
-        return own_blocks or side_repos(project, 'backend')
-    parent_rows = [r for r in repositories_of(parent) if r.get('side') == 'backend'] or \
-        side_repos(dict(backend=parent.get('backend')), 'backend')
-    # A sub project's own rows: repository blocks when it has them, else the older ``backend.repos``
-    # list, which only carries a branch per inherited row (plus optional repositories of its own).
-    own = own_blocks or [r for r in (project.get('backend') or {}).get('repos', []) if isinstance(r, dict)]
-    # Match a sub project's row to a main-project row by GitLab path when both carry one; otherwise
-    # fall back to position, which is how rows written before repository blocks were paired.
-    by_path = {r.get('path'): r for r in own if r.get('path')}
+        return own_blocks or side_repos(project, side)
+    parent_rows = [r for r in repositories_of(parent) if r.get('side') == side] or \
+        side_repos(dict(backend=parent.get('backend'), local_path=parent.get('local_path'),
+                        gitlab=parent.get('gitlab')), side)
+    own = _own_rows(project, side)
+    if not own:
+        return list(parent_rows)
+    # A row of the sub project that names one of the product's repositories (same GitLab path, else
+    # same position — how rows written before repository blocks were paired) only picks its branch.
+    by_path = {r.get('path'): r for r in own if isinstance(r, dict) and r.get('path')}
+    inherited_keys = {str(r.get('path') or r.get('gitlab') or r.get('url') or r.get('local_path') or '') for r in parent_rows}
     rows = []
     for i, base in enumerate(parent_rows):
         chosen = by_path.get(base.get('path')) if base.get('path') else None
         if chosen is None:
             chosen = own[i] if i < len(own) and isinstance(own[i], dict) else {}
         rows.append(dict(base, branch=chosen.get('branch') or base.get('branch', '')))
-    # Rows past the parent's count are the sub project's own repositories.
-    used = {id(r) for r in own if isinstance(r, dict) and r.get('path') and r.get('path') in {b.get('path') for b in parent_rows}}
-    rows.extend(r for i, r in enumerate(own) if isinstance(r, dict) and id(r) not in used and i >= len(parent_rows))
+    # Usable rows that are none of the product's repositories are the sub project's own (services
+    # only it ships); branch-only rows are not repositories and are skipped.
+    rows.extend(r for r in own if isinstance(r, dict) and (r.get('local_path') or r.get('gitlab') or r.get('url'))
+                and str(r.get('path') or r.get('gitlab') or r.get('url') or r.get('local_path') or '') not in inherited_keys)
     return rows
+
+
+def backend_repos(project, parent):
+    """Backend repositories a task on ``project`` may pick (``chained_repos`` for the backend side)."""
+    return chained_repos(project, parent, 'backend')
 
 def resolve(local, task):
     work = task.get('workspace', {})
@@ -271,16 +296,21 @@ def resolve(local, task):
     overrides = {k: work[k] for k in values if work.get(k)}
     sides = sides_of(project, local)
     side = work.get('side') if work.get('side') in sides else (sides[0] if sides else 'frontend')
-    repo_index = work.get('repo_index', 0)
+    try:
+        repo_index = int(work.get('repo_index', 0) or 0)
+    except (TypeError, ValueError):
+        repo_index = 0
     # Stack / conventions of the backend side come from the project, else its parent, else defaults.
     # A sub project's ``backend`` only carries branches (and its own repositories), so each shared
     # key has to fall back to the main project on its own — the block itself is never empty.
     backend = {k: (project.get('backend') or {}).get(k) or (parent.get('backend') or {}).get(k) or ''
                for k in BACKEND}
-    repos = backend_repos(project, parent) if side == 'backend' else []
+    repos = chained_repos(project, parent, side)
+    # Both sides pick the repository by ``repo_index`` into the same product → sub project → task chain;
+    # an index out of range falls back to the first row (the save path clamps it anyway).
+    repo = repos[repo_index:repo_index + 1] or repos[:1] or [{}]
+    repo = repo[0] if isinstance(repo[0], dict) else {}
     if side == 'backend':
-        repo = repos[repo_index:repo_index + 1] or [{}]
-        repo = repo[0] if isinstance(repo[0], dict) else {}
         # Backend never falls back to the frontend checkout: an unset repo stays empty on purpose.
         # Branches are chosen per sub project (per repository) / task; stale branches on main-project rows are ignored.
         # The repository name is exposed as ``repo_name``: ``name`` is the task's own name and must not be touched.
@@ -295,18 +325,16 @@ def resolve(local, task):
         for key in BACKEND:
             values[key] = backend.get(key) or (defaults.get('backend') or {}).get(key) or defaults.get(key) or ''
     else:
-        # Frontend reads the first frontend block; a block's note is the side's 开发约定. A block that
-        # carries neither a checkout nor a link (legacy data migrated before the folder was set) falls
-        # back to the flat fields, which the dialog still keeps in step.
-        blocks = [r for r in repositories_of(project) if r.get('side') == 'frontend']
-        usable = blocks[0] if blocks and (blocks[0].get('local_path') or blocks[0].get('url')) else {}
-        if usable:
-            values['local_path'] = usable.get('local_path') or ''
-            values['gitlab'] = usable.get('url') or ''
-            if usable.get('note'):
-                values['rules'] = usable['note']
-        if blocks:
-            values['repo_name'] = blocks[0].get('name') or ''
+        # Frontend reads the block ``repo_index`` points at — the same chain the picker offers (product
+        # blocks, the sub project's branch per block, repositories only the sub project ships). A main
+        # project without blocks gets its flat checkout as the first row. A block's note is the side's
+        # 开发约定. The branch falls back to what the sub project / personal defaults chose, as before.
+        values['local_path'] = repo.get('local_path') or ''
+        values['gitlab'] = repo.get('url') or repo.get('gitlab') or ''
+        values['repo_name'] = repo.get('name') or ''
+        values['branch'] = repo.get('branch') or values['branch'] or ''
+        if repo.get('note'):
+            values['rules'] = repo['note']
     # Company-wide stacks: when nothing was configured anywhere, state the standard one instead of
     # leaving the AI prompt without a stack.
     values['stack'] = values['stack'] or DEFAULT_STACKS[side]
@@ -321,8 +349,7 @@ def resolve(local, task):
     values.update(overrides)
     values.update(profile_id=project.get('id', ''), story_id=story.get('id', ''),
                   story=story.get('title') or task.get('story', ''), overrides=overrides,
-                  side=side, sides=sides, repo_index=repo_index,
-                  repos=repos if side == 'backend' else side_repos(project, side),
+                  side=side, sides=sides, repo_index=repo_index, repos=repos,
                   repositories=repositories_of(project), project_values=project_values)
     if project and str(task['id']).startswith('local-'):
         values['project'] = project['project']

@@ -21,6 +21,7 @@ from ai_work_tasks.runtime import TZ, now
 from ai_work_tasks.workbench.workspace import Workspace, commit_step
 from ai_work_tasks.tasks.work_task_evidence import git
 from ai_work_tasks.integrations.workspace_ai import Runs
+from ai_work_tasks.integrations.zentao_tasks import ZenTao, ZenTaoError
 from ai_work_tasks.core.workspace_labels import LABEL_RULES
 
 # Captured before any test patches it: setUp() neutralises the Gatekeeper probe for the whole
@@ -131,6 +132,11 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
         elif self.path == '/project-view-1.json':
             data = dict(project=dict(id=1, name='研发项目'),
                         products={'3': dict(id=3, name='智算平台'), '9': dict(id=9, name='旧产品')})
+        elif self.path == '/execution-view-831.json':
+            # ZenTao 15+: an execution belongs to a project (tasks opened on the project carry only that id).
+            data = dict(execution=dict(id=831, name='智算一体化 2.3', project=1, product='3'))
+        elif self.path == '/execution-view-832.json':
+            data = dict(execution=dict(id=832, name='运维迭代', project=1, product='3'))
         elif self.path == '/product-all.json':
             data = dict(products={'3': dict(id=3, name='智算平台', status='normal'),
                                   '9': dict(id=9, name='<b>旧产品</b>', status='closed')})
@@ -823,6 +829,61 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual((trimmed['sides'], trimmed.get('backend')), (['frontend'], {}))
         self.assertEqual((trimmed['local_path'], trimmed['gitlab']), ('/tmp/web', 'http://git.example.test/a/web'))
 
+    def test_frontend_repository_index_follows_product_sub_project_and_task(self):
+        """A product with several frontend repositories: the task's ``repo_index`` picks the checkout on
+        every consumer (task form, saved task, reopened task, summary for the session page), and a sub
+        project without rows of its own inherits the product's repositories untouched."""
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            product = self.call('profile-save', project='多仓产品', sides=['frontend'], stack='Vue',
+                                repositories=[
+                                    dict(name='主站', side='frontend', path='aui/portal', local_path='/tmp/portal',
+                                         url='http://git.example.test/aui/portal', note='主站约定'),
+                                    dict(name='大屏', side='frontend', path='aui/screen', local_path='/tmp/screen',
+                                         url='http://git.example.test/aui/screen', note='大屏约定'),
+                                    dict(name='占位', side='frontend')])['id']
+            # The sub project posts no repositories of its own: it inherits the product's list as is.
+            sub = self.call('profile-save', project='多仓 2.3', parent_id=product, zentao_id='9', branch='release/2.3')['id']
+        profiles = self.ws.read()['profiles']
+        self.assertEqual([r['name'] for r in profiles[sub]['repositories']] if profiles[sub].get('repositories') else [], [])
+        # Placeholder rows are never offered; the picker lists two frontend repositories for both.
+        rows = self.call('save', name='探针', profile_id=product)['task']['repos']
+        self.assertEqual([r['name'] for r in rows], ['主站', '大屏'])
+        # The second frontend repository is a real choice, not a silent fallback to the first one.
+        first = self.call('save', name='主站页面', profile_id=product, side='frontend', repo_index=0)['task']
+        second = self.call('save', name='大屏页面', profile_id=product, side='frontend', repo_index=1)['task']
+        self.assertEqual((first['local_path'], first['gitlab'], first['repo_name'], first['rules']),
+                         ('/tmp/portal', 'http://git.example.test/aui/portal', '主站', '主站约定'))
+        self.assertEqual((second['local_path'], second['gitlab'], second['repo_name'], second['rules'], second['repo_index']),
+                         ('/tmp/screen', 'http://git.example.test/aui/screen', '大屏', '大屏约定', 1))
+        # Reopening the saved task keeps the choice; the summary (session page, task list) resolves the same checkout.
+        reopened = self.call('detail', key=second['key'])['task']
+        self.assertEqual((reopened['local_path'], reopened['repo_index'], reopened['branch']), ('/tmp/screen', 1, ''))
+        summary = next(t for t in self.ws.state(summary=True)['tasks'] if t['key'] == second['key'])
+        self.assertEqual((summary['local_path'], summary['side'], summary['repo_index'], len(summary['repos'])),
+                         ('/tmp/screen', 'frontend', 1, 2))
+        # A task on the sub project inherits the product's repositories and takes the sub project's branch.
+        sub_task = self.call('save', name='子项目大屏', profile_id=sub, side='frontend', repo_index=1)['task']
+        self.assertEqual((sub_task['local_path'], sub_task['gitlab'], sub_task['branch'], sub_task['repo_name']),
+                         ('/tmp/screen', 'http://git.example.test/aui/screen', 'release/2.3', '大屏'))
+        # A sub project may pick a branch per inherited repository by GitLab path, and add one of its own.
+        with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
+            self.call('profile-save', **dict(profiles[sub], revision=profiles[sub]['revision'], repositories=[
+                dict(side='frontend', path='aui/portal', branch='release/2.3-portal'),
+                dict(side='frontend', path='aui/screen', branch='release/2.3-screen'),
+                dict(name='子项目专属', side='frontend', path='aui/extra', local_path='/tmp/extra')]))
+        chained = self.call('save', name='链式', profile_id=sub, side='frontend', repo_index=2)['task']
+        # The sub project's own repository carries no branch of its own, so the sub project's default branch applies.
+        self.assertEqual((chained['repo_name'], chained['local_path'], chained['branch'], len(chained['repos'])),
+                         ('子项目专属', '/tmp/extra', 'release/2.3', 3))
+        portal = self.call('save', name='链式首项', profile_id=sub, side='frontend', repo_index=0)['task']
+        self.assertEqual((portal['repo_name'], portal['branch']), ('主站', 'release/2.3-portal'))
+        # Out of range falls back to the first row and the save path clamps the stored index.
+        self.assertEqual(self.call('save', name='越界', profile_id=product, side='frontend', repo_index=9)['task']['repo_index'], 1)
+        # The AI prompt carries the chosen repository only — never the first one.
+        prompt = self.call('preview', second)['prompt']
+        self.assertIn('/tmp/screen', prompt)
+        self.assertNotIn('/tmp/portal', prompt)
+
     def test_project_changes_are_offered_to_tasks_as_old_to_new(self):
         """A sub project edit shows on its tasks as 「项目值 → 任务值」 until the user accepts or keeps."""
         with patch('ai_work_tasks.workbench.workspace.local_project', side_effect=lambda p: (Path(p), Path(p), '')):
@@ -1010,6 +1071,49 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual((sent['name'], sent['type'], sent['pri'], sent['module'], sent['estimate']),
                              ('新建的禅道任务', 'devel', '2', '4135', '8'))
             self.assertEqual(sent['assignedTo[]'], 'alice')
+
+    def test_new_task_wizard_reads_accessible_products_and_project_level_tasks(self):
+        """The wizard's two reads: every ZenTao product the account may see (not only the bound ones)
+        with its executions and the local bindings, and the user's open tasks for one node — tasks
+        opened directly on a project (``project_id`` only, no ``execution_id``) included."""
+        with serving(ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)) as fixture, \
+             patch.dict(os.environ, no_proxy='127.0.0.1'):
+            fixture.title = '登录页开发'
+            fixture.posts, fixture.created = [], []
+            address = 'http://127.0.0.1:' + str(fixture.server_port)
+            # configure() writes a fixed site into login.md; point it at the fixture afterwards.
+            self.configure(zentao=address)
+            (self.root / 'login.md').write_text(f'## 登录地址\n{address}\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
+            # One product and one node are already bound locally; product 9 and execution 832 are not.
+            product = self.call('profile-save', project='智算平台', product_id='3')['id']
+            node = self.call('profile-save', project='智算一体化 2.3', parent_id=product, zentao_id='831')['id']
+            tree = self.call('zentao-wizard-tree')
+            by_id = {p['id']: p for p in tree['products']}
+            self.assertEqual(set(by_id), {'3', '9'})
+            self.assertEqual(by_id['3']['profile_id'], product)
+            self.assertEqual([(e['id'], e['profile_id']) for e in by_id['3']['executions']], [('831', node), ('832', '')])
+            # A product the account cannot see any more stays listed with its bound nodes.
+            offline = self.call('profile-save', project='离线产品', product_id='77')['id']
+            self.call('profile-save', project='离线节点', parent_id=offline, zentao_id='770')
+            by_id = {p['id']: p for p in self.call('zentao-wizard-tree')['products']}
+            self.assertIn('77', by_id)
+            self.assertEqual([e['id'] for e in by_id['77']['executions']], ['770'])
+            # Tasks assigned to me for the bound execution, by deadline: #18 (projectID 1, no execution)
+            # is a project-level task and must be listed for node 831 as well; closed / other people's are not.
+            tasks = self.call('zentao-my-open', execution='831')['tasks']
+            self.assertEqual([t['id'] for t in tasks], ['20', '18', '22'])
+            self.assertEqual(tasks[1]['execution_id'], '')
+            self.assertEqual(self.call('zentao-my-open', product='3')['tasks'][0]['id'], '20')
+            # The sibling execution of the same project sees the same project-level tasks (they belong to the project).
+            self.assertEqual([t['id'] for t in self.call('zentao-my-open', execution='832')['tasks']], ['20', '18', '22'])
+            # A node the account cannot resolve is still filtered by execution id alone.
+            with patch.object(ZenTao, 'project_relation', side_effect=ZenTaoError('x')), \
+                 patch.object(ZenTao, 'view', side_effect=ZenTaoError('x')):
+                self.assertEqual(self.call('zentao-my-open', execution='831')['tasks'], [])
+            with self.assertRaisesRegex(ValueError, '禅道项目编号无效'):
+                self.call('zentao-my-open', execution='abc')
+            with self.assertRaisesRegex(ValueError, '禅道产品编号无效'):
+                self.call('zentao-my-open', product='abc')
 
     def test_delete_zentao_task_purges_every_local_trace(self):
         with patch('ai_work_tasks.core.workspace_connections.ZenTao') as client:

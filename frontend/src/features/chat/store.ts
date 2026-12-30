@@ -268,8 +268,10 @@ export const useChatStore = defineStore('chat', () => {
     if (!key) return
     const task = tasks.value.find(t => t.key === key)
     if (!freshDraft.task_name) freshDraft.task_name = fallbackName || String(task?.name || key)
-    const profile = task?.profile_id ? profiles.value.find(p => p.id === task.profile_id) : undefined
-    const cwd = String(profile?.local_path || task?.local_path || '')
+    // The server already resolved the checkout the task works in (side + repo_index into the product →
+    // sub project chain, or the task's own override). Never prefer the product's flat checkout: on a
+    // product with several frontend repositories that would silently open the wrong one.
+    const cwd = String(task?.local_path || '')
     if (cwd) freshDraft.cwd = cwd
   }
 

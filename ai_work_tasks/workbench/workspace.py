@@ -393,6 +393,12 @@ class Workspace:
                     name=task.get('name', ''), project_id=task.get('project_id', ''),
                     profile_id=config['profile_id'], story_id=config['story_id'], story=config['story'],
                     local_path=config.get('local_path', ''), repo_name=config.get('repo_name', ''),
+                    # Which slice of the project the task works on: the side, the repository index and
+                    # the repositories offered for that side (same chain as the task form), so the
+                    # session page can open the conversation in the checkout the user actually picked.
+                    side=config.get('side', ''), repo_index=config.get('repo_index', 0),
+                    repos=[{k: r.get(k) for k in ('name', 'local_path', 'gitlab', 'url', 'branch')}
+                           for r in config.get('repos', []) if isinstance(r, dict)],
                     project=config.get('project', task.get('project', '')), deadline=task.get('deadline', ''),
                     status=task.get('status', ''), closed_reason=task.get('closed_reason', ''),
                     stage=work.get('stage', 'dev'), labels=work.get('labels', []),
@@ -1699,7 +1705,8 @@ class Workspace:
         if not setup['ready'] and name not in SETUP_ACTIONS:
             # Nothing else works until the role is chosen and both ZenTao and GitLab are configured.
             raise FileExistsError('请先完成首次配置：选择角色，并保存禅道与 GitLab 连接。')
-        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-my-open', 'zentao-scores', 'setup-state'):
+        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-my-open', 'zentao-scores',
+                    'zentao-wizard-tree', 'setup-state'):
             if name == 'setup-state':
                 return {'setup': setup}
             return connections.action(self.root, name, body)

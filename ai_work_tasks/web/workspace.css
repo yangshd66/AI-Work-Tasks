@@ -866,6 +866,11 @@ button.metric.score { cursor:pointer; justify-content:stretch; align-content:cen
 @keyframes spin { to { transform:rotate(360deg) } }
 @keyframes pulse { 0%,100% { opacity:.55 } 50% { opacity:1 } }
 .metric.score p button.text { margin-top:4px; padding:2px 4px; min-height:24px; font-size:var(--fs-caption) }
+/* Explicit「查看指标明细」entry inside the score card: the whole card is one button, this is its
+   visible affordance so users do not have to guess that the card is clickable. */
+.metric.score .metric-more { display:inline-flex; align-items:center; gap:3px; margin-top:6px; font-size:var(--fs-caption); font-weight:600; color:var(--c1) }
+.metric.score .metric-more .icon { width:13px; height:13px; transition:transform .15s ease }
+.metric.score:hover .metric-more .icon { transform:translateX(2px) }
 .home-grid { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(0,1fr); gap:18px; align-items:stretch }
 .home-page .tile { gap:14px }
 .home-page .tile h3 { margin:0 }

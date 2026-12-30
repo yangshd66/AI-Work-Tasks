@@ -78,6 +78,28 @@ describe('effective repositories for a task', () => {
     const backendOnly: RepoProfile = { id: 'b1', project: 'API only', repositories: [{ name: 'api', side: 'backend', local_path: '/code/api' }] }
     expect(taskRepo(backendOnly, [backendOnly], 'frontend', {})).toBeNull()                     // nothing to pick on that side
   })
+  it('a product with several frontend repositories: repo_index picks that row on the frontend side, inherited by sub projects', () => {
+    const multi: RepoProfile = {
+      id: 'm1', project: 'Multi',
+      repositories: [
+        { id: 'web', name: '主站', side: 'frontend', path: 'group/web', local_path: '/code/web', branch: 'main' },
+        { id: 'screen', name: '大屏', side: 'frontend', path: 'group/screen', local_path: '/code/screen', branch: 'develop' },
+        { id: 'ph', name: '占位', side: 'frontend' },                   // placeholder: skipped, does not shift the index
+        { id: 'api', name: 'api', side: 'backend', path: 'group/api', local_path: '/code/api', branch: 'master' }
+      ]
+    }
+    const node: RepoProfile = { id: 'm2', parent_id: 'm1', project: 'Multi node' }   // no configuration of its own
+    const list = [multi, node]
+    expect(effectiveRepos(multi, list, 'frontend').map(r => r.id)).toEqual(['web', 'screen'])
+    expect(taskRepo(node, list, 'frontend')!.id).toBe('web')                        // default: first frontend row
+    expect(taskRepo(node, list, 'frontend', { repo_index: 1 })!.id).toBe('screen')   // second frontend row, never the backend one
+    expect(taskRepo(node, list, 'frontend', { repo_index: '1' })!.local_path).toBe('/code/screen')
+    expect(taskRepo(node, list, 'frontend', { repo_index: 7 })!.id).toBe('web')      // out of range → first, not another side
+    expect(taskRepo(node, list, 'backend', { repo_index: 1 })!.id).toBe('api')       // backend index out of range → first backend row, same rule
+    // Branch on the task row overrides only that row; the product blocks stay untouched.
+    expect(taskRepo(node, list, 'frontend', { repo_index: 1, branch: 'hotfix/screen' })).toMatchObject({ id: 'screen', branch: 'hotfix/screen', origin: 'task' })
+    expect(multi.repositories![1]!.branch).toBe('develop')
+  })
   it('labels a row by name, else checkout folder, else 仓库 N', () => {
     expect(repoLabel({ name: 'a' }, 2)).toBe('a')
     expect(repoLabel({ local_path: '/code/x/foo' }, 0)).toBe('foo')

@@ -349,6 +349,11 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     ]
     const { calls, win } = mountShell(call => {
       if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles, tasks: [{ key: 'zt-7', id: '7', name: '已导入的任务', status: 'doing', stage: 'dev', week: '2026-12-28', project_id: 'n1' }] })
+      // 7.3：产品 / 执行列表实时读禅道（``zentao-wizard-tree``），本地绑定只作未连接时的兜底。
+      if (call.url.endsWith('/zentao-wizard-tree')) return { products: [
+        { id: '59', name: '产品 A', profile_id: 'p1', executions: [
+          { id: '31', name: '执行 31', profile_id: 'n1' }, { id: '32', name: '执行 32', profile_id: 'n2' }, { id: '33', name: '执行 33（未绑定）', profile_id: '' }] },
+        { id: '60', name: '产品 B（未绑定）', profile_id: '', executions: [{ id: '41', name: '执行 41', profile_id: '' }] }], warnings: [] }
       if (call.url.endsWith('/zentao-my-open')) return { tasks: [{ id: '18', name: '修复登录', execution_id: '31', execution_name: '执行 31', deadline: '2027-01-05', story: '登录异常' }, { id: '7', name: '已导入的任务', execution_id: '31', execution_name: '执行 31' }] }
       if (call.url.endsWith('/sync')) return { keys: ['zt-18'], warnings: [], message: 'ok' }
       if (call.url.endsWith('/detail')) return { task: { key: 'zt-18', id: '18', name: '修复登录', revision: 'r1', stage: 'dev', labels: [], resources: [], routes: [], skills: {}, cases: [], history: [], attachments: [], profile_id: 'n1' } }
@@ -371,19 +376,55 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     const body = doc.querySelector<HTMLElement>('#dialog-body')!
     const product = body.querySelector<HTMLSelectElement>('[name=wizard_product]')!
     const node = body.querySelector<HTMLSelectElement>('[name=wizard_node]')!
-    // Step 1 / 2: only products bound to ZenTao, and only open bound executions under the chosen one.
-    expect([...product.options].map(o => o.value)).toEqual(['', 'p1'])
+    // Step 1 / 2: products come live from ZenTao (``zentao-wizard-tree``), value = the bound local
+    // profile; executions follow the product, bound or not. Nothing is preselected: a new product
+    // always starts with an empty node (no stale choice from the previous product).
+    expect([...product.options].map(o => o.value)).toEqual(['', 'p1', '60'])
+    expect(product.options[2]!.textContent).toContain('（未绑定）')
     expect(product.value).toBe('p1')
-    expect([...node.options].map(o => o.value)).toEqual(['', 'n1'])
-    // Step 3: the live list asked ZenTao for my open tasks in that execution, marks the imported one, offers the rest.
+    expect([...node.options].map(o => o.value)).toEqual(['', '31', '32', '33'])
+    expect(node.options[3]!.textContent).toContain('（未绑定）')
+    expect(node.value).toBe('')
+    expect(body.querySelector<HTMLButtonElement>('[data-action="wizard-new-form"]')!.disabled).toBe(true)
+    expect(calls.some(c => c.url.endsWith('/zentao-my-open'))).toBe(false)
+    // The user picks execution 31 → the live list asks ZenTao for my open tasks in it.
+    node.value = '31'
+    node.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    await settle()
     const listCall = calls.find(c => c.url.endsWith('/zentao-my-open'))
     expect(listCall?.body).toMatchObject({ execution: '31' })
+    expect(body.querySelector<HTMLButtonElement>('[data-action="wizard-new-form"]')!.disabled).toBe(false)
+    // Step 3: marks the imported one, offers the rest.
     const row = body.querySelector<HTMLElement>('.wizard-row[data-remote="18"]')!
     expect(row.querySelector('[data-action="wizard-import"]')).not.toBeNull()
     expect(body.querySelector('.wizard-row[data-remote="7"] .badge')?.textContent).toBe('已导入')
+    // Switching the product drops the old node, the old list and locks the button again; the new
+    // product's executions replace the options (an unbound product still lists its executions).
+    calls.length = 0
+    product.value = '60'
+    product.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    await settle()
+    expect(node.value).toBe('')
+    expect([...node.options].map(o => o.value)).toEqual(['', '41'])
+    expect(body.querySelector('.wizard-row')).toBeNull()
+    expect(body.querySelector<HTMLButtonElement>('[data-action="wizard-new-form"]')!.disabled).toBe(true)
+    expect(calls.some(c => c.url.endsWith('/zentao-my-open'))).toBe(false)
+    // Back to product A: same again, nothing stale from execution 31 is offered.
+    product.value = 'p1'
+    product.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    expect([...node.options].map(o => o.value)).toEqual(['', '31', '32', '33'])
+    expect(body.querySelector('.wizard-row')).toBeNull()
+    node.value = '31'
+    node.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    await settle()
+    expect(body.querySelector('.wizard-row[data-remote="18"]')).not.toBeNull()
     // Importing is an explicit click: the sync path imports exactly that id and the task opens.
     calls.length = 0
-    ;(row.querySelector<HTMLElement>('[data-action="wizard-import"]')!).click()
+    ;(body.querySelector<HTMLElement>('.wizard-row[data-remote="18"] [data-action="wizard-import"]')!).click()
     await settle()
     await settle()
     const sync = calls.find(c => c.url.endsWith('/workspace/sync'))
@@ -403,6 +444,7 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     ]
     const { calls, win, counters } = mountShell(call => {
       if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles })
+      if (call.url.endsWith('/zentao-wizard-tree')) return { products: [{ id: '59', name: '产品 A', profile_id: 'p1', executions: [{ id: '31', name: '执行 31', profile_id: 'n1' }] }], warnings: [] }
       if (call.url.endsWith('/zentao-my-open')) return { tasks: [] }
       if (call.url.endsWith('/zentao-form')) return { modules: { '1': '登录' } }
       if (call.url.endsWith('/zentao-create')) return { id: '99', message: '已在禅道创建任务。', keys: ['zt-99'] }
@@ -497,6 +539,58 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     expect(doc.querySelector('#effective')?.textContent).toContain('（子项目）')
     // The branch placeholder follows the chosen repository, never a name match.
     expect(doc.querySelector<HTMLElement>('#task-form [name=branch]')?.getAttribute('placeholder')).toContain('dev')
+  })
+
+  it('7.3 研发端：项目详情的任务数与列表口径一致（含子项目、按 key 去重），且不出现维护操作', async () => {
+    const profiles = [
+      { id: 'p1', project: '产品 A', parent_id: '', product_id: '59', zentao_id: '', status: 'active', stories: [{ id: 's1', title: '需求一' }], sides: ['frontend'] },
+      { id: 'n1', project: '执行 31', parent_id: 'p1', product_id: '', zentao_id: '31', status: 'active', stories: [] },
+      { id: 'n2', project: '执行 32', parent_id: 'p1', product_id: '', zentao_id: '32', status: 'active', stories: [] },
+    ]
+    // 7.3: the task set is read by ``profile_id`` (what the server stores), not by the ZenTao project id.
+    const tasks = [
+      { key: 'zt-1', id: '1', name: '直属任务', status: 'doing', stage: 'dev', week: '2026-12-28', profile_id: 'p1', story_id: 's1' },
+      { key: 'zt-2', id: '2', name: '节点任务', status: 'doing', stage: 'dev', week: '2026-12-28', profile_id: 'n1' },
+      { key: 'zt-2', id: '2', name: '节点任务', status: 'doing', stage: 'dev', week: '2026-12-28', profile_id: 'n2' },
+      { key: 'zt-3', id: '3', name: '已归档', status: 'doing', stage: 'dev', week: '2026-12-28', profile_id: 'n1', archived: true },
+    ]
+    const { win } = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles, tasks })
+      if (call.url.endsWith('/sync-all')) return { message: 'ok', ok: true, steps: {}, warnings: [], sync: { at: '2026-12-30T09:00:00', ok: true } }
+      return { ok: true }
+    })
+    await settle()
+    const doc = win.document as Document
+    await win.__shell.navigate('profiles')
+    await settle()
+    // Dev role on the legacy list fallback: the product card has no maintenance buttons.
+    expect(doc.querySelector('.project-tile[data-project=p1] [data-action=profile-archive]')).toBeNull()
+    expect(doc.querySelector('.project-tile[data-project=p1] [data-action=profile]')).toBeNull()
+    expect(doc.querySelector('.project-tile[data-project=p1] [data-action=project-open]')).not.toBeNull()
+    // Enter the product through the same document-level dispatcher the UI uses.
+    doc.querySelector<HTMLElement>('.project-tile[data-project=p1] [data-action=project-open]')!.click()
+    await settle()
+    // Header: the product's task set = own + sub projects, de-duplicated → 2 (not 1, not 3).
+    const heading = [...doc.querySelectorAll<HTMLElement>('#content h2')].map(h => h.textContent!.trim()).find(t => t.startsWith('任务 ·'))
+    expect(heading).toBe('任务 · 2')
+    expect(doc.querySelectorAll('#project-rows .project-row[data-id="zt-2"]').length).toBe(1)
+    expect(doc.querySelector('#project-rows .project-row[data-id="zt-3"]')).toBeNull()
+    // Maintenance is admin-only on the detail page as well (settings, new node, archive / finish, story edit).
+    for (const action of ['profile', 'profile-sub', 'profile-archive', 'profile-finish', 'story-delete']) {
+      expect(doc.querySelector(`#content [data-action="${action}"]`), action).toBeNull()
+      expect(doc.querySelector(`.page-head [data-action="${action}"]`), action).toBeNull()
+    }
+    // The developer keeps 新建任务 (page header + per story).
+    expect(doc.querySelector('.page-head [data-action="project-task"]')).not.toBeNull()
+    expect(doc.querySelector('#content [data-action="project-task"][data-id="s1"]')).not.toBeNull()
+    // A sub project page counts only its own tasks and links back to the product.
+    doc.querySelector<HTMLElement>('.page-head [data-action="project-list"]')!.click()
+    await settle()
+    doc.querySelector<HTMLElement>('.sub-project[data-id=n1]')!.click()
+    await settle()
+    expect([...doc.querySelectorAll<HTMLElement>('#content h2')].map(h => h.textContent!.trim()).find(t => t.startsWith('任务 ·'))).toBe('任务 · 1')
+    expect(doc.querySelector('#content .parent-line [data-action="project-open"][data-id="p1"]')).not.toBeNull()
+    expect(doc.querySelector('#content [data-action="profile-finish"]')).toBeNull()
   })
 
   it('7.0: mounts the dev panel inside the task detail, tears it down on leave, and mounts reports on #/reports', async () => {

@@ -5,7 +5,18 @@ let openedProject = '';
 let pending = {};
 const projectById = id => state.profiles.find(p => p.id === id);
 const projectLabel = p => [p.project, p.release].filter(Boolean).join(' · ');
-const projectTasks = p => state.tasks.filter(t => !t.archived && t.profile_id === p.id);
+/* Tasks of one project. ``withSubs`` (a main project's detail page) adds the tasks of every sub
+   project, de-duplicated by key — the same set the project list counts, so the two never disagree. */
+const projectTasks = (p, withSubs=false) => {
+  if (!p) return [];
+  const ids = withSubs && !p.parent_id ? [p.id, ...subProjects(p.id).map(s => s.id)] : [p.id];
+  const seen = new Set();
+  return state.tasks.filter(t => {
+    if (t.archived || !ids.includes(t.profile_id) || seen.has(t.key)) return false;
+    seen.add(t.key);
+    return true;
+  });
+};
 const projectPeriod = p => [p.start || '未定', p.end || '未定'].join(' 至 ');
 const taskWeek = t => t.task_week || t.week || t.updated?.slice(0,10) || '';
 const choiceMap = (list, label) => Object.fromEntries(list.map(item=>[item.id,label(item)]));
@@ -362,7 +373,9 @@ function zentaoBadge(p) {
   return `<small class="zentao-badge${p.auto?' auto':''}">${icon('link')}${url?`<a href="${h(url)}" target="_blank" rel="noopener">${label}</a>`:label}${p.auto?'<i>自动</i>':''}</small>`;
 }
 function projectCard(p) {
-  const rows=projectTasks(p), config=inherited(p);
+  // A main project counts its own tasks plus those of its sub projects (same as the Vue list and the
+  // detail page); a sub project row counts its own.
+  const rows=projectTasks(p, !p.parent_id), config=inherited(p);
   const archived=p.status==='archived';
   const missing=p.missing || [];
   // Repositories are the project's core: show their names (one chip each) so the card says at a glance
@@ -370,7 +383,8 @@ function projectCard(p) {
   const blocks=(p.repositories || []).filter(r => r.path || r.local_path || r.url);
   const chips=blocks.length ? blocks.map(r => `<span class="repo-chip ${h(r.side)}${r.local_path ? '' : ' incomplete'}" data-tip="${h(blockTip(r))}">${h(r.name || '仓库')}${r.local_path ? '' : '<i class="dot"></i>'}</span>`).join('')
     : `<span class="path">${h([p.stack || config.stack, backendOf(p).stack ? '后端 ' + backendOf(p).stack : ''].filter(Boolean).join(' · ') || '未指定技术栈')}</span>`;
-  const gear = archived ? '' : `<span class="dot-host"${missing.length ? ` data-tip="${h('待完善：' + missing.join('、'))}"` : ''}>${mini('profile','项目设置','settings',data(p.id))}${missing.length ? '<i class="dot"></i>' : ''}</span>`;
+  const admin=isAdmin();
+  const gear = archived || !admin ? '' : `<span class="dot-host"${missing.length ? ` data-tip="${h('待完善：' + missing.join('、'))}"` : ''}>${mini('profile','项目设置','settings',data(p.id))}${missing.length ? '<i class="dot"></i>' : ''}</span>`;
   return `<article class="tile dev project-tile${archived?' archived':''}" data-project="${h(p.id)}">
     <div class="between project-head"><i>${icon(archived?'archive':'folder')}</i>
       <span class="project-meta">${h(p.release)}${archived?' · 已归档':''}<b class="tool-chip" title="默认使用的 AI 工具">${h(tools[config.tool])}</b>
@@ -379,8 +393,8 @@ function projectCard(p) {
     <div class="repo-chips">${sidesOf(p).map(s => `<span class="side-chip ${s}">${SIDE_NAMES[s]}</span>`).join('')}${chips}</div>
     <div class="between"><small>${rows.length} 项任务 · 本周进行中 ${rows.filter(t=>inWeekView(t, state.week) && taskScope(t) === 'open').length} 项</small>
       <span class="actions">${archived
-        ? button('profile-reopen','恢复项目','back','',data(p.id))
-        : button('profile-archive','归档','archive','quiet',data(p.id))+button('project-open','进入项目','chevron','text',data(p.id))}</span></div></article>`;
+        ? (admin ? button('profile-reopen','恢复项目','back','',data(p.id)) : '')
+        : (admin ? button('profile-archive','归档','archive','quiet',data(p.id)) : '')+button('project-open','进入项目','chevron','text',data(p.id))}</span></div></article>`;
 }
 /* Sub projects shown as a mini timeline inside the main project's period (or the subs' own span). */
 const collapsed = new Set();
@@ -400,8 +414,9 @@ function timelineMarkup(parent, subs) {
         <i>${icon(done?'check':'branch')}</i><span class="sub-body"><strong>${h(s.project)}</strong>
           <small>${h(s.release || '未设版本')}${s.zentao_id?' · 节点 #'+h(s.zentao_id)+(s.auto?' · 自动':''):''} · ${rows.length} 项任务${s.start||s.end?' · '+h(projectPeriod(s)):' · 未设周期'}</small></span>
         <span class="tl-track"><span class="tl-bar${s.start||s.end?'':' unset'}" style="left:${left.toFixed(1)}%;width:${Math.max(width,3).toFixed(1)}%"></span></span>
-        <span class="actions"><span class="dot-host"${s.missing?.length ? ` data-tip="${h('待完善：' + s.missing.join('、'))}"` : ''}>${mini('profile','节点设置','settings',data(s.id))}${s.missing?.length ? '<i class="dot"></i>' : ''}</span>
-          ${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结节点',done?'back':'check',data(s.id))}</span></div>`;
+        <span class="actions">${button('task-new-in','新增任务','plus','quiet',data(s.id))}
+          ${isAdmin() ? `<span class="dot-host"${s.missing?.length ? ` data-tip="${h('待完善：' + s.missing.join('、'))}"` : ''}>${mini('profile','节点设置','settings',data(s.id))}${s.missing?.length ? '<i class="dot"></i>' : ''}</span>
+          ${mini(done?'profile-reopen':'profile-finish',done?'重新开启':'完结节点',done?'back':'check',data(s.id))}` : ''}</span></div>`;
     }).join('')}`;
 }
 function projectList() {
@@ -417,22 +432,23 @@ function projectList() {
   const active=mainProjects().filter(p=>p.status!=='archived').filter(hit);
   const archived=mainProjects().filter(p=>p.status==='archived').filter(hit);
   const unbound=[...unmatched.values()].filter(t => [t.project].join(' ').toLowerCase().includes(needle));
+  // Only an admin maintains products / nodes here; developers get the read-only list.
   const empty=active.length?'':blank(query?'未找到产品':'绑定第一个产品',
     '产品对应禅道的产品（如 Gridview、SACP、Fabricview）。在这里绑定一次仓库和技术栈，下面的节点和任务全部继承。',
-    button('profile','新建产品','plus','primary'),'dev');
+    isAdmin() ? button('profile','新建产品','plus','primary') : '','dev');
   const group = p => {
     const subs=subProjects(p.id).filter(matches);
     const all=subProjects(p.id), open=!collapsed.has(p.id);
     return `<div class="project-group" data-project="${h(p.id)}">${projectCard(p)}
       ${all.length?`<div class="sub-projects" ${open?'':'hidden'}>${timelineMarkup(p,subs)}
-        <div class="between sub-foot">${button('profile-sub','＋ 新建节点','plus','text',data(p.id))}
+        <div class="between sub-foot">${isAdmin() ? button('profile-sub','＋ 新建节点','plus','text',data(p.id)) : ''}
           <small>${all.length} 个节点${subs.length!==all.length?' · 显示 '+subs.length:''}${all.filter(s=>s.status==='done').length?' · 已完结 '+all.filter(s=>s.status==='done').length:''}</small></div></div>
       ${button('group-toggle',open?'收起节点':'展开节点 · '+all.length,'chevron','text toggle',data(p.id))}`:''}
     </div>`;
   };
   $('#project-list').innerHTML=`<div class="cards">${active.map(group).join('')}</div>
     ${unbound.length?`<section class="settings stack"><h2>待关联项目</h2>${unbound.map(t=>`<div class="between">
-      <span>${h(t.project)} ${t.project_id?' · 禅道 #'+h(t.project_id):''}</span>${button('project-bind','建立项目','plus','',data(t.key))}</div>`).join('')}</section>`:''}
+      <span>${h(t.project)} ${t.project_id?' · 禅道 #'+h(t.project_id):''}</span>${isAdmin() ? button('project-bind','建立项目','plus','',data(t.key)) : ''}</div>`).join('')}</section>`:''}
     ${archived.length?`<details class="settings stack archived-projects"><summary>已归档 · ${archived.length}</summary>
       <p class="hint">一段时间没有相关任务的主项目可以归档，不再占用项目列表；恢复后立即可用。</p>
       <div class="cards">${archived.map(group).join('')}</div></details>`:''}
@@ -464,17 +480,22 @@ function showProject(id) {
   const cfg=inherited(p);
   const parent=projectById(p.parent_id);
   const status=p.status || '';
+  // Maintenance (settings, new node, archive / finish) is the admin's; developers get the read-only
+  // project page plus「新建任务」. The server enforces the same boundary on profile-save / -archive.
+  const admin=isAdmin();
   const statusAction=status==='archived' ? button('profile-reopen','恢复项目','back','',data(id))
     : status==='done' ? button('profile-reopen','重新开启','back','',data(id))
     : parent ? button('profile-finish','完结节点','check','',data(id))
     : button('profile-archive','归档项目','archive','',data(id));
+  // Same task set as the project list: a main project counts its own tasks plus those of its sub
+  // projects (de-duplicated by key); a sub project counts its own. Filters below apply on top.
+  const rows=projectTasks(p, !parent);
   $('.page-head h1').textContent=parent?`${parent.project} · 节点`:'产品';
   $('.page-head .actions').innerHTML=button('project-list','全部项目','back','quiet')+
-    button('profile','项目设置','settings','',data(id))+
-    (parent || status==='archived'?'':button('profile-sub','新建节点','plus','',data(id)))+
-    statusAction+
+    (admin ? button('profile','项目设置','settings','',data(id)) : '')+
+    (admin && !parent && status!=='archived' ? button('profile-sub','新建节点','plus','',data(id)) : '')+
+    (admin ? statusAction : '')+
     (status==='archived'?'':button('project-task','新建任务','plus','primary'));
-  const rows=projectTasks(p);
   const stories=p.stories || [];
   const weeks=[...new Set(rows.flatMap(t=>t.weeks || [taskWeek(t)]).filter(Boolean))].sort().reverse();
   const remote=[...new Set(rows.filter(t=>t.week && !t.story_id && t.story).map(t=>t.story))];
@@ -491,10 +512,10 @@ function showProject(id) {
        <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="project-status-filter" aria-label="按任务状态查看"><option value="open">未完成</option><option value="done">已完成</option><option value="cancelled">已取消</option><option value="all">全部</option></select><select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
        <div id="project-rows"></div></section>
     ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length}${remote.length?'（含禅道关联）':''}</summary>
-      <div class="between"><h2>需求</h2>${button('story','新建需求','plus','text')}</div>
+      <div class="between"><h2>需求</h2>${admin ? button('story','新建需求','plus','text') : ''}</div>
       ${stories.map(s=>`<div class="between project-line">
         <div><strong>${h(s.title)}</strong><p>${rows.filter(t=>t.story_id===s.id).length} 项任务</p></div>
-        <div class="actions">${button('project-task','建任务','plus','',data(s.id))+mini('story','编辑需求','pen',data(s.id))+mini('story-delete','移除需求','trash',data(s.id))}</div></div>`).join('')}
+        <div class="actions">${button('project-task','建任务','plus','',data(s.id))}${admin ? mini('story','编辑需求','pen',data(s.id))+mini('story-delete','移除需求','trash',data(s.id)) : ''}</div></div>`).join('')}
       ${remote.map(title=>`<div class="between project-line"><span>${h(title)}</span>${button('remote-story','查看关联任务','chevron','text',data(title))}</div>`).join('')}</details>`:''}</div>`;
   projectRows();
 }
@@ -505,7 +526,8 @@ let projectStatusFilter = 'open';
 let projectOpenPeriods = [];
 let projectPeriodsTouched = false;
 function projectRows(week, story='') {
-  const all = projectTasks(projectById(openedProject)).filter(t => (!story || t.story === story)
+  const opened = projectById(openedProject);
+  const all = projectTasks(opened, !opened?.parent_id).filter(t => (!story || t.story === story)
     && (projectStatusFilter === 'all' || TaskScope.scopeOf(t) === projectStatusFilter));
   // week === undefined → use the dropdown; '' (全部周期) must not fall back to the stored filter.
   const scope = week === undefined ? projectRowFilter : week;
@@ -920,8 +942,14 @@ async function projectAction(action,id,el) {
   // 新增任务 wizard (研发 entry). ``id`` may preselect a product or a sub project row.
   if (action==='task-new' || action==='task-new-in') return taskWizard(id);
   if (action==='wizard-new-form') {
-    const node=projectById($('#dialog-body [name=wizard_node]')?.value);
-    if (!node) return notice('请先选择禅道项目 / 执行。',true);
+    const nodeValue=$('#dialog-body [name=wizard_node]')?.value;
+    if (!nodeValue) return notice('请先选择禅道项目 / 执行。',true);
+    const node=projectById(wizardNodeProfile[nodeValue] || '');
+    if (!node) {
+      // The execution is visible in ZenTao but not bound here: say so instead of silently creating
+      // an unbound task. Binding is one click (同步禅道归属) and keeps repositories inheriting.
+      return notice('该项目 / 执行尚未绑定到本工作台，请先在「项目」页点「同步禅道归属」，或选择已绑定的项目 / 执行。',true);
+    }
     // Repositories come from the admin-maintained product binding; a project without any is still
     // usable (the task simply starts without a checkout), but say so instead of guessing by name.
     const bound=['frontend','backend'].some(side=>reposForSide(node,side).length);
@@ -931,8 +959,12 @@ async function projectAction(action,id,el) {
   }
   if (action==='wizard-import') {
     // Explicit click = human confirmation. Importing reads the task from ZenTao into this week's
-    // list; it never writes upstream.
-    return importExisting(id, projectById(el.dataset.node), el);
+    // list; it never writes upstream. ``guarded()`` already holds the busy lock and has disabled the
+    // button for the loading state, so ``disabled`` can not be read here (it is always true by now);
+    // the in-flight guard is the lock plus the button's own loading marker set by importExisting().
+    const nodeValue=$('#dialog-body [name=wizard_node]')?.value || '';
+    const node=projectById(el.dataset.node || wizardNodeProfile[nodeValue] || '');
+    return importExisting(id, node, el);
   }
   if (action==='project-sync') {
     if (el) { el.disabled=true; el.innerHTML=icon('sync')+'正在同步…'; }
@@ -1018,8 +1050,10 @@ async function projectAction(action,id,el) {
   if (action==='project-task' || action==='project-detail') {
     const profileId=openedProject;
     if (action==='project-detail') return navigate('tasks',id);
-    // Story pre-selected: still offer the ZenTao-style form, the story is passed along for local creation.
-    return newTaskDialog(profileId,id);
+    // Story pre-selected: the direct ZenTao-style form (the story is passed along for local creation).
+    if (id) return newTaskDialog(profileId,id);
+    // Same entry as the project list / sub project rows: the 禅道产品 → 项目/执行 → 关联或新建 wizard.
+    return taskWizard(profileId);
   }
   const story=action.startsWith('story-');
   const p=projectById(story?openedProject:id);
@@ -1040,64 +1074,140 @@ async function projectAction(action,id,el) {
 }
 
 
-/* New task wizard (研发): 禅道产品 → 禅道项目/执行 → 关联现有任务 or 新建任务. Products and nodes come
-   from the bound tree (state.profiles); the「现有任务」list is read live from ZenTao (my unfinished
-   tasks in that execution) and importing one is an explicit click — nothing is written to ZenTao here. */
+/* New task wizard (研发): 禅道产品 → 禅道项目/执行 → 关联现有任务 or 新建任务.
+   Products and executions come live from ZenTao (every product the account may see, with the
+   executions under it), so the wizard is not limited to products that already have local tasks;
+   the bound local profiles are only used to preselect and to label. The「现有任务」list is read
+   live from ZenTao (my unfinished tasks in that execution / project, project-level tasks without
+   an execution included) and importing one is an explicit click — nothing is written to ZenTao
+   here. Every async read carries a version stamp so a slow old response never overwrites a newer
+   selection. */
+let wizardVersion = 0;
+/* Node select value → bound local profile id (empty when that execution is not bound yet), kept
+   current by the open wizard so the dispatcher can open the new-task form for the right project. */
+let wizardNodeProfile = {};
 function taskWizard(profileId='') {
   const seed=projectById(profileId);
   const productProfile=seed ? (seed.parent_id ? projectById(seed.parent_id) : seed) : null;
-  const products=mainProjects().filter(p=>p.product_id && p.status!=='archived');
-  const nodesOf=p=>subProjects(p.id).filter(s=>s.zentao_id && s.status!=='archived' && s.status!=='done');
-  if (!products.length) {
-    return pop('新增任务','<p class="warning">还没有绑定禅道产品。请先在「项目」里同步禅道归属，或联系管理员维护产品与子项目。</p>',button('close','关闭'));
-  }
-  const productItems=[['','选择禅道产品…'],...products.map(p=>[p.id,p.project+(p.release?' · '+p.release:'')])];
-  const chosenProduct=productProfile?.product_id ? productProfile.id : products[0].id;
-  const nodeItems=nodesOf(projectById(chosenProduct));
-  const chosenNode=seed?.parent_id ? seed.id : (nodeItems[0]?.id || '');
   const canZentao=Boolean(state.connections.zentao_ready);
+  // Local fallback when ZenTao is not reachable: the bound tree still lets the user create a local task.
+  const localProducts=mainProjects().filter(p=>p.product_id && p.status!=='archived');
+  const nodesOfLocal=p=>subProjects(p.id).filter(s=>s.zentao_id && s.status!=='archived' && s.status!=='done');
+  const version=++wizardVersion;
+  const productItems=localProducts.map(p=>[p.id,p.project+(p.release?' · '+p.release:'')]);
+  const chosenProduct=productProfile?.product_id ? productProfile.id : (localProducts[0]?.id || '');
   pop('新增任务',
     `<div class="wizard-steps"><span class="done">1 · 选择产品</span><span class="done">2 · 选择项目 / 执行</span><span>3 · 关联或新建</span></div>
-    <div class="grid">${select('wizard_product','禅道产品',Object.fromEntries(productItems),chosenProduct)}
-      ${select('wizard_node','禅道项目 / 执行',Object.fromEntries([['','选择项目 / 执行…'],...nodeItems.map(s=>[s.id,s.project])]),chosenNode)}</div>
-    <div id="wizard-existing" class="stack small-gap"><p class="hint">正在读取禅道中指派给您的未完成任务…</p></div>
+    <div class="grid"><label>禅道产品<select name="wizard_product">
+        <option value="">选择禅道产品…</option>${productItems.map(([id,text])=>`<option value="${h(id)}" ${id===chosenProduct?'selected':''}>${h(text)}</option>`).join('')}</select></label>
+      <label>禅道项目 / 执行<select name="wizard_node"></select></label></div>
+    <p class="hint" id="wizard-tree-hint">${canZentao?'正在读取禅道产品与项目…':'禅道尚未连接，只能在本机创建任务；产品与项目来自本地绑定。'}</p>
+    <div id="wizard-existing" class="stack small-gap"></div>
     <details class="wizard-new" ${canZentao?'':'open'}><summary>新建任务${canZentao?'（在禅道创建）':'（仅本机创建：禅道未连接或所选项目未绑定）'}</summary>
       <p class="hint">${canZentao?'填写后在禅道创建任务并自动导入本周清单；写入前会再次确认。':'当前只能在本机创建任务。连接禅道并绑定项目后即可直接在禅道创建。'}</p>
-      <button type="button" class="primary" data-action="wizard-new-form" ${chosenNode?'':'disabled'}>${icon('plus')}填写新任务</button>
+      <button type="button" class="primary" data-action="wizard-new-form" disabled>${icon('plus')}填写新任务</button>
     </details>`,
     button('close','取消'),'wizard');
-  const reload=async()=>{
-    const node=projectById($('#dialog-body [name=wizard_node]')?.value);
-    const host=$('#wizard-existing');
-    if (!host) return;
-    if (!node) { host.innerHTML='<p class="hint">请选择禅道项目 / 执行。</p>'; return; }
-    if (!canZentao) { host.innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。</p>'; return; }
-    host.innerHTML='<p class="hint">正在读取禅道中指派给您的未完成任务…</p>';
+  const body=$('#dialog-body');
+  const productSelect=body.querySelector('[name=wizard_product]');
+  const nodeSelect=body.querySelector('[name=wizard_node]');
+  const host=()=>body.querySelector('#wizard-existing');
+  const newForm=()=>body.querySelector('[data-action=wizard-new-form]');
+  // Remote products / executions as read from ZenTao; empty until the tree arrives.
+  let remoteProducts=[];
+  const remoteProduct=()=>remoteProducts.find(p=>(p.profile_id||p.id)===String(productSelect.value||''));
+  /* Nodes offered for a product: remote executions when the tree arrived (the bound local node
+     when there is one), else the locally bound sub projects of that product. */
+  const localProduct=product=>projectById(product?.profile_id||'') || projectById(product?.id||'');
+  const nodeItems=product=>{
+    if (product?.executions?.length) return product.executions.map(e=>[e.id,e.name+(e.profile_id?'':'（未绑定）')]);
+    const local=localProduct(product);
+    return local ? nodesOfLocal(local).map(s=>[s.zentao_id,s.project]) : [];
+  };
+  /* The local profile a node value points at (see ``wizardNodeProfile``); empty when nothing is
+     bound yet — the task is then created without a profile, bound later through 禅道归属. */
+  const nodeProfileId=value=>wizardNodeProfile[value] || '';
+  /* Button / list state follows the current node: nothing to do without one. */
+  const recompute=()=>{
+    const node=nodeSelect.value;
+    if (newForm()) newForm().disabled=!node;
+    if (!node && host()) host().innerHTML='<p class="hint">请选择禅道项目 / 执行。</p>';
+  };
+  const fillNodes=(items, selected='')=>{
+    // Built from an array, not an object: ZenTao ids are numeric strings, and integer-like keys are
+    // enumerated first by Object.entries — the empty「选择…」option would land at the end of the list.
+    const pick=items.some(([id])=>id===selected)?selected:'';
+    nodeSelect.innerHTML=`<option value="">选择项目 / 执行…</option>`+items.map(([id,text])=>`<option value="${h(id)}" ${id===pick?'selected':''}>${h(text)}</option>`).join('');
+    nodeSelect.value=pick;
+    // Remember which local profile each offered node stands for (bound executions only).
+    const product=remoteProduct();
+    wizardNodeProfile=Object.fromEntries(items.map(([id])=>{
+      const remote=product?.executions?.find(e=>e.id===id);
+      const local=localProduct(product);
+      return [id, remote?.profile_id || (local ? (nodesOfLocal(local).find(s=>s.zentao_id===id)?.id || '') : '')];
+    }));
+    recompute();
+  };
+  const loadExisting=async()=>{
+    const node=nodeSelect.value;
+    const stamp=++wizardVersion;
+    const target=host();
+    if (!target) return;
+    if (!node) { recompute(); return; }
+    if (!canZentao) { target.innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。可以切换项目 / 执行，或在下方新建任务。</p>'; return; }
+    target.innerHTML='<p class="hint">正在读取禅道中指派给您的未完成任务…</p>';
     try {
-      const {tasks=[]}=await post('zentao-my-open',{execution:node.zentao_id});
-      if (!document.contains(host)) return;
+      const {tasks=[]}=await post('zentao-my-open',{execution:node,background:true});
+      // A newer selection (or a reopened dialog) answered first: drop this response.
+      if (stamp!==wizardVersion || !document.contains(target)) return;
       const imported=new Set(state.tasks.filter(t=>t.key?.startsWith('zt-')).map(t=>t.key.slice(3)));
-      host.innerHTML=tasks.length
+      const fallbackName=projectLabel(localProduct(remoteProduct()) || {}) || '';
+      target.innerHTML=tasks.length
         ? `<div class="wizard-list">${tasks.map(t=>`<div class="between wizard-row" data-remote="${h(t.id)}">
             <span class="wizard-row-main"><strong>#${h(t.id)} ${h(t.name)}</strong>
-              <small>${h(t.execution_name || node.project)}${t.deadline?' · 截止 '+h(t.deadline):''}${t.story?' · 需求：'+h(t.story):''}</small></span>
+              <small>${h(t.execution_name || fallbackName)}${t.execution_id?'':' · 项目级任务（无执行）'}${t.deadline?' · 截止 '+h(t.deadline):''}${t.story?' · 需求：'+h(t.story):''}</small></span>
             ${imported.has(t.id)
               ? '<span class="badge">已导入</span>'
-              : button('wizard-import','关联到我的任务','link','quiet',`${data(t.id)} data-node="${h(node.id)}"`)}</div>`).join('')}</div>`
-        : '<p class="hint">该执行下没有指派给您的未完成任务。可以切换项目 / 执行，或在下方新建任务。</p>';
+              : button('wizard-import','关联到我的任务','link','quiet',`${data(t.id)} data-node="${h(nodeProfileId(node))}"`)}</div>`).join('')}</div>`
+        : '<p class="hint">该项目 / 执行下没有指派给您的未完成任务。可以切换项目 / 执行，或在下方新建任务。</p>';
     } catch (error) {
-      if (document.contains(host)) host.innerHTML=`<p class="warning">读取失败：${h(error.message)}</p>`;
+      if (stamp!==wizardVersion || !document.contains(target)) return;
+      target.innerHTML=`<p class="warning">读取失败：${h(error.message)}</p>`;
     }
   };
-  $('#dialog-body [name=wizard_product]').addEventListener('change',event=>{
-    const p=projectById(event.target.value);
-    const sel=$('#dialog-body [name=wizard_node]');
-    sel.innerHTML=options(Object.fromEntries([['','选择项目 / 执行…'],...nodesOf(p||{}).map(s=>[s.id,s.project])]),'');
-    reload();
+  productSelect.addEventListener('change',()=>{
+    // A new product invalidates the old node, the task list and any read still in flight.
+    wizardVersion++;
+    fillNodes(nodeItems(remoteProduct()));
+    loadExisting();
   });
-  $('#dialog-body [name=wizard_node]').addEventListener('change',reload);
-  reload();
+  nodeSelect.addEventListener('change',()=>{ recompute(); loadExisting(); });
+  // Initial nodes from the local tree so the dialog is usable at once; the remote tree refines it.
+  fillNodes(nodeItems(localProduct({profile_id:chosenProduct})), seed?.parent_id ? seed.zentao_id : '');
+  if (!canZentao) { if (host()) host().innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。</p>'; return; }
+  (async()=>{
+    try {
+      const result=await post('zentao-wizard-tree',{});
+      if (!document.contains(body)) return;
+      remoteProducts=(result.products||[]).filter(p=>p.id);
+      const hint=body.querySelector('#wizard-tree-hint');
+      if (hint) hint.textContent=(result.warnings||[]).join('；');
+      const current=productSelect.value;
+      const items=remoteProducts.map(p=>[p.profile_id||p.id,p.name+(p.profile_id?'':'（未绑定）')]);
+      const pick=items.some(([id])=>id===current)?current:(items[0]?.[0]||'');
+      productSelect.innerHTML=`<option value="">选择禅道产品…</option>`+items.map(([id,text])=>`<option value="${h(id)}" ${id===pick?'selected':''}>${h(text)}</option>`).join('');
+      productSelect.value=pick;
+      fillNodes(nodeItems(remoteProduct()), seed?.parent_id ? seed.zentao_id : '');
+      loadExisting();
+    } catch (error) {
+      if (!document.contains(body)) return;
+      const hint=body.querySelector('#wizard-tree-hint');
+      if (hint) hint.textContent=`禅道产品列表读取失败，产品与项目来自本地绑定：${error.message}`;
+      loadExisting();
+    }
+  })();
 }
+
 /* 关联现有任务: pull one ZenTao task (by id) into this week's list through the normal sync path,
    then open it. The node binding comes from the task's own execution id on the server side. */
 async function importExisting(remoteId, node, el) {

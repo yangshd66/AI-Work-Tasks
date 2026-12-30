@@ -66,6 +66,33 @@ describe('project list mount', () => {
     expect(el.querySelector('[data-action=project-bind][data-id=local-1]')).not.toBeNull()
   })
 
+  it('dev: the 新增任务 button inside a sub project row reaches the legacy document-level dispatcher', async () => {
+    const el = mount('dev')
+    await nextTick()
+    // The legacy shell listens on ``document`` and resolves the nearest ``[data-action]`` ancestor. A
+    // ``@click.stop`` anywhere on the way (the regression) would make this listener never fire.
+    const seen: { action: string | null; id: string | null }[] = []
+    const listener = (e: Event) => {
+      const hit = (e.target as Element | null)?.closest('[data-action]')
+      if (hit) seen.push({ action: hit.getAttribute('data-action'), id: hit.getAttribute('data-id') })
+    }
+    document.addEventListener('click', listener)
+    try {
+      el.querySelector<HTMLElement>('.sub-project[data-id=n1] [data-action=task-new-in]')!.click()
+      await nextTick()
+      // The button itself is dispatched (not its row): the action is task-new-in on the sub project.
+      expect(seen).toEqual([{ action: 'task-new-in', id: 'n1' }])
+      // Clicking the row body still opens the sub project.
+      el.querySelector<HTMLElement>('.sub-project[data-id=n1] .sub-body')!.click()
+      expect(seen[1]).toEqual({ action: 'project-open', id: 'n1' })
+      // Dev role: no maintenance control is rendered inside the row, so none can be dispatched.
+      expect(el.querySelector('.sub-project [data-action=profile]')).toBeNull()
+      expect(el.querySelector('.sub-project [data-action=profile-finish]')).toBeNull()
+    } finally {
+      document.removeEventListener('click', listener)
+    }
+  })
+
   it('admin: sees the whole tree with maintenance actions and the archived section', async () => {
     const el = mount('admin')
     await nextTick()

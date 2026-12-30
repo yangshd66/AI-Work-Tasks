@@ -21,7 +21,10 @@ const period = (s: SubProjectView) => [s.profile.start || '未定', s.profile.en
         <template v-if="sub.profile.start || sub.profile.end"> · {{ period(sub) }}</template>
       </small>
     </span>
-    <span class="actions" @click.stop>
+    <!-- No ``@click.stop`` here: the legacy dispatcher listens on ``document`` and resolves the nearest
+         ``data-action`` ancestor, so every button below is dispatched on its own. Stopping propagation
+         used to swallow the「新增任务」click entirely (regression). -->
+    <span class="actions">
       <button type="button" class="quiet" data-action="task-new-in" :data-id="sub.profile.id"><BaseIcon :path="icons.plus || ''" />新增任务</button>
       <template v-if="store.isAdmin">
         <span class="dot-host" :data-tip="(sub.profile.missing?.length ?? 0) ? '待完善：' + sub.profile.missing!.join('、') : undefined">

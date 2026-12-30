@@ -217,28 +217,111 @@ def action(root, name, body):
         return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
     if name == 'zentao-my-open':
         # Read-only: the signed-in user's unfinished ZenTao tasks, optionally narrowed to one
-        # execution (禅道项目 / 执行). Feeds the「关联现有任务」list of the new-task wizard; the caller
-        # marks the ones already imported so they are not offered twice.
+        # execution (禅道项目 / 执行) or one product. Feeds the「关联现有任务」list of the new-task
+        # wizard; the caller marks the ones already imported so they are not offered twice.
+        #
+        # ZenTao tasks come in two shapes: iteration tasks carry ``execution_id`` (plus the project
+        # they belong to), while tasks opened directly on a project carry only ``project_id``. A
+        # node bound to that project must still see its project-level tasks, so an ``execution``
+        # filter matches either the execution itself or the project the execution belongs to.
         execution = str(body.get('execution') or '').strip()
         product = str(body.get('product') or '').strip()
-        if execution and not execution.isdigit():
-            raise ValueError('禅道项目编号无效。')
-        if product and not product.isdigit():
-            raise ValueError('禅道产品编号无效。')
-        rows = ZenTao(root).assigned(reuse=body.get('background') is not True)
+        project = str(body.get('project') or '').strip()
+        for label, value in (('禅道项目编号', execution), ('禅道产品编号', product), ('禅道项目编号', project)):
+            if value and not value.isdigit():
+                raise ValueError(label + '无效。')
+        if project and not execution:
+            execution = project
+        api = ZenTao(root)
+        rows = api.assigned(reuse=body.get('background') is not True)
+        # The project a bound execution belongs to: read from ZenTao so a task with only a
+        # ``project_id`` can be recognised. ``project_relation`` answers for a project id (older
+        # builds / tasks opened on the project); an execution (15+) is read from its own view. One
+        # failed lookup only narrows the list, it never blocks.
+        def relation_of(node):
+            try:
+                return api.project_relation(node)
+            except Exception:
+                pass
+            try:
+                block = api.view(f'/execution-view-{node}.json').get('execution') or {}
+                return {'id': str(block.get('project') or block.get('projectID') or node),
+                        'products': [{'id': api.remote_id(block.get('product'), block.get('productID'))}]}
+            except Exception:
+                return {'id': node, 'products': []}
+        project_ids = set()
+        if execution:
+            relation = relation_of(execution)
+            project_ids = {execution, str(relation.get('id') or execution)}
+            if not product:
+                product = next((p['id'] for p in relation.get('products') or [] if p.get('id')), '')
+        elif product:
+            # Product-only filter: the product's executions (and the projects they belong to) are
+            # the nodes whose tasks count; a failed read only means project-level tasks are not matched.
+            try:
+                for execution_row in api.executions(product):
+                    project_ids.add(str(execution_row['id']))
+                    project_ids.add(str(relation_of(execution_row['id']).get('id') or ''))
+            except Exception:
+                pass
+        project_ids -= {''}
         found = []
         for row in rows:
             if row.get('status') in ('done', 'closed', 'cancel', 'cancelled', 'canceled'):
                 continue
-            if execution and str(row.get('execution_id') or '') != execution:
+            row_execution = str(row.get('execution_id') or '')
+            row_product = str(row.get('product_id') or '')
+            # A task opened directly on a project has no execution: it belongs to the node bound to
+            # that project (matched by business project id), and to the product that project is in.
+            row_project = str(row.get('business_project_id') or row.get('project_id') or '')
+            if execution and row_execution != execution and row_project not in project_ids:
                 continue
-            if product and str(row.get('product_id') or '') != product:
+            if product and row_product != product and not (not row_product and row_project in project_ids):
                 continue
             found.append({k: row.get(k, '') for k in (
                 'id', 'name', 'status', 'priority', 'deadline', 'estimate', 'consumed', 'story',
-                'product_id', 'execution_id', 'execution_name', 'url')})
+                'product_id', 'execution_id', 'execution_name', 'project_id', 'business_project_id', 'url')})
         found.sort(key=lambda r: (r.get('deadline') or '9999-99-99', r['id']))
         return {'tasks': found}
+    if name == 'zentao-wizard-tree':
+        # Read-only: every ZenTao product the account may see, each with its executions and which of
+        # them this workbench has bound (profile ids), for the new-task wizard's two selects. Bound
+        # products the account can no longer see are kept so existing local projects stay selectable.
+        local = read_workspace(root)
+        bound_products = {str(p.get('product_id')): ident for ident, p in local.get('profiles', {}).items()
+                          if not p.get('parent_id') and p.get('product_id')}
+        bound_nodes = {str(p.get('zentao_id')): ident for ident, p in local.get('profiles', {}).items()
+                       if p.get('parent_id') and p.get('zentao_id')}
+        api = ZenTao(root)
+        products, warnings = [], []
+        seen = set()
+        for row in api.products():
+            ident = row['id']
+            seen.add(ident)
+            try:
+                executions, error = api.executions(ident), ''
+            except Exception as failure:
+                executions, error = [], str(failure)
+                warnings.append(f'产品 #{ident} {row["name"]} 的项目列表读取失败：{error}')
+            products.append(dict(row, profile_id=bound_products.get(ident, ''), error=error,
+                                 executions=[dict(e, profile_id=bound_nodes.get(e['id'], '')) for e in executions]))
+        for ident, profile_id in bound_products.items():
+            if ident in seen:
+                continue
+            profiles = local.get('profiles', {})
+            name = next((p.get('project') for p in profiles.values() if p.get('id') == profile_id), '')
+            executions = []
+            for zentao_id, node_id in bound_nodes.items():
+                node = profiles.get(node_id) or {}
+                if str(node.get('parent_id')) != profile_id:
+                    continue
+                executions.append({'id': zentao_id, 'name': node.get('project') or '项目 #' + zentao_id, 'status': '',
+                                   'begin': '', 'end': '', 'tasks': 0, 'done': 0, 'hours': 0, 'url': '',
+                                   'project_style': False, 'profile_id': node_id})
+            products.append({'id': ident, 'name': name or '产品 #' + ident, 'status': '', 'url': '',
+                             'profile_id': profile_id, 'error': '当前账号无法读取该产品，仅列出已绑定的项目。',
+                             'executions': executions})
+        return {'products': products, 'warnings': warnings}
     if name == 'zentao-create':
         # Create a real task in ZenTao, then import it into this week's list like a normal sync.
         row = {

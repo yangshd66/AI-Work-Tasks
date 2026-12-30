@@ -400,7 +400,8 @@ function scoreMetricBody() {
   }
   const value = scores.score ?? 0, level = scoreLevel(value);
   return `<small>能力评分 · ${h(level[1])}</small><strong>${value.toFixed(1)}</strong>
-    <p>${h(scoreLabel(scores.period))} · 全公司 ${scores.rank}/${scores.total}</p>`;
+    <p>${h(scoreLabel(scores.period))} · 全公司 ${scores.rank}/${scores.total}</p>
+    <span class="metric-more">查看指标明细 ${icon('chevron')}</span>`;
 }
 function scoreMetric() {
   const base = '<span class="chip-icon">' + icon('check') + '</span>';
@@ -494,9 +495,12 @@ function showScore() {
     return;
   }
   const value = scores.score ?? 0, level = scoreLevel(value);
-  const valid = scores.metrics.filter(m => m.weight > 0 && typeof m.score === 'number' && m.score > 0);
+  // ``metrics`` may be missing (older server, odd ZenTao reply) or empty: the hero still renders,
+  // the grid shows an explicit hint instead of a blank page.
+  const metricRows = Array.isArray(scores.metrics) ? scores.metrics : [];
+  const valid = metricRows.filter(m => m && m.weight > 0 && typeof m.score === 'number' && m.score > 0);
   const weakest = valid.length ? valid.reduce((low, m) => (100 - m.score) * m.weight > (100 - low.score) * low.weight ? m : low, valid[0]) : null;
-  const metricCards = scores.metrics.filter(m => m.weight > 0).map(m => {
+  const metricCards = metricRows.filter(m => m && m.weight > 0).map(m => {
     const s = typeof m.score === 'number' && m.score > 0 ? m.score : null;
     const lvl = s === null ? null : scoreLevel(s);
     const z = m.z, mu = m.mu, sigma = m.sigma;
@@ -533,7 +537,7 @@ function showScore() {
       </div>
       ${custom ? '' : `<div class="score-peers"><div class="between"><small>同项目同事</small><small>总分</small></div>${scorePeerList(scores, value)}</div>`}
     </div>
-    <div class="score-grid">${metricCards}</div>
+    <div class="score-grid">${metricCards || '<section class="tile"><p class="empty-line">禅道没有返回指标明细，仅提供总分。</p></section>'}</div>
     ${scores.total_process ? `<section class="tile"><details class="score-total"><summary>总分加权过程</summary><p>${h(scores.total_process)}</p></details></section>` : ''}
   </div>`;
 }
