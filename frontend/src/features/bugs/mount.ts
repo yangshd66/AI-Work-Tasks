@@ -1,5 +1,5 @@
 import { createApp, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import BugsPage from './components/BugsPage.vue'
 import { BUGS_ACTIONS, type BugsActions } from './actions'
 import { useBugsStore, type BugsSeed } from './store'
@@ -32,7 +32,7 @@ export interface BugsMount {
  * goes through ``actions`` so one place does「write → reload → notice」. */
 export function mountBugs(el: Element, icons: Record<string, string>, transport: WorkspaceTransport, seed: BugsSeed): BugsMount {
   const app = createApp(BugsPage, { icons })
-  app.use(createPinia())
+  app.use(appPinia())
   app.provide(ICONS_KEY, icons)
   const store = useBugsStore()
   const sync = useSyncStore()

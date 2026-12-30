@@ -1,5 +1,5 @@
 import { createApp, h, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import SyncStatus from '../../shared/components/SyncStatus.vue'
 import { ICONS_KEY } from '../../shared/composables/useIcons'
 import { useSyncStore } from './sync'
@@ -14,7 +14,7 @@ export interface SyncStatusMount {
  * the dashboard / task / Bug pages of this bundle, so one ``sync-all`` run lights every instance. */
 export function mountSyncStatus(el: Element, icons: Record<string, string>, meta: unknown, action = 'sync'): SyncStatusMount {
   const app = createApp({ render: () => h(SyncStatus, { compact: true, action }) })
-  app.use(createPinia())
+  app.use(appPinia())
   app.provide(ICONS_KEY, icons)
   app.mount(el)
   const store = useSyncStore()

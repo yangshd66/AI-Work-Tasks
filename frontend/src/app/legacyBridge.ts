@@ -1,6 +1,10 @@
 /** Entry of the Vue 3 bundle the legacy shell loads as ``AIWFrontend``.
  *
- *  Six screens are rendered by Vue:
+ *  6.0: ``mountApp`` mounts the Vue root (shared Pinia + hash router + ``MainLayout`` / ``SettingsLayout``)
+ *  on ``#app``; the legacy shell keeps the transport, CSRF and dialogs and mounts each business page
+ *  into the layout's ``#content`` through the feature mounts below. One Pinia instance for all of them.
+ *
+ *  The business screens, each mounted by the shell through its ``mountX``:
  *  - the dashboard (工作台): ``mountDashboard`` loads the task board + Bugs itself and shares the
  *    ZenTao sync state with the task / Bug pages and the status bar;
  *  - the task list (我的任务): ``mountTasks`` renders list + detail, the shell keeps the edit dialogs;
@@ -14,6 +18,8 @@
  *    (SSE with a polling fallback), Markdown rendering and the composer; the shell only routes
  *    navigation, the CSRF token and the legacy dialogs into it.
  *  The ZenTao work-index feature stays as the typed client + selectors the shell consumes. */
+export { mountApp, locationFor, routeTarget, type AppMount } from './main'
+export type { AppRouter } from './router'
 export { mountProjects, type ProjectsMount } from '../features/projects/mount'
 export type { ProjectsSnapshot } from '../features/projects/store'
 export { mountAccounts, mountUsageStrip, type AccountsMount } from '../features/accounts/mount'

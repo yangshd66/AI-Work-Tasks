@@ -1,5 +1,5 @@
 import { createApp, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import ChatPage from './components/ChatPage.vue'
 import { useChatStore } from './store'
 import { parseOpenKey } from './selectors'
@@ -23,7 +23,7 @@ export interface ChatMount {
  * ``data-action`` so the legacy dispatcher still handles them. */
 export function mountChat(el: Element, icons: Record<string, string>, runtime: ChatRuntime, openKey = ''): ChatMount {
   const app = createApp(ChatPage, { icons })
-  app.use(createPinia())
+  app.use(appPinia())
   app.mount(el)
   const store = useChatStore()
   store.configure(runtime)

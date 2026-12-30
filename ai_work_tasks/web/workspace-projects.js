@@ -246,18 +246,13 @@ function driftRows(t) {
            <span class="actions">${mini('accept-project','接受项目值','check',`${data(d.field)} data-choice="accept"`)}${mini('keep-project','保留任务值','close',`${data(d.field)} data-choice="keep"`)}</span>`}
     </div>`).join('')}</div>`;
 }
-/* 设置中心「本机工作区」：只放属于这台机器和个人习惯的设置——代码目录、AI 工具优先级、默认 Skills、
-   日常开发偏好。技术栈、代码仓库、分支和约定都来自项目（禅道 / GitLab），不在这里重复配置。 */
+/* 设置中心「本机工作区」（6.0 分区）：这台机器上的代码目录与 Git 提交者。影响每日工时的提交归集和会话左侧的
+   本地项目树。技术栈、代码仓库、分支和约定都来自项目（禅道 / GitLab），不在这里重复配置。
+   个人习惯类（开发软件 / 默认模型 / AI 工具顺序 / 默认 Skills）在「通用设置」里。 */
 function workspaceSection() {
-  const d = state.defaults;
-  return `${settingsHeader('本机工作区', '登记这台机器上的代码目录、常用的 AI 工具顺序与默认 Skills。保存后，项目和任务会直接沿用。')}
+  const c = state.connections || {};
+  return `${settingsHeader('本机工作区', '登记这台机器上的代码目录和 Git 提交者。保存后，项目、任务和会话会直接沿用。')}
     <form id="workspace-form" class="settings-form">
-      <section class="settings-subsection"><h3 class="settings-subsection-title">日常开发</h3>
-        <div class="settings-card pad">
-          <p class="settings-row-description" style="margin:0">这里只放属于本机和个人习惯的设置。技术栈、代码仓库、分支和开发约定都来自项目（禅道 / GitLab），不需要在这里重复配置。</p>
-          <div class="grid">${input('ide','开发软件',d.ide || '','WebStorm、IDEA…','maxlength="100"')}
-            ${input('model','默认模型',d.model || '','使用工具默认模型','maxlength="100"')}</div>
-        </div></section>
       <section class="settings-subsection"><h3 class="settings-subsection-title">本地代码目录</h3>
         <div class="settings-card pad">
           <p class="settings-row-description" style="margin:0">本机可能有多个 Git 工作区（前端、ACX 等后端微服务、其他定制分支）。全部登记后，项目和任务里直接下拉选择；一个任务涉及多个仓库时在任务里分别关联。会话左侧的项目树也从这些目录读取。</p>
@@ -266,16 +261,50 @@ function workspaceSection() {
             <datalist id="paths-root_new">${folderSuggestions().map(p=>`<option value="${h(p)}">`).join('')}</datalist>
             ${button('folder','选择目录','folder','', 'data-target="root_new"')}${button('root-add','添加','plus')}</div>
         </div></section>
+      <section class="settings-subsection"><h3 class="settings-subsection-title">Git 提交者</h3>
+        <div class="settings-card pad">
+          <p class="settings-row-description" style="margin:0">每日工时会按这里的姓名 / 邮箱归集本机提交；留空时使用各仓库自己的配置。</p>
+          <div class="grid">${input('git_name','提交者姓名',c.git_name || '','默认使用仓库配置')}${input('git_email','提交者邮箱',c.git_email || '','默认使用仓库配置')}</div>
+        </div></section>
+      <div class="between"><small class="hint">本机数据 · ${h(state.directory)}</small>${button('workspace-save','保存工作区','check','primary')}</div>
+    </form>`;
+}
+/* 设置中心「通用设置」：只放个人习惯——开发软件、默认模型、AI 工具优先级、当前角色默认 Skills。 */
+function generalSection() {
+  const d = state.defaults || {};
+  return `${settingsHeader('通用设置', '个人习惯类偏好，只保存在本机。项目和任务会把它作为默认值，单个任务仍可例外调整。')}
+    <form id="general-form" class="settings-form">
+      <section class="settings-subsection"><h3 class="settings-subsection-title">日常开发</h3>
+        <div class="settings-card pad">
+          <div class="grid">${input('ide','开发软件',d.ide || '','WebStorm、IDEA…','maxlength="100"')}
+            ${input('model','默认模型',d.model || '','使用工具默认模型','maxlength="100"')}</div>
+        </div></section>
       <section class="settings-subsection"><h3 class="settings-subsection-title">本地 AI 工具优先级</h3>
         <div class="settings-card pad">
-          <p class="settings-row-description" style="margin:0">按顺序尝试：排在第一位的作为默认工具，直接代入所有任务。后续可在具体任务里单独调整。</p>
+          <p class="settings-row-description" style="margin:0">按顺序尝试：排在第一位的作为默认工具，直接代入所有任务。后续可在具体任务里单独调整。工具的启用 / 登录在「外部智能体」里管理。</p>
           <ol id="tool-order" class="tool-order">${toolOrderMarkup(pending.tools ?? toolOrder())}</ol>
         </div></section>
       <section class="settings-subsection"><h3 class="settings-subsection-title">${roles[currentRole()][0]}默认 Skills</h3>
         <div class="settings-card pad"><div class="checks" style="margin-top:0">${skillChecks({skills:d.skills || {}})}</div>
           <p class="settings-row-description" style="margin:0">新建任务默认勾选这些规范；单个任务里仍可临时调整。规范正文在「Skills 仓库」里维护。</p></div></section>
-      <div class="between"><small class="hint">本机数据 · ${h(state.directory)}</small>${button('defaults-save','保存本机设置','check','primary')}</div>
+      <div class="between"><small class="hint">本机数据 · ${h(state.directory)}</small>${button('defaults-save','保存通用设置','check','primary')}</div>
     </form>`;
+}
+/* 设置中心「快捷键」：列出壳层与会话输入框当前真实注册的快捷键（见 workspace.js / ChatComposer.vue）。 */
+function shortcutsSection() {
+  const rows = [
+    ['折叠 / 展开主菜单', '⌘B', 'Ctrl+B', '会话页把更多宽度让给对话；状态记在本机。'],
+    ['设置中心搜索', '⌘F 或 ⌘,', 'Ctrl+F 或 Ctrl+,', '仅设置页；搜索结果按回车打开第一项。'],
+    ['返回 / 关闭', 'Esc', 'Esc', '设置页清空搜索；弹层与「…」菜单关闭；会话输入框关闭文件引用。'],
+    ['发送会话消息', 'Enter', 'Enter', 'Shift+Enter 换行；引用文件时 Enter / Tab 选中，↑↓ 切换。'],
+    ['打开子项目', 'Enter 或 Space', 'Enter 或 Space', '项目树里聚焦到子项目行时触发。'],
+  ];
+  return `${settingsHeader('快捷键', '当前版本注册的键盘快捷键。')}
+    <div class="settings-card pad shortcuts">
+      ${rows.map(([name, mac, win, note]) => `<div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">${h(name)}</div>
+        <p class="settings-row-description">${h(note)}</p></div>
+        <div class="settings-row-control"><span class="kbd-set"><kbd>${h(mac)}</kbd><small>${h(win)}</small></span></div></div>`).join('')}
+    </div>`;
 }
 const rootsMarkup = roots => roots.map(p=>`<div class="between root-line">
   <span class="path-text">${icon('code')}${h(p)}</span>${mini('root-remove','移除','trash',data(p))}</div>`).join('') || '<p class="hint">还没有登记代码目录。</p>';
@@ -713,7 +742,7 @@ async function projectAction(action,id,el) {
     return;
   }
   if (action==='defaults-save') {
-    const form=$('#workspace-form'), body=formData(form);
+    const form=$('#general-form') || $('#workspace-form'), body=formData(form);
     const checks = [...form.querySelectorAll('[name=selected]')];
     if (library && !library.error && checks.length) body.selected = checks.filter(c=>c.checked).map(c=>c.value);
     // The preferred tool (first in the order) becomes the personal default applied to every task.
@@ -721,10 +750,23 @@ async function projectAction(action,id,el) {
     body.tool = order[0];
     body.revision = state.defaults.revision;
     await post('defaults-save', body);
-    // 本机级设置（代码目录、工具顺序、提交者）保存在 local.json，与连接配置同一个入口保存。
+    // 6.0: code roots and the Git committer live in「本机工作区」(workspace-save); only the tool order
+    // is written here so the two forms never overwrite each other's pending edits.
+    await post('connections-save', {tool_order: order});
+    state.setup = (await post('setup-state')).setup;
+    pending = {};
+    state = await load();
+    markDirty(false);
+    await shell();
+    if (page === 'settings') showSettings();
+    return notice('通用设置已保存。');
+  }
+  if (action==='workspace-save') {
+    // 本机工作区：代码目录 + Git 提交者 → local.json（与连接配置同一入口，缺省字段保留已保存值）。
+    const body = formData($('#workspace-form'));
     const roots = pending.roots ?? knownPaths();
-    const device = {git_roots: roots, tool_order: order};
-    for (const key of ['git_name','git_email']) if (body[key] !== undefined) device[key] = body[key];
+    const device = {git_roots: roots};
+    for (const key of ['git_name','git_email']) if (body[key] !== undefined) device[key] = body[key].trim();
     const result = await post('connections-save', device);
     state.connections = result.settings;
     state.setup = (await post('setup-state')).setup;
@@ -733,9 +775,9 @@ async function projectAction(action,id,el) {
     if (typeof chatState !== 'undefined' && chatState) chatState.projects = [];
     state = await load();
     markDirty(false);
-    shell();
+    await shell();
     if (page === 'settings') showSettings();
-    return notice('本机设置已保存。');
+    return notice('本机工作区已保存。');
   }
   if (action === 'gitlab-refresh') {
     const foot = $('.side-edit-foot', $('#dialog-body'));

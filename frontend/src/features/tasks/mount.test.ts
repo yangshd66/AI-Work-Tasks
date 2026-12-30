@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { mountTasks } from './mount'
+import { resetAppPinia } from '../../app/pinia'
 import { useTasksStore } from './store'
 import type { WorkspaceTransport } from '../../api/workspaceClient'
 import type { TaskDetail, TaskRow } from './types'
@@ -36,6 +37,8 @@ function mount(transport: WorkspaceTransport) {
 afterEach(() => {
   mounts.forEach(m => m.unmount()); mounts.length = 0
   hosts.forEach(h => h.remove()); hosts.length = 0
+  // Every feature mount shares one Pinia (appPinia); a fresh one per test keeps cases independent.
+  resetAppPinia()
   document.dispatchEvent(new Event('aiw:test-done'))
 })
 
@@ -70,6 +73,23 @@ describe('tasks mount', () => {
     expect(slot).not.toBeNull()
     expect(el.querySelector('.task-hero h2')?.textContent).toContain('修复登录')
     for (const a of ['finish', 'develop', 'task-chat', 'config', 'archive', 'task-delete', 'goto-project']) expect(el.querySelector(`#detail [data-action=${a}]`), a).not.toBeNull()
+    // 6.0: the footer (save state + save / cancel / restore) is Vue and follows the shell's dirty flag.
+    const footer = el.querySelector('#detail footer')!
+    expect(footer).not.toBeNull()
+    expect(footer.querySelector('#save-state')?.textContent).toBe('已保存在本机')
+    expect(footer.querySelector('[data-action="save"]')?.textContent).toContain('保存')
+    expect(footer.querySelector('[data-action="cancel-new"]')).toBeNull()
+    m.setDirty(true)
+    await nextTick()
+    expect(footer.querySelector('#save-state')?.textContent).toBe('有未保存的修改')
+    m.setDirty(false)
+    await nextTick()
+    // An archived task offers restore only.
+    await m.showDetail('zt-18', { ...detail, archived: true })
+    expect(el.querySelector('#detail footer [data-action="restore"]')).not.toBeNull()
+    expect(el.querySelector('#detail footer [data-action="save"]')).toBeNull()
+    await m.showDetail('zt-18', detail)
+    expect(el.querySelector('#detail footer [data-action="save"]')).not.toBeNull()
     // The shell fills the slot with the legacy form; a later Vue update (sync seed, day hours) must keep it.
     const form = document.createElement('form'); form.id = 'legacy-form'; form.innerHTML = '<input name="name" value="未保存的输入">'
     slot!.appendChild(form)
@@ -108,6 +128,12 @@ describe('tasks mount', () => {
     expect(el.querySelector('.task-hero h2')?.textContent).toBe('新建任务')
     expect(el.querySelector('#task-legacy-slot')).not.toBeNull()
     expect(el.querySelector('#legacy-form')).toBeNull()
+    // New-task footer: cancel + create (primary), never save / restore.
+    const footer = el.querySelector('#detail footer')!
+    expect(footer.querySelector('#save-state')?.textContent).toBe('尚未创建')
+    expect(footer.querySelector('[data-action="cancel-new"]')).not.toBeNull()
+    expect(footer.querySelector('[data-action="save"]')?.textContent).toContain('创建任务')
+    expect(footer.querySelector('[data-action="restore"]')).toBeNull()
     expect(m.resume()).toBe('zt-18')
     await nextTick()
     expect(el.textContent).toContain('正在读取任务')

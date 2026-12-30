@@ -62,7 +62,7 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 **Vue ↔ 壳层的两种衔接方式。**
 
-- 槽位模式（任务页）：Vue 只渲染列表、筛选与 hero，并输出一个空的 `<div id="task-legacy-slot">`；壳层把旧版编辑表单 / 工时区 / footer 的 HTML 填进去。模板里该 slot 无子节点，Vue 不会 patch 其内容，**用户未保存的输入在 Vue 重渲染后依然保留**。为此 `showDetail(key, detail, message)` 与 `rendered()` 返回 `Promise`（`await nextTick()`），壳层 `await` 之后再填 slot。工作台的能力评分卡同理通过 `#score-slot`（`display: contents`）由壳层注入。
+- 槽位模式（任务页）：Vue 渲染列表、筛选、hero 与 footer（保存状态 / 保存 / 取消 / 恢复，`TaskFooter.vue`），并输出一个空的 `<div id="task-legacy-slot">`；壳层把旧版编辑表单 / 工时区的 HTML 填进去。模板里该 slot 无子节点，Vue 不会 patch 其内容，**用户未保存的输入在 Vue 重渲染后依然保留**。为此 `showDetail(key, detail, message)` 与 `rendered()` 返回 `Promise`（`await nextTick()`），壳层 `await` 之后再填 slot。工作台的能力评分卡同理通过 `#score-slot`（`display: contents`）由壳层注入。
 - 事件桥：Vue → 壳层用 `document.dispatchEvent(new CustomEvent(...))`：`aiw:task-open {key}`（行点击后由壳层读详情）、`aiw:bug-bound {id,key}` / `aiw:bug-resolved {id,message}`（写回成功后壳层刷新通知）、`aiw:syncing {syncing}`（壳层 `synchronize()` 开始 / 结束时通知共享同步 store 显示 spinner）。按钮一律保留 `data-action` / `data-id`，让旧 `dispatch` 继续处理归档、删除、完成、进入会话等已有弹窗；Vue 内的搜索框加 `data-vue="1"` 让旧 `#search` 监听器跳过。需要 Vue 内部触发写回的场景（Bug 关联 / 解除 / 解决）用 `InjectionKey`（`bugs/actions.ts`，因 `<script setup>` 不能导出）由 `mount.ts` 提供实现，避免组件直接依赖壳层。
 
 **统一同步。** 服务端 `sync-all` 用同一个禅道客户端（60s 缓存）一次完成 `connections.sync → merge_project_work → bugs + annotate_bugs`，`record_sync` 持久化到 `state.sync`；登录后 `autoSyncAfterLogin` 后台调用，各页面从同一份快照读取，不重复请求。前端 `features/work-index/sync.ts` 的 `useSyncStore` 是唯一的同步状态源（`meta / syncing / error / updatedAt / failed`，`run()` 复用 in-flight Promise），工作台、任务页、Bug 页和状态栏 `#sb-sync`（`mountSyncStatus`）都读它，因此一处刷新全部同步显示。Bug 归属由 `annotate_bugs` 给出 `bound`（人工绑定 `auto=false` 优先于自动识别）与 `owner`（`{profile_id, product_id, by}`）；无法核实的归属只报告不猜，写回禅道一律需要用户在对话框中明确确认。
@@ -71,7 +71,23 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 **测试方式。** 纯规则（筛选、归属、周视图、状态文案）在 `selectors.test.ts` 中直接测；挂载行为用 `/* @vitest-environment jsdom */` 的 `mount.test.ts`：以 `createApp` + `createPinia` 挂载真实页面组件，用 fake transport 返回与 Python 端同形的脱敏载荷，按壳层同样的顺序「先 mount 再 configure」，断言 `data-action` 可被旧分发器识别、slot 存在且不被 patch、错误可见且保留旧数据。jsdom 不实现 `<dialog>.showModal()`，测试文件内以 polyfill 设置 `open` 属性。服务端 `tests/test_workspace.py::WorkspaceTests` 覆盖 `sync-all` 的拒绝路径（未连接禅道时不得写盘）。
 
-**已知后续。** 旧版 Bug 页的回退 markup 与函数（`bugsListHTML` 等）仍在 `workspace.js` 中，待确认所有安装都带 bundle 后可删；任务编辑表单与工时区仍是旧 markup 经 slot 注入，是下一步迁入 `features/tasks/components/` 的候选；能力评分卡仍由旧接口渲染。
+**已知后续。** 旧版 Bug 页的回退 markup 与函数（`bugsListHTML` 等）仍在 `workspace.js` 中，待确认所有安装都带 bundle 后可删；任务编辑表单与工时区仍是旧 markup 经 slot 注入（工时草稿由壳层 `collectWeekRows` 直接读 DOM，迁入 Vue 需先把草稿搬进 store），是下一步迁入 `features/tasks/components/` 的候选；能力评分卡仍由旧接口渲染。
+
+## 应用壳层与设置中心（6.0）
+
+**统一根应用。** `frontend/src/app/` = `main.ts`（`mountApp`）+ `App.vue` + `router.ts` + `shellStore.ts` + `pinia.ts` + `layouts/`。壳层 `shell()` 在有 bundle 且首次配置就绪时调用 `mountApp(#app, icons, snapshot)` **只挂一次**；之后每次 `shell()` 只 `update(snapshot)` + `setPage(page, key)` + `await rendered()`，不再 `app.innerHTML` 整页重建。`#page-actions` / `#week-caption` / `#content` / `#settings-body` 由 Vue 布局留空，壳层同步填充；业务页面仍经各 `features/<x>/mount` 挂进 `#content`。bundle 缺失、角色未选或首次配置未完成时走原有 `innerHTML` 回退分支（`rolePicker()` / `setupPage()` 不变）。
+
+**共享状态。** `app/pinia.ts` 导出单例 `appPinia()`，根应用与所有 feature mount 共用同一个 Pinia，因此 `useSyncStore` / `useAccountsStore` 在工作台、任务页、Bug 页、设置 → 账号 和状态栏之间天然同步，切页不重复请求。壳层把账号读数经 `appMount.accounts(state)` 直推共享 store；`markDirty()` 经 `tasksMount.setDirty()` 驱动任务页 footer 文案。
+
+**路由。** `router.ts` 用 `createWebHashHistory`（兼容本地 Python 服务），路由名即页面键：`home / tasks / task(/tasks/:key) / bugs / profiles / profile(/profiles/:id) / sessions / session(/sessions/:id) / settings / settings-section(/settings/:section)`；组件为透传，页面渲染仍由 feature mount 负责。壳层 ↔ 路由双向桥接：`navigate()` 调 `syncRoute(push)` 写入路由（跨页 `push`、页内选区 `replace`）；`router.afterEach → onRouteChanged(to)` 把前进 / 后退 / 深链转回 `navigate(page, key)`，`routing` 标志防止循环，`leave()` 拒绝未保存离开时 `router.replace` 回退历史。`week` / `scope` 继续作为 query 参数由各 feature 读取。
+
+**布局。** `layouts/MainLayout.vue` 复用 `.shell / aside / nav / .page-head / .statusbar` 类名和既有折叠（`.shell.folded`）规则，导航按钮保留 `data-action="nav"` 让 `dispatch` 继续执行 `leave()` 守卫；⌘B 经 `appMount.setFolded()` 写入 `shellStore.folded` 并持久化 `aiw.nav.folded`。`layouts/SettingsLayout.vue` 是独立全屏布局（无主菜单）：左列「返回」+ 搜索（⌘F / ⌘,）+ 分组导航，右列 `#settings-body` 由壳层按分区填充；分区键即路由名，`SETTINGS_GROUPS` 定义五组：个性化（外观 / 通用设置 / 快捷键）、工作区（本机工作区 / 连接配置）、智能体（外部智能体 / 账号与用量 / Skills 仓库）、数据管理（已归档任务）、其他（关于与更新）。「返回」目标由 `shellStore.returnTo` 记录（`setPage` 进入设置时写入），`settings-back` 动作经 `leave()` 后 `navigate(returnTo.page, returnTo.key)` 恢复进入前的页面与选中项。
+
+**分区归属。** 6.0 把个人习惯类设置归入「通用设置」（开发软件 / 默认模型 / AI 工具优先级 / 默认 Skills → `defaults-save`），「本机工作区」只保留代码目录与 Git 提交者（`workspace-save` → `connections-save` 部分字段），「快捷键」列出壳层与会话输入框真实注册的快捷键；「连接配置」的「本机 Git」只做跳转。所有分区都是现有能力，没有占位页。
+
+**状态栏。** `layouts/StatusBar.vue` 直接内嵌 `UsageStrip` 与 `SyncStatus`（共享 store），显示软件 / 智能体更新、今日 / 本周 / 本月工时（本月进度以 8h × 当月已过工作日为基准）和快捷动作；`.sb-month` / 智能体文案在 ≤1250px 收起，用量条名称在 ≤1050px 收起。
+
+**壳层回归测试。** `frontend/src/legacy/shell.test.ts` 在 Node 环境显式 `new JSDOM()` 并 `eval` 真实的 `task-scope.js` + `workspace-projects.js` + `workspace.js`，验证登录后只发一次 `sync-all`、手动同步仍走 `sync`、账号页在首次 / 切换 / 重建后都恰好挂载一个 Vue 节点。端到端用 jsdom 加载真实服务页面与真实 bundle（只伪造 `/api/workspace` 的就绪标志），覆盖菜单、设置分区、返回、⌘B、深链、前进后退、无重复挂载。
 
 ## 迁移顺序及验收门槛
 

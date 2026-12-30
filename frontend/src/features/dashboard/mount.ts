@@ -1,5 +1,5 @@
 import { createApp, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import DashboardPage from './components/DashboardPage.vue'
 import { useDashboardStore, type DashboardSeed } from './store'
 import { ICONS_KEY } from '../../shared/composables/useIcons'
@@ -22,7 +22,7 @@ export interface DashboardMount {
  * rendering. */
 export function mountDashboard(el: Element, icons: Record<string, string>, transport: WorkspaceTransport, seed: DashboardSeed): DashboardMount {
   const app = createApp(DashboardPage, { icons })
-  app.use(createPinia())
+  app.use(appPinia())
   app.provide(ICONS_KEY, icons)
   app.mount(el)
   const store = useDashboardStore()

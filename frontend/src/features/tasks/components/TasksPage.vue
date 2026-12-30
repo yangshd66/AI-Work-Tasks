@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted } from 'vue'
 import { useTasksStore } from '../store'
+import type { TaskDetail } from '../types'
 import TaskListPane from './TaskListPane.vue'
 import TaskHero from './TaskHero.vue'
+import TaskFooter from './TaskFooter.vue'
 import LoadingBlock from '../../../shared/components/LoadingBlock.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import SyncStatus from '../../../shared/components/SyncStatus.vue'
@@ -34,6 +36,8 @@ const emptyText = computed(() => (store.seed.zentaoReady ? '读取指派给你�
 /** The shell sets this while the legacy "new task" form is open (``select('')`` is not enough: it
  * also means "nothing selected"). */
 const creating = computed(() => store.creating)
+/** Virtual (unsaved) task for the footer while the legacy "new task" form is open. */
+const newTask = computed<TaskDetail>(() => ({ key: '', revision: '', id: '', name: '', stage: '', history: [] }))
 </script>
 <template>
   <div class="split" id="tasks-split">
@@ -44,19 +48,21 @@ const creating = computed(() => store.creating)
       <p v-else-if="store.detailError" class="warning">{{ store.detailError }}</p>
       <template v-else-if="store.detail">
         <TaskHero :task="store.detail" />
-        <!-- The shell renders the legacy edit form + weekly hours + footer into this slot. Vue never
-             patches its children (the slot is empty in the template), so unsaved input survives. -->
+        <!-- The shell renders the legacy edit form + weekly hours into this slot. Vue never patches
+             its children (the slot is empty in the template), so unsaved input survives. -->
         <div id="task-legacy-slot"></div>
+        <TaskFooter :task="store.detail" />
       </template>
       <EmptyState v-else-if="!store.selected && !creating" :title="emptyTitle" :text="emptyText">
         <button v-if="store.seed.zentaoReady" type="button" class="primary" data-action="sync"><BaseIcon :path="icons.sync || ''" />同步禅道</button>
         <button v-else type="button" class="primary" data-action="nav" data-id="settings" data-section="connections"><BaseIcon :path="icons.link || ''" />连接禅道</button>
         <button type="button" data-action="new"><BaseIcon :path="icons.plus || ''" />新建本机任务</button>
       </EmptyState>
-      <!-- 新建任务：壳层把旧版表单渲染进这个 slot（与编辑态共用同一套表单与弹窗）。 -->
+      <!-- 新建任务：壳层把旧版表单渲染进这个 slot（与编辑态共用同一套表单与弹窗）；footer 由 Vue 渲染。 -->
       <template v-else-if="creating">
         <div class="task-hero"><div class="between title"><div><div class="byline">本机任务</div><h2>新建任务</h2></div></div></div>
         <div id="task-legacy-slot"></div>
+        <TaskFooter :task="newTask" />
       </template>
     </section>
   </div>

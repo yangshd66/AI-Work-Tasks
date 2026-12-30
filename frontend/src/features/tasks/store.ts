@@ -19,6 +19,8 @@ export const useTasksStore = defineStore('tasks', () => {
   const detail = shallowRef<TaskDetail | null>(null)
   const detailLoading = ref(false)
   const detailError = ref('')
+  /** Unsaved edits in the (legacy) form; the shell reports it so the footer line stays truthful. */
+  const dirty = ref(false)
   const dayHours = shallowRef<Record<string, { written: number; draft: number }>>({})
   const dayDate = ref('')
   const syncStore = useSyncStore()
@@ -141,8 +143,9 @@ export const useTasksStore = defineStore('tasks', () => {
   const selectedStatus = computed(() => (selectedTask.value ? statusLabel(selectedTask.value) : ''))
 
   return {
-    transport, seed, filters, rowLimit, selected, creating, detail, detailLoading, detailError, syncStore,
+    transport, seed, filters, rowLimit, selected, creating, detail, detailLoading, detailError, dirty, syncStore,
     tasks, filtered, shown, counts, projects, weeks, hasAny, selectedTask, heroHours, selectedStatus,
-    configure, replace, setFilter, setWeek, shiftWeek, reset, more, open, startCreating, showDetail, resume, applyFilters, refresh, loadDay
+    configure, replace, setFilter, setWeek, shiftWeek, reset, more, open, startCreating, showDetail, resume, applyFilters, refresh, loadDay,
+    setDirty: (next: boolean) => { dirty.value = next }
   }
 })

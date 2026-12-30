@@ -563,6 +563,8 @@ function closeModal(force=false) {
 }
 function markDirty(value=true) {
   dirty = value;
+  // 6.0: the Vue footer owns #save-state on the task page (reads the store); legacy pages keep the label.
+  if (tasksMount) tasksMount.setDirty(value);
   const label = $('#save-state');
   if (label) label.textContent = value ? '有未保存的修改' : '已保存在本机';
 }
@@ -865,6 +867,9 @@ function accountsPayload() {
 }
 function updateAccounts(next) {
   accountsState = next;
+  // 6.0: the shared Pinia store is the single source for both the Settings → 账号 page and the status
+  // bar's quota strip, so push there first; the per-element mounts only matter for the no-bundle fallback.
+  if (appMount) appMount.accounts(accountsPayload());
   if (accountsMount && accountsState) accountsMount.update(accountsPayload());
   if (usageMount && accountsState) usageMount.update(accountsPayload());
 }
@@ -895,23 +900,20 @@ function legacyUsageStripHTML() {
   return `<button type="button" id="sb-usage" class="sb-item" data-action="nav" data-id="settings" data-section="accounts" data-tip="${h(accountTip)}">
         ${icon('account')}账号 <b>${h(accountLabel)}</b> ${accountUsageHTMLStatus}</button>`;
 }
-function shell() {
-  const role = currentRole();
-  // Every shell rebuild replaces the DOM: drop the Vue instances that lived in it first.
-  unmountAccounts();
-  unmountUsage();
-  unmountSyncStrip();
-  unmountChat();
-  unmountFeaturePages();
-  if (!role || page === 'roles') return rolePicker();
-  if (!state.setup?.ready) return setupPage();
-  const active = openTaskCount(state.week);
-  const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
-    class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
-  const list = isList();
-  const missing = missingCore();
-  const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
-  const headerActions = {
+/* 6.0：壳层框架（侧栏 / 页面头 / 状态栏）由 Vue 根应用渲染（frontend/src/app + layouts）。
+   ``shell()`` 首次调用 ``mountApp`` 挂到 #app，之后只推送快照与当前页，再 ``rendered()`` 后填
+   ``#page-actions`` / 周标题。不再 ``app.innerHTML`` 整体重建，所以 Pinia 状态、会话流与已挂载的
+   Vue 页面在导航间保持；无 bundle 时回退旧 markup。 */
+let appMount = null;
+function shellSnapshot() {
+  return {
+    app: state.app, role: currentRole(), today: state.today, week: state.week, setup: state.setup,
+    connections: state.connections, usage: state.usage, tasks: state.tasks, sync: state.sync,
+    agents_brief: state.agents_brief, app_update: appUpdate || state.app_update, directory: state.directory,
+  };
+}
+function headerActionsHTML() {
+  return {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
     bugs:button('bugs-refresh',bugsLoading?'读取中…':'刷新 Bug','sync','quiet',bugsLoading?'disabled':'') + (state.connections.zentao_ready ? button('day-open','今日工时','clock','quiet',data(state.today)) : ''),
@@ -921,7 +923,50 @@ function shell() {
     overview:button('admin-refresh','刷新总览','sync','quiet'),
     competence:button('competence-export','导出 CSV','notes','quiet') + button('competence-refresh','刷新数据','sync','quiet'),
     company:button('connections-save','保存公司设置','check','primary'),
-  };
+  }[page] || '';
+}
+function syncShellProgress() {
+  // Reflect the manual ``syncing`` flag on every Vue-rendered sync button (the layout owns them now).
+  appMount?.setSyncing(syncing);
+}
+async function shell() {
+  const role = currentRole();
+  if (role && state.setup?.ready && window.AIWFrontend?.mountApp) {
+    // Vue owns the frame. The content area's Vue instances are dropped before the shell re-fills it.
+    unmountAccounts(); unmountUsage(); unmountSyncStrip(); unmountChat(); unmountFeaturePages(); unmountProjects();
+    if (!appMount) {
+      unmountProjects();
+      appMount = window.AIWFrontend.mountApp(app, icons, shellSnapshot());
+      appMount.router.afterEach(to => { onRouteChanged(to); });
+    } else {
+      appMount.update(shellSnapshot());
+    }
+    appMount.setPage(page, page === 'settings' ? settingsSection : (page === 'tasks' ? (task?.key || '') : ''));
+    // The frame must exist before the page functions fill #content / #page-actions.
+    await appMount.rendered();
+    const actions = $('#page-actions');
+    if (actions) actions.innerHTML = headerActionsHTML();
+    const caption = $('#week-caption');
+    if (caption) caption.textContent = page === 'tasks' ? (weekLabel(viewWeek || state.week) + ((viewWeek || state.week) === state.week ? ' · 本周' : '')) : '';
+    syncShellProgress();
+    return;
+  }
+  // ---- legacy fallback (bundle missing / first-run gates): rebuild the whole frame ----
+  unmountAccounts();
+  unmountUsage();
+  unmountSyncStrip();
+  unmountChat();
+  unmountFeaturePages();
+  unmountProjects();
+  if (!role || page === 'roles') return rolePicker();
+  if (!state.setup?.ready) return setupPage();
+  const active = openTaskCount(state.week);
+  const nav = (key, symbol, extra='') => `<button type="button" data-action="nav" ${data(key)}
+    class="nav ${page === key ? 'active' : ''}">${icon(symbol)}${pages[key]}${extra}</button>`;
+  const list = isList();
+  const missing = missingCore();
+  const settingsDot = missing.length ? '<b class="dot" title="有核心配置未完成"></b>' : '';
+  const headerActions = headerActionsHTML();
   app.innerHTML = `<div class="shell${navFolded() ? ' folded' : ''}"><aside>${brand()}
     ${isAdmin() ? `<nav>
       <small>管理视角</small>
@@ -944,7 +989,7 @@ function shell() {
       </button>
     </div>
   </aside>
-  <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions[page] || ''}</div></header>
+  <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions}</div></header>
   <div id="content" class="${list ? 'split' : page === 'sessions' ? 'chat-host' : 'scroll'}"></div></main>
   ${statusbar()}</div>`;
   // The shell replaced the whole DOM: re-mount the Vue status-bar strips on the fresh elements.
@@ -983,6 +1028,39 @@ function resetFilters(keepWeek=false) {
   if (!keepWeek) viewWeek = state.week;
   rowLimit=80;
 }
+/* ---- 路由（hash 模式，frontend/src/app/router.ts）------------------------------------------
+   导航入口仍是 ``navigate()``：它设置壳层变量后调用 ``syncRoute`` 把 hash 对齐（#tasks/<key>、
+   #settings/<section>），由 Vue Router 记录历史；浏览器后退 / 前进触发 ``onRouteChanged``，
+   再回到 ``navigate()`` 挂载对应页面。``routing`` 标志避免两边互相触发。 */
+let routing = false;
+function routeKey(next, key) {
+  if (next === 'settings') return settingsTitle[key] ? key : '';
+  if (next === 'tasks') return key || '';
+  return key || '';
+}
+function syncRoute(push) {
+  if (!appMount) return;
+  const target = routeKey(page, page === 'settings' ? settingsSection : (page === 'tasks' ? (task?.key || tasksPendingKey || '') : ''));
+  const location = window.AIWFrontend.locationFor(page, target);
+  routing = true;
+  try {
+    if (push) void appMount.router.push(location).catch(() => {});
+    else void appMount.router.replace(location).catch(() => {});
+  } finally { routing = false; }
+}
+/* Browser Back / Forward (or a hash typed by hand): reconcile the shell with the new route. */
+async function onRouteChanged(to) {
+  if (routing) return;
+  const target = window.AIWFrontend.routeTarget(to);
+  if (!target.page || (target.page === page && target.key === (page === 'settings' ? settingsSection : ''))) return;
+  if (!leave()) {
+    // The user declined leaving an unsaved form: undo the history step.
+    routing = true;
+    try { void appMount.router.replace({ path: to.fullPath }).catch(() => {}); } finally { routing = false; }
+    return;
+  }
+  await navigate(target.page, target.key);
+}
 async function navigate(next, key='', creating=false) {
   clearTimeout(searchTimer);
   generation++;
@@ -1000,7 +1078,10 @@ async function navigate(next, key='', creating=false) {
   unmountProjects();
   unmountChat();
   if (next !== 'sessions' && modal.dataset.type === 'login') closeModal(true);
-  shell();
+  // Keep the URL in step (hash deep links: #tasks/<key>, #settings/<section> …). ``push`` when the
+  // user moved to another page (so Back / Forward work), ``replace`` for an in-page selection change.
+  syncRoute(!creating && previous !== next);
+  await shell();
   // Before the first-run setup is complete there is nothing to navigate to.
   if (!currentRole() || page === 'roles' || !state.setup?.ready) return;
   if (creating) return;
@@ -1050,7 +1131,9 @@ async function navigate(next, key='', creating=false) {
   if (page === 'profiles') return key && projectById(key) ? showProject(key) : showProfiles();
   if (page === 'settings') {
     if (settingsSection === 'skills' && !library) {
-      $('#content').innerHTML = loading('正在读取规范…');
+      // Vue layout has no #content on this screen; the loading line goes into the section body.
+      const host = $('#settings-body') || $('#content');
+      if (host) host.innerHTML = loading('正在读取规范…');
       await readLibrary();
     }
     if (page === 'settings') return showSettings();
@@ -1957,15 +2040,15 @@ function renderTask(keepPosition=false) {
         ${button('week-submit','写入禅道','check','primary','hidden')}
       </div>
       <p class="warning" id="week-feedback" role="status" aria-live="polite" hidden></p>
-    </section>
-    <footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
+    </section>`;
+  const footer = `<footer><small id="save-state">${t.archived?'已归档，仅供查看':t.key?'已保存在本机':'尚未创建'}</small>
       <div class="actions">${footerActions(t)}</div></footer>`;
   if (tasksMount && $('#task-legacy-slot')) {
-    // Vue 已渲染 hero（或新建态的空 slot）；旧版表单 / 工时区 / footer 渲染进它预留的 slot
+    // Vue 已渲染 hero 与 footer（保存状态 / 保存 / 取消 / 恢复）；旧版表单 / 工时区渲染进它预留的 slot
     // （Vue 不会 patch 该 slot 的子节点，未保存的输入因此得以保留）。
     $('#task-legacy-slot').innerHTML = form;
   } else {
-    detail.innerHTML = `${hero}${form}`;
+    detail.innerHTML = `${hero}${form}${footer}`;
   }
   wireSearchSelects(detail);
   updateContext();
@@ -2661,13 +2744,14 @@ function cards() {
     blank('暂无规范','可以添加一份团队共同维护的 Skill。',button('skill','新建 Skill','plus','primary')));
 }
 /* ========== 设置中心：左侧分组导航 + 右侧分段内容（结构取自 Antumi） ========== */
-const settingsTitle = {appearance:'外观', workspace:'本机工作区', archive:'已归档任务', skills:'Skills 仓库', agents:'外部智能体', accounts:'账号', connections:'连接配置', about:'关于'};
+/* 分区键名即路由名（#settings/<section>），与 Vue ``shellStore.SETTINGS_GROUPS`` 保持一致。 */
+const settingsTitle = {appearance:'外观', general:'通用设置', shortcuts:'快捷键', workspace:'本机工作区', connections:'连接配置', agents:'外部智能体', accounts:'账号与用量', skills:'Skills 仓库', archive:'已归档任务', about:'关于与更新'};
 const settingsGroups = [
-  ['个性化', [['appearance', '外观', 'pen'], ['workspace', '本机工作区', 'code']]],
-  ['数据', [['archive', '已归档任务', 'archive']]],
-  ['扩展', [['skills', 'Skills 仓库', 'books'], ['agents', '外部智能体', 'ai'], ['accounts', '账号', 'account']]],
-  ['连接与设备', [['connections', '连接配置', 'link']]],
-  ['其他', [['about', '关于', 'notes']]],
+  ['个性化', [['appearance', '外观', 'pen'], ['general', '通用设置', 'settings'], ['shortcuts', '快捷键', 'code']]],
+  ['工作区', [['workspace', '本机工作区', 'laptop'], ['connections', '连接配置', 'link']]],
+  ['智能体', [['agents', '外部智能体', 'ai'], ['accounts', '账号与用量', 'account'], ['skills', 'Skills 仓库', 'books']]],
+  ['数据管理', [['archive', '已归档任务', 'archive']]],
+  ['其他', [['about', '关于与更新', 'notes']]],
 ];
 const paletteName = id => (palettes.find(([key]) => key === id) || palettes[0])[1];
 const schemeName = id => ({light:'浅色', dark:'深色', system:'跟随系统'}[id] || '跟随系统');
@@ -2857,6 +2941,9 @@ function chatsNav() {
 const NAV_FOLD_KEY = 'aiw.nav.folded';
 const navFolded = () => { try { return localStorage.getItem(NAV_FOLD_KEY) === '1'; } catch { return false; } };
 function toggleNavFolded() {
+  // 6.0: the fold state lives in the Vue shell store (the layout binds ``.folded`` from it); the
+  // legacy class toggle stays for the no-bundle fallback.
+  if (appMount) { appMount.setFolded(!appMount.folded()); return; }
   const next = !navFolded();
   try { localStorage.setItem(NAV_FOLD_KEY, next ? '1' : '0'); } catch {}
   const shellEl = $('.shell');
@@ -3048,7 +3135,7 @@ async function finishLogin() {
     if (page === 'settings' && settingsSection === 'accounts') { updateAccounts(await post('accounts-state')); }
     state = await load();
     // Rebuild the shell first (it replaces #content), then paint the current page's content.
-    shell();
+    await shell();
     if (page === 'settings') showSettings();
     // The shell re-render dropped the Vue chat screen; mount a fresh one, which reloads providers.
     if (page === 'sessions') { showSessions(chatPendingKey); chatPendingKey = ''; }
@@ -3280,10 +3367,9 @@ function connectionsSection() {
       ${service('zentao','禅道','zentao_password','登录密码',c.has_password,true)}
       ${service('gitlab','GitLab','gitlab_token','只读 API Token',c.has_token,false)}
       <section class="settings-card pad"><h2>本机 Git${mark(!c.git_root)}</h2>
-        <p class="settings-row-description">影响每日工时的 Git 提交归集。代码目录在「设置 → 本机工作区」里统一登记，可添加多个工作区（前端、ACX 等后端微服务、其他定制分支）。</p>
+        <p class="settings-row-description">影响每日工时的 Git 提交归集。代码目录和提交者姓名 / 邮箱在「设置 → 本机工作区」里统一登记。</p>
         <div class="between"><small>${(c.git_roots || (c.git_root?[c.git_root]:[])).length} 个代码目录${c.git_root?' · '+h(c.git_root):''}</small>
-          ${button('nav','去登记目录','arrow','text',data('settings')+' data-section="workspace"')}</div>
-        <div class="grid">${input('git_name','提交者姓名',c.git_name,'默认使用仓库配置')+input('git_email','提交者邮箱',c.git_email,'默认使用仓库配置')}</div></section>
+          ${button('nav','去登记目录','arrow','text',data('settings')+' data-section="workspace"')}</div></section>
       <section class="settings-card pad"><h2>飞书发布</h2>
         ${input('feishu_webhook','飞书自定义机器人 Webhook',c.feishu_webhook || '','https://open.feishu.cn/open-apis/bot/v2/hook/…','autocomplete="off"')}
         <p class="settings-row-description">可选。在飞书群「设置 → 群机器人 → 添加自定义机器人」获取。用于日报发布，发布前仍需人工确认。</p></section>
@@ -3412,6 +3498,8 @@ async function installAppUpdate() {
 }
 function settingsBody() {
   if (settingsSection === 'workspace') return workspaceSection();
+  if (settingsSection === 'general') return generalSection();
+  if (settingsSection === 'shortcuts') return shortcutsSection();
   if (settingsSection === 'archive') return archiveSection();
   if (settingsSection === 'skills') return skillsSection();
   if (settingsSection === 'agents') return agentsSection();
@@ -3425,11 +3513,20 @@ function renderSettingsBody() {
   if (!body) return;
   unmountAccounts();
   body.innerHTML = settingsBody();
-  const nav = $('.settings-nav');
-  if (nav) nav.outerHTML = settingsNav();
+  // The Vue ``SettingsLayout`` owns ``#settings-nav`` (highlight follows the store); only the legacy
+  // no-bundle layout re-renders its own nav here. Never patch Vue's DOM from the shell.
+  if (appMount) appMount.setSettingsSection(settingsSection);
+  else { const nav = $('.settings-nav'); if (nav) nav.outerHTML = settingsNav(); }
   if (page === 'settings' && settingsSection === 'skills') cards();
+  mountAccountsPage();
+}
+/* 挂载设置 → 账号的 Vue 页面。无论 ``accountsState`` 是否已缓存、是首次进入还是切换分类后回来，
+   ``showSettings`` / ``renderSettingsBody`` 重建了 ``#accounts-vue`` 都要重新挂载，否则页面空白。 */
+function mountAccountsPage() {
   const host = $('#accounts-vue');
-  if (host) accountsMount = window.AIWFrontend.mountAccounts(host, icons, accountsPayload());
+  if (!host || !window.AIWFrontend?.mountAccounts) return;
+  unmountAccounts();
+  accountsMount = window.AIWFrontend.mountAccounts(host, icons, accountsPayload());
 }
 async function loadAgents() {
   try { agentsState = await post('agents-state'); } catch (error) { agentsState = {agents: [], installed: 0, enabled: 0, error: error.message}; }
@@ -3471,15 +3568,27 @@ async function checkAgentUpdates(b) {
     if (agentsState) agentsState = {...agentsState, checking: false};
     notice(error.message, true);
   }
-  if (page === 'settings') { shell(); showSettings(); }
+  if (page === 'settings') { await shell(); showSettings(); }
 }
 function showSettings() {
   if (!settingsTitle[settingsSection]) settingsSection = 'appearance';
   if (settingsSection === 'workspace') pending = {};
-  $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
-    <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
+  unmountAccounts();
+  const body = $('#settings-body');
+  if (body) {
+    // 6.0 Vue layout: the frame (search + grouped nav +「返回」) is ``SettingsLayout``; only the
+    // section body is ours. Nothing here touches ``#content`` (it does not exist on this screen).
+    body.innerHTML = settingsBody();
+    appMount?.setSettingsSection(settingsSection);
+  } else {
+    $('#content').innerHTML = `<div class="settings-layout">${settingsNav()}
+      <div class="settings-content"><div class="settings-inner" id="settings-body">${settingsBody()}</div></div></div>`;
+  }
   if (settingsSection === 'agents' && !agentsState) loadAgents();
-  if (settingsSection === 'accounts' && !accountsState) loadAccounts();
+  if (settingsSection === 'accounts') {
+    // 已缓存时也必须挂载 Vue（loadAccounts 只在首次读取后调用 renderSettingsBody）。
+    if (!accountsState) loadAccounts(); else mountAccountsPage();
+  }
   if (settingsSection === 'skills' || settingsSection === 'workspace') {
     if (!library) {
       readLibrary().then(() => {
@@ -3748,26 +3857,35 @@ async function chooseRole(role) {
    and nothing is awaited by navigation, so the page never blocks on the VPN. The manual
    「同步禅道」/「同步禅道归属」/「刷新 Bug」buttons stay and share the same guards. */
 let autoSyncJob = null;
-/* 登录后的后台同步：走统一的 ``sync-all``（任务 → 项目树归属 → Bug），一次请求、一次持久化摘要。
-   完成后把最新快照推给当前挂载的 Vue 页面；任何一步失败都只记录在 ``state.sync``，不阻塞页面。 */
+/* 登录后的后台同步：只走统一的 ``sync-all``（任务 → 项目树归属 → Bug），一次请求、一次持久化摘要。
+   完成后把最新快照推给当前挂载的 Vue 页面；任何一步失败都只记录在 ``state.sync``，不阻塞页面。
+   手动「同步禅道」按钮（需要拿到导入结果的 keys）与「导入任务」仍走 ``synchronize()``。 */
 function autoSyncAfterLogin() {
   // Personal workbench only: the admin console has its own 「刷新工作流」 and no personal task list.
   if (autoSyncJob || isAdmin() || !state.setup?.ready || !state.connections?.zentao_ready) return autoSyncJob;
   autoSyncJob = (async () => {
+    syncing = true;
+    document.dispatchEvent(new CustomEvent('aiw:syncing', { detail: { syncing: true } }));
     try {
-      if (!syncing) await synchronize(undefined, {background:true});
-      try {
-        await post('sync-all',{background:true});
-        state = await load();
-        if (dashboardMount) dashboardMount.update(dashboardSeed());
-        if (tasksMount) tasksMount.update(tasksSeed());
-        if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
-        if (page === 'profiles' && typeof projectList === 'function') projectList();
-      } catch { /* background: stay quiet, the manual buttons surface errors */ }
+      await post('sync-all',{background:true});
+      await afterSyncAll();
     } catch { /* background: stay quiet, the manual buttons surface errors */ }
-    finally { autoSyncJob = null; }
+    finally {
+      syncing = false;
+      document.dispatchEvent(new CustomEvent('aiw:syncing', { detail: { syncing: false } }));
+      autoSyncJob = null;
+    }
   })();
   return autoSyncJob;
+}
+/* ``sync-all`` 落盘后：重读本机快照并推给各 Vue 页面（它们各自持有快照，再按需重读 pipeline / Bug）。 */
+async function afterSyncAll() {
+  state = await load();
+  board = overview = null;
+  if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
+  if (tasksMount) tasksMount.update(tasksSeed());
+  if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
+  if (page === 'profiles' && typeof projectList === 'function') projectList();
 }
 async function taskAction(action,id,b) {
   switch (action) {
@@ -4103,7 +4221,7 @@ async function dispatch(b) {
       }
       agentsState = await post('agent-toggle', {id, enabled});
       state = await load();
-      shell();
+      await shell();
       showSettings();
       await reloadChatProviders();
       notice(enabled ? '已启用（请确认已登录并可正常使用）。' : '已停用该外部智能体。');
@@ -4136,7 +4254,7 @@ async function dispatch(b) {
       const enabled = b.getAttribute('aria-checked') !== 'true';
       updateAccounts(await post('accounts-autoswitch', {enabled}));
       state = await load();
-      shell();
+      await shell();
       showSettings();
       notice(enabled ? '已开启自动切换账号。' : '已关闭自动切换账号。');
       break;
@@ -4150,7 +4268,7 @@ async function dispatch(b) {
       updateAccounts(await post('account-save', {...values, id: target, agent: b.dataset.agent}));
       state = await load();
       closeModal(true);
-      shell();
+      await shell();
       showSettings();
       await reloadChatProviders();
       notice(target ? '账号已更新。' : '账号已添加。');
@@ -4159,7 +4277,7 @@ async function dispatch(b) {
     case 'account-use': {
       updateAccounts(await post('account-use', {id}));
       state = await load();
-      shell();
+      await shell();
       showSettings();
       await reloadChatProviders();
       notice('已设为当前账号。');
@@ -4170,7 +4288,7 @@ async function dispatch(b) {
       if (!confirm(`删除账号「${target?.label || id}」？${target?.has_key ? '保存在系统凭据库里的 API Key 也会一并移除。' : ''}`)) break;
       updateAccounts(await post('account-delete', {id}));
       state = await load();
-      shell();
+      await shell();
       showSettings();
       await reloadChatProviders();
       notice('账号已删除。');
@@ -4194,7 +4312,7 @@ async function dispatch(b) {
       updateAccounts(await post('account-usage', {id, agent: b.dataset.agent || '', percent: values.percent ?? '', reset_at: values.reset_at || ''}));
       state = await load();
       closeModal(true);
-      shell();
+      await shell();
       showSettings();
       notice('已记录本月用量。');
       break;
@@ -4204,9 +4322,19 @@ async function dispatch(b) {
       if (dirty && !confirm('当前设置有未保存的修改，确认放弃并切换？')) break;
       settingsSection = id;
       markDirty(false);
-      if ((settingsSection === 'skills' || settingsSection === 'workspace') && !library) { $('#content').innerHTML = loading('正在读取规范…'); await readLibrary(); }
+      // Same-page section change: replace the hash so Back does not step through every section.
+      syncRoute(false);
+      if ((settingsSection === 'skills' || settingsSection === 'workspace') && !library) { $('#settings-body').innerHTML = loading('正在读取规范…'); await readLibrary(); }
       showSettings();
       break;
+    case 'settings-back': {
+      // 6.0 settings layout「返回」: restore the page / selection the user came from (unsaved guard).
+      const back = appMount?.returnTo() || {page: 'home', key: ''};
+      if (!leave()) break;
+      if (back.page === 'settings' || !back.page) await navigate('home');
+      else await navigate(back.page, back.key || '');
+      break;
+    }
     case 'archive-restore':
     case 'archive-delete': {
       // Settings → 已归档任务: independent of the currently open task, so the key comes from the button.
@@ -4437,7 +4565,7 @@ async function dispatch(b) {
       break;
     }
     case 'branches': await branches(b.closest('form')); break;
-    case 'defaults-save':
+    case 'defaults-save': case 'workspace-save':
     case 'period-toggle': case 'project-list': case 'project-open': case 'project-task': case 'project-detail': case 'project-bind': case 'project-sync':
     case 'profile': case 'profile-sub': case 'profile-save': case 'profile-delete':
     case 'profile-finish': case 'profile-archive': case 'profile-reopen':
@@ -4489,7 +4617,7 @@ async function dispatch(b) {
       state.connections=result.settings;
       state.setup=(await post('setup-state')).setup;
       markDirty(false);
-      shell();
+      await shell();
       if (page === 'settings') showSettings();
       else if (page === 'company') showCompany();
       notice(result.message);

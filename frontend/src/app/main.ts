@@ -1,0 +1,102 @@
+import { createApp, nextTick, type App as VueApp } from 'vue'
+import RootApp from './App.vue'
+import { appPinia } from './pinia'
+import { createAppRouter, pageOf, keyOf, type AppRouter, type AppRouteName } from './router'
+import { useShellStore, type PageKey, type SettingsSection, type ShellSnapshot } from './shellStore'
+import { ICONS_KEY, type IconTable } from '../shared/composables/useIcons'
+import { useSyncStore } from '../features/work-index/sync'
+import { useAccountsStore, type AccountsState } from '../features/accounts/store'
+
+/** What the legacy shell can drive on the mounted root application. The shell keeps the request
+ * transport, CSRF and dialogs; this handle is the only surface it needs to keep the frame in sync
+ * with its own snapshot and navigation. */
+export interface AppMount {
+  app: VueApp
+  router: AppRouter
+  /** Push the latest workspace snapshot (role, setup, connections, usage, sync meta …). */
+  update: (snapshot: ShellSnapshot) => void
+  /** Reflect the page / selection the shell navigated to (deep link, nav button, back / forward). */
+  setPage: (page: PageKey, key?: string) => void
+  /** Mirror the current settings section (the shell owns the section → body mapping). */
+  setSettingsSection: (section: SettingsSection) => void
+  /** Fold / unfold the main navigation (⌘B); persisted in the store. */
+  setFolded: (folded: boolean) => void
+  folded: () => boolean
+  /** Where the settings「返回」button goes: the page / selection the user was on before settings. */
+  returnTo: () => { page: PageKey; key?: string }
+  /** Push the latest accounts / quota reading into the shared store (the status bar reads it). */
+  accounts: (state: AccountsState | null) => void
+  setSyncing: (syncing: boolean) => void
+  /** Resolves after the layout painted ``#content`` / ``#page-actions`` / ``#settings-body`` for the
+   * current page, so the shell can fill them synchronously (same contract as the feature mounts). */
+  rendered: () => Promise<void>
+  unmount: () => void
+}
+
+const SECTIONS: SettingsSection[] = ['appearance', 'general', 'shortcuts', 'workspace', 'connections', 'agents', 'accounts', 'skills', 'archive', 'about']
+
+/** Mount the Vue root on ``#app`` (replacing the legacy「正在打开工作台…」placeholder). The shell
+ * calls this once after its first ``load()``; afterwards it only pushes snapshots and page changes.
+ * The router is the navigation source of truth: ``router.push`` is what nav buttons end up in, and
+ * ``router.afterEach`` reports the resulting page back to the shell so it can mount the feature page
+ * for it (one renderer per region). */
+export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot): AppMount {
+  const app = createApp(RootApp, { icons })
+  const pinia = appPinia()
+  app.use(pinia)
+  app.provide(ICONS_KEY, icons)
+  const router = createAppRouter()
+  app.use(router)
+  app.mount(el)
+  const shell = useShellStore()
+  const sync = useSyncStore()
+  const accounts = useAccountsStore(pinia)
+  shell.replace(snapshot)
+  if (snapshot.sync) sync.seed(snapshot.sync as never)
+
+  const syncingHandler = (e: Event) => { shell.syncing = !!(e as CustomEvent<{ syncing?: boolean }>).detail?.syncing }
+  document.addEventListener('aiw:syncing', syncingHandler)
+
+  return {
+    app,
+    router,
+    update: next => {
+      shell.replace(next)
+      // The dashboard / task / Bug pages and the status bar share this sync meta.
+      if (next.sync) sync.seed(next.sync as never)
+    },
+    setPage: (page, key = '') => {
+      // Entering settings from another page remembers where「返回」should go (same rule as the store's
+      // ``enterSettings``); leaving settings restores nothing — the store keeps the last target.
+      if (page === 'settings' && shell.page !== 'settings') { shell.returnTo = { page: shell.page, key: shell.pageKey } }
+      shell.page = page
+      shell.pageKey = key
+      if (page === 'settings' && key && SECTIONS.includes(key as SettingsSection)) shell.settingsSection = key as SettingsSection
+    },
+    setSettingsSection: section => { shell.settingsSection = section },
+    setFolded: value => shell.setFolded(value),
+    folded: () => shell.folded,
+    returnTo: () => ({ ...shell.returnTo }),
+    setSyncing: value => { shell.syncing = value },
+    accounts: next => { accounts.replace(next) },
+    rendered: () => nextTick().then(() => undefined),
+    unmount: () => {
+      document.removeEventListener('aiw:syncing', syncingHandler)
+      app.unmount()
+    }
+  }
+}
+
+/** Route location for a page + selection, in the exact deep-link shape the shell already parses. */
+export function locationFor(page: AppRouteName | 'task' | 'profile' | 'session' | 'settings-section', key = ''): { name: string; params?: Record<string, string> } {
+  if (page === 'tasks' && key) return { name: 'task', params: { key } }
+  if (page === 'profiles' && key) return { name: 'profile', params: { id: key } }
+  if (page === 'sessions' && key) return { name: 'session', params: { id: key } }
+  if (page === 'settings') return key ? { name: 'settings-section', params: { section: key } } : { name: 'settings' }
+  return { name: page }
+}
+
+/** Inverse of ``locationFor``: the page + selection a route denotes. */
+export function routeTarget(route: { name: unknown; params: Record<string, string | string[]> }): { page: PageKey; key: string } {
+  return { page: pageOf(route.name) as PageKey, key: keyOf(route) }
+}

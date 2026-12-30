@@ -1,5 +1,5 @@
 import { createApp, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import ProjectList from './components/ProjectList.vue'
 import { useProjectsStore, type ProjectsSnapshot } from './store'
 
@@ -14,7 +14,7 @@ export interface ProjectsMount {
  * edit dialogs, archive and navigation; this module only owns rendering, search and folding. */
 export function mountProjects(el: Element, icons: Record<string, string>, snapshot: ProjectsSnapshot): ProjectsMount {
   const app = createApp(ProjectList, { icons })
-  app.use(createPinia())
+  app.use(appPinia())
   app.mount(el)
   const store = useProjectsStore()
   store.replace(snapshot)

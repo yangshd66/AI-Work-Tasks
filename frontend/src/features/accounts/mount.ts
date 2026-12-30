@@ -1,5 +1,5 @@
 import { createApp, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import AccountsPage from './components/AccountsPage.vue'
 import UsageStrip from './components/UsageStrip.vue'
 import { useAccountsStore, type AccountsState } from './store'
@@ -15,7 +15,7 @@ export interface AccountsMount {
  * handling every dialog (add / edit / rename / record usage / delete / login); the Vue side only
  * owns rendering, the「…」menu contents and the usage blocks. */
 function mount(el: Element, component: typeof AccountsPage | typeof UsageStrip, props: Record<string, unknown>) {
-  const pinia = createPinia()
+  const pinia = appPinia()
   const app = createApp(component, props)
   app.use(pinia)
   app.mount(el)

@@ -1,5 +1,5 @@
 import { createApp, nextTick, type App } from 'vue'
-import { createPinia } from 'pinia'
+import { appPinia } from '../../app/pinia'
 import TasksPage from './components/TasksPage.vue'
 import { useTasksStore, type TasksSeed } from './store'
 import { ICONS_KEY } from '../../shared/composables/useIcons'
@@ -21,6 +21,8 @@ export interface TasksMount {
   /** Re-entering the page: leave the "new task" form and select ``preferred`` (or the first row).
    * Returns the key the shell should open ('' when the current selection is kept). */
   resume: (preferred?: string) => string
+  /** The legacy form has unsaved edits (drives the footer's save-state line). */
+  setDirty: (dirty: boolean) => void
   unmount: () => void
 }
 
@@ -29,7 +31,7 @@ export interface TasksMount {
  * rendering, filters, the hero and the shared sync state. */
 export function mountTasks(el: Element, icons: Record<string, string>, transport: WorkspaceTransport, seed: TasksSeed): TasksMount {
   const app = createApp(TasksPage, { icons })
-  app.use(createPinia())
+  app.use(appPinia())
   app.provide(ICONS_KEY, icons)
   app.mount(el)
   const store = useTasksStore()
@@ -43,6 +45,7 @@ export function mountTasks(el: Element, icons: Record<string, string>, transport
     rendered: () => nextTick(),
     resume: preferred => store.resume(preferred),
     applyFilters: patch => store.applyFilters(patch),
+    setDirty: value => store.setDirty(value),
     unmount: () => app.unmount()
   }
 }
