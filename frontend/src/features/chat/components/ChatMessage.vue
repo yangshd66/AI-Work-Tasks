@@ -4,6 +4,7 @@
  * placeholder (``pending``) shows the live text, a caret and the startup phase instead of dots. */
 import { computed, ref } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import MarkdownBody from './MarkdownBody.vue'
 import ChatToolSteps from './ChatToolSteps.vue'
 import ChatUsage from './ChatUsage.vue'
@@ -58,7 +59,7 @@ async function copy() {
     <small v-if="time" class="chat-stamp">{{ time }}</small>
   </div>
   <div v-else class="chat-msg agent" :class="{ pending: live, error: !!error }" :data-id="message.id">
-    <span class="chat-avatar"><BaseIcon :path="icons.agent || ''" /></span>
+    <span class="chat-avatar"><AgentLogo :agent="agentId" :icons="icons" tint /></span>
     <div class="chat-msg-main">
       <div class="chat-msg-head">
         <strong>{{ agentName }}</strong>

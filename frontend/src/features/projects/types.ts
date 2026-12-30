@@ -77,17 +77,23 @@ export const inWeekView = (t: ProjectTask, week: string) => {
 
 export interface SubProjectView {
   profile: ProjectProfile
+  /** All (non-archived) tasks of this sub project. */
   taskCount: number
+  /** Unfinished tasks of the current user on this sub project (drives the dev-side filter). */
+  myOpen: number
+  /** Unfinished tasks of this sub project visible for the viewed week (carried over included). */
+  weekOpen: number
   done: boolean
-  /** Timeline bar position in % of the product's overall [min, max] span; null when no dates. */
-  left: number | null
-  width: number | null
 }
 
 export interface ProjectCardView {
   profile: ProjectProfile
   archived: boolean
+  /** Main project: own tasks + all sub project tasks, de-duplicated by key. Sub project row: own tasks. */
   taskCount: number
+  /** Unfinished tasks of the current user (own + sub projects for a main project). */
+  myOpen: number
+  /** Unfinished tasks visible for the viewed week (carried over included). */
   weekOpen: number
   /** Inherited configuration (product → node → defaults). */
   config: { tool: string; stack: string; model: string }
@@ -98,8 +104,6 @@ export interface ProjectCardView {
   subProjects: SubProjectView[]
   allSubCount: number
   doneSubCount: number
-  /** Timeline axis labels: first / last day across the product and its nodes. */
-  axis: [string, string]
 }
 
 export interface UnboundTaskView {

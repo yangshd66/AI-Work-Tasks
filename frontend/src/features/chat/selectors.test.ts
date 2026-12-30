@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyEvent, buildChatTree, byRecent, commandOf, fmtSeconds, fmtTiming, mentionAt, parseOpenKey, pendingToMessage } from './selectors'
+import { applyEvent, buildChatTree, byRecent, commandOf, fmtSeconds, fmtTiming, mentionAt, parseOpenKey, pendingToMessage, sessionCaption, sessionTitle } from './selectors'
 import type { ChatPending, ChatSessionSummary } from './types'
 import type { ProjectProfile, ProjectTask } from '../projects/types'
 
@@ -18,37 +18,48 @@ const session = (id: string, patch: Partial<ChatSessionSummary> = {}): ChatSessi
   ({ id, title: id, agent: 'codex', model: '', updated: '2026-01-01T00:00:00', ...patch })
 
 describe('chat tree', () => {
-  it('groups sessions by sub project with the product in brackets; product-level sessions sit on the product row', () => {
+  it('is two levels only: tasks with sessions, no product / sub project rows', () => {
     const tree = buildChatTree([
       session('s1', { task_key: 't1' }),
       session('s2', { cwd: '/code/gridview' }),
       session('s3', { task_key: 't2' })
     ], profiles, tasks, projects)
-    // Node A (task-bound s1) is a row of its own; Gridview (task-less s2) and SACP follow by recency.
-    expect(tree.nodes.map(n => n.name)).toEqual(['节点 A', 'Gridview', 'SACP'])
-    const node = tree.nodes[0]!
-    expect(node.parent).toBe('Gridview')
-    expect(node.tasks[0]!.sessions.map(s => s.id)).toEqual(['s1'])
-    const grid = tree.nodes[1]!
-    expect(grid.tasks).toEqual([])
-    expect(grid.sessions.map(s => s.id)).toEqual(['s2'])
-    expect(grid.parent).toBe('')
-    const sacp = tree.nodes[2]!
-    expect(sacp.name).toBe('SACP')
-    expect(sacp.tasks[0]!.name).toBe('接口联调')
+    expect(tree.tasks.map(t => t.name)).toEqual(['登录页', '接口联调'])
+    expect(tree.tasks[0]!.sessions.map(s => s.id)).toEqual(['s1'])
+    expect(tree.tasks[1]!.sessions.map(s => s.id)).toEqual(['s3'])
+    // Task-less sessions are flat, not nested under a product.
+    expect(tree.other.map(s => s.id)).toEqual(['s2'])
   })
-  it('hides nodes without sessions and sends unregistered checkouts to 其他会话 with the folder caption', () => {
-    const tree = buildChatTree([session('s9', { cwd: '/code/gridview/su-shell' }), session('s10', { cwd: '/elsewhere' })], profiles, tasks, projects)
-    expect(tree.nodes.map(n => n.name)).toEqual(['Gridview'])
-    expect(tree.nodes[0]!.sessions.map(s => s.id)).toEqual(['s9'])
-    expect(tree.nodes[0]!.sessions[0]!._repo).toBe('su-shell')
-    expect(tree.other.map(s => s.id)).toEqual(['s10'])
+  it('never lists a task that has no session', () => {
+    // t2 exists in the task list but no session references it.
+    const tree = buildChatTree([session('s1', { task_key: 't1' })], profiles, tasks, projects)
+    expect(tree.tasks.map(t => t.key)).toEqual(['t1'])
   })
-  it('searches titles, task names and workspaces', () => {
-    const all = [session('s1', { task_key: 't1', task_name: '登录页' }), session('s2', { cwd: '/code/sacp', title: '部署脚本' }), session('s3', { title: 'zzz' })]
-    expect(buildChatTree(all, profiles, tasks, projects, '登录').nodes.flatMap(n => n.tasks.flatMap(t => t.sessions.map(s => s.id)))).toEqual(['s1'])
-    expect(buildChatTree(all, profiles, tasks, projects, 'sacp').nodes.flatMap(n => n.sessions.map(s => s.id))).toEqual(['s2'])
-    expect(buildChatTree(all, profiles, tasks, projects, 'zzz').other.map(s => s.id)).toEqual(['s3'])
+  it('groups by task name when the key is missing, and keeps the folder caption for unregistered checkouts', () => {
+    const tree = buildChatTree([
+      session('a', { task_name: '登录页' }),
+      session('b', { task_name: '登录页' }),
+      session('s9', { cwd: '/code/gridview/su-shell' }),
+      session('s10', { cwd: '/elsewhere' })
+    ], profiles, tasks, projects)
+    expect(tree.tasks).toHaveLength(1)
+    expect(tree.tasks[0]!.key).toBe('')
+    expect(tree.tasks[0]!.name).toBe('登录页')
+    expect(tree.tasks[0]!.sessions.map(s => s.id).sort()).toEqual(['a', 'b'])
+    expect(tree.other.map(s => s.id)).toEqual(['s9', 's10'])
+    expect(tree.other[0]!._repo).toBe('su-shell')
+  })
+  it('searches titles, summaries, task names and workspaces', () => {
+    const all = [
+      session('s1', { task_key: 't1', task_name: '登录页' }),
+      session('s2', { cwd: '/code/sacp', title: '部署脚本' }),
+      session('s3', { title: 'zzz', summary: '修复登录超时' }),
+      session('s4', { title: 'zzz2', first_message: '帮我看看构建为什么失败' })
+    ]
+    expect(buildChatTree(all, profiles, tasks, projects, '登录').tasks.flatMap(t => t.sessions.map(s => s.id))).toEqual(['s1'])
+    expect(buildChatTree(all, profiles, tasks, projects, 'sacp').other.map(s => s.id)).toEqual(['s2'])
+    expect(buildChatTree(all, profiles, tasks, projects, '超时').other.map(s => s.id)).toEqual(['s3'])
+    expect(buildChatTree(all, profiles, tasks, projects, '构建').other.map(s => s.id)).toEqual(['s4'])
   })
   it('orders pinned first, then most recent', () => {
     const list = [session('old', { updated: '2026-01-01T00:00:00' }), session('pin', { updated: '2025-01-01T00:00:00', pinned: true }), session('new', { updated: '2026-02-01T00:00:00' })]
@@ -58,9 +69,29 @@ describe('chat tree', () => {
   })
   it('keeps a session whose task is no longer listed under its task name', () => {
     const tree = buildChatTree([session('s1', { task_key: 'gone', task_name: '旧任务', cwd: '/code/sacp' })], profiles, tasks, projects)
-    const sacp = tree.nodes.find(n => n.name === 'SACP')!
-    expect(sacp.tasks[0]!.name).toBe('旧任务')
-    expect(sacp.tasks[0]!.sessions.map(s => s.id)).toEqual(['s1'])
+    expect(tree.tasks[0]!.name).toBe('旧任务')
+    expect(tree.tasks[0]!.sessions.map(s => s.id)).toEqual(['s1'])
+  })
+  it('sorts task groups by their newest session', () => {
+    const tree = buildChatTree([
+      session('old', { task_key: 't1', updated: '2026-01-01T00:00:00' }),
+      session('new', { task_key: 't2', updated: '2026-03-01T00:00:00' })
+    ], profiles, tasks, projects)
+    expect(tree.tasks.map(t => t.key)).toEqual(['t2', 't1'])
+  })
+})
+
+describe('session captions', () => {
+  it('does not repeat the task name when the title is just a copy of it', () => {
+    expect(sessionTitle({ ...session('s'), title: '登录页', task_name: '登录页' }, '登录页')).toBe('')
+    expect(sessionTitle({ ...session('s'), title: '登录页 · 会话 2', task_name: '登录页' }, '登录页')).toBe('')
+    expect(sessionTitle({ ...session('s'), title: '修复样式', task_name: '登录页' }, '登录页')).toBe('修复样式')
+  })
+  it('prefers title, then summary, then first user line, then 新会话', () => {
+    expect(sessionCaption({ ...session('s'), title: '自定义标题' }, '登录页')).toBe('自定义标题')
+    expect(sessionCaption({ ...session('s'), title: '登录页', task_name: '登录页', summary: '首条摘要', first_message: '首条消息' }, '登录页')).toBe('首条摘要')
+    expect(sessionCaption({ ...session('s'), title: '登录页', task_name: '登录页', first_message: '首条消息' }, '登录页')).toBe('首条消息')
+    expect(sessionCaption({ ...session('s'), title: '' }, '')).toBe('新会话')
   })
 })
 

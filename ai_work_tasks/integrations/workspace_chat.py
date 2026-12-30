@@ -257,9 +257,24 @@ def _workspace(cwd):
     return Path(cwd).name or str(cwd)
 
 
+def _first_user_text(session):
+    """First user line of a session: the fallback caption when its title only repeats the task name."""
+    for message in session.get('messages') or []:
+        if message.get('role') == 'user' and str(message.get('text') or '').strip():
+            return str(message['text']).strip().splitlines()[0][:80]
+    return ''
+
+
 def _summary(session, job=None):
     running = bool(job and job.get('state') == 'running')
-    view = dict(id=session['id'], title=session.get('title') or '新会话', agent=session.get('agent') or '',
+    title = session.get('title') or ''
+    task_name = session.get('task_name') or ''
+    # A task-bound session is created with the task name as its title. The sidebar must not show the
+    # same name twice, so expose the first user line as the ``summary`` when the title is that name.
+    first = _first_user_text(session)
+    summary = '' if not task_name or title.strip() != task_name.strip() else first
+    view = dict(id=session['id'], title=title or '新会话', summary=summary, first_message=first,
+                agent=session.get('agent') or '',
                 agent_name=PROVIDER_NAMES.get(session.get('agent') or '', session.get('agent') or ''),
                 model=session.get('model') or '', account=session.get('account') or '',
                 cwd=session.get('cwd') or '', workspace=_workspace(session.get('cwd') or ''),

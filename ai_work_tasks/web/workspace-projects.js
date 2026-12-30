@@ -26,7 +26,10 @@ const STACKS = {
   backend: ['Java 17 · Spring Boot', 'Java 8 · Spring Cloud', 'Python · FastAPI', 'Python · Django']
 };
 const stackOptions = (side, id = side) => `<datalist id="${id}-stacks">${STACKS[side].map(s => `<option>${s}</option>`).join('')}</datalist>`;
-const sidesOf = p => p.sides?.length ? p.sides : ['frontend'];
+/* 涉及端 follow the main project: a sub project (禅道项目 / 执行) never decides them itself, so when
+   it carries none (or the product changed since) the parent's sides apply — same rule as the server's
+   ``sides_of``. Keeps the task form's「涉及端」picker in step with the product configuration. */
+const sidesOf = p => p?.sides?.length ? p.sides : (p?.parent_id ? sidesOf(projectById(p.parent_id)) : ['frontend']);
 const backendOf = p => p.backend || {};
 const reposOf = p => backendOf(p).repos || [];
 /* Usable backend repositories of a project, in the order the task's repo_index refers to.
@@ -331,10 +334,11 @@ function projectsSnapshot() {
 function showProfiles() {
   openedProject='';
   $('.page-head h1').textContent=isAdmin() ? '产品' : '项目';
+  // 研发 only: no product / node maintenance here — the tree is kept by admins. 新增任务 lives in the page body.
   $('.page-head .actions').innerHTML=isAdmin() ? button('nav','刷新工作流','sync','quiet',data('overview'))
     // No data-role here: the global click dispatcher treats any [data-role] as a role picker.
     // post() already sends the current role and the server verifies it.
-    : button('project-sync','同步禅道归属','sync','quiet','data-tip="按本人禅道任务与 Bug 自动补齐产品和节点；只读取禅道，不改已有配置"')+button('profile','新建产品','plus','primary');
+    : '';
   if (window.AIWFrontend?.mountProjects) {
     $('#content').innerHTML='';
     unmountProjects();
@@ -913,6 +917,23 @@ async function projectAction(action,id,el) {
     return;
   }
   if (action==='project-bind') return editProfile('',state.tasks.find(t=>t.key===id));
+  // 新增任务 wizard (研发 entry). ``id`` may preselect a product or a sub project row.
+  if (action==='task-new' || action==='task-new-in') return taskWizard(id);
+  if (action==='wizard-new-form') {
+    const node=projectById($('#dialog-body [name=wizard_node]')?.value);
+    if (!node) return notice('请先选择禅道项目 / 执行。',true);
+    // Repositories come from the admin-maintained product binding; a project without any is still
+    // usable (the task simply starts without a checkout), but say so instead of guessing by name.
+    const bound=['frontend','backend'].some(side=>reposForSide(node,side).length);
+    closeModal(true);
+    if (!bound) notice('「'+projectLabel(node)+'」尚未绑定代码仓库，任务将不带代码目录创建；请联系管理员在产品里维护仓库关联。');
+    return newTaskDialog(node.id);
+  }
+  if (action==='wizard-import') {
+    // Explicit click = human confirmation. Importing reads the task from ZenTao into this week's
+    // list; it never writes upstream.
+    return importExisting(id, projectById(el.dataset.node), el);
+  }
   if (action==='project-sync') {
     if (el) { el.disabled=true; el.innerHTML=icon('sync')+'正在同步…'; }
     try {
@@ -961,6 +982,8 @@ async function projectAction(action,id,el) {
     if (values.estStarted && values.deadline && values.estStarted > values.deadline) throw new Error('截止日期不能早于开始日期。');
     const profileId=id || openedProject;
     if (action==='zentao-create') {
+      // Writing to ZenTao is upstream and visible to the whole team: always confirm first.
+      if (!confirm(`将在禅道项目 #${id} 创建任务「${values.name.trim()}」并导入本周清单。\n指派给：${values.assignedTo || '自己'} · 预计 ${values.estimate || 0} 小时\n确认写入禅道？`)) return;
       const result=await post('zentao-create',{...values,project:id,day:state.week});
       closeModal(true);
       state=await load();
@@ -1017,6 +1040,82 @@ async function projectAction(action,id,el) {
 }
 
 
+/* New task wizard (研发): 禅道产品 → 禅道项目/执行 → 关联现有任务 or 新建任务. Products and nodes come
+   from the bound tree (state.profiles); the「现有任务」list is read live from ZenTao (my unfinished
+   tasks in that execution) and importing one is an explicit click — nothing is written to ZenTao here. */
+function taskWizard(profileId='') {
+  const seed=projectById(profileId);
+  const productProfile=seed ? (seed.parent_id ? projectById(seed.parent_id) : seed) : null;
+  const products=mainProjects().filter(p=>p.product_id && p.status!=='archived');
+  const nodesOf=p=>subProjects(p.id).filter(s=>s.zentao_id && s.status!=='archived' && s.status!=='done');
+  if (!products.length) {
+    return pop('新增任务','<p class="warning">还没有绑定禅道产品。请先在「项目」里同步禅道归属，或联系管理员维护产品与子项目。</p>',button('close','关闭'));
+  }
+  const productItems=[['','选择禅道产品…'],...products.map(p=>[p.id,p.project+(p.release?' · '+p.release:'')])];
+  const chosenProduct=productProfile?.product_id ? productProfile.id : products[0].id;
+  const nodeItems=nodesOf(projectById(chosenProduct));
+  const chosenNode=seed?.parent_id ? seed.id : (nodeItems[0]?.id || '');
+  const canZentao=Boolean(state.connections.zentao_ready);
+  pop('新增任务',
+    `<div class="wizard-steps"><span class="done">1 · 选择产品</span><span class="done">2 · 选择项目 / 执行</span><span>3 · 关联或新建</span></div>
+    <div class="grid">${select('wizard_product','禅道产品',Object.fromEntries(productItems),chosenProduct)}
+      ${select('wizard_node','禅道项目 / 执行',Object.fromEntries([['','选择项目 / 执行…'],...nodeItems.map(s=>[s.id,s.project])]),chosenNode)}</div>
+    <div id="wizard-existing" class="stack small-gap"><p class="hint">正在读取禅道中指派给您的未完成任务…</p></div>
+    <details class="wizard-new" ${canZentao?'':'open'}><summary>新建任务${canZentao?'（在禅道创建）':'（仅本机创建：禅道未连接或所选项目未绑定）'}</summary>
+      <p class="hint">${canZentao?'填写后在禅道创建任务并自动导入本周清单；写入前会再次确认。':'当前只能在本机创建任务。连接禅道并绑定项目后即可直接在禅道创建。'}</p>
+      <button type="button" class="primary" data-action="wizard-new-form" ${chosenNode?'':'disabled'}>${icon('plus')}填写新任务</button>
+    </details>`,
+    button('close','取消'),'wizard');
+  const reload=async()=>{
+    const node=projectById($('#dialog-body [name=wizard_node]')?.value);
+    const host=$('#wizard-existing');
+    if (!host) return;
+    if (!node) { host.innerHTML='<p class="hint">请选择禅道项目 / 执行。</p>'; return; }
+    if (!canZentao) { host.innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。</p>'; return; }
+    host.innerHTML='<p class="hint">正在读取禅道中指派给您的未完成任务…</p>';
+    try {
+      const {tasks=[]}=await post('zentao-my-open',{execution:node.zentao_id});
+      if (!document.contains(host)) return;
+      const imported=new Set(state.tasks.filter(t=>t.key?.startsWith('zt-')).map(t=>t.key.slice(3)));
+      host.innerHTML=tasks.length
+        ? `<div class="wizard-list">${tasks.map(t=>`<div class="between wizard-row" data-remote="${h(t.id)}">
+            <span class="wizard-row-main"><strong>#${h(t.id)} ${h(t.name)}</strong>
+              <small>${h(t.execution_name || node.project)}${t.deadline?' · 截止 '+h(t.deadline):''}${t.story?' · 需求：'+h(t.story):''}</small></span>
+            ${imported.has(t.id)
+              ? '<span class="badge">已导入</span>'
+              : button('wizard-import','关联到我的任务','link','quiet',`${data(t.id)} data-node="${h(node.id)}"`)}</div>`).join('')}</div>`
+        : '<p class="hint">该执行下没有指派给您的未完成任务。可以切换项目 / 执行，或在下方新建任务。</p>';
+    } catch (error) {
+      if (document.contains(host)) host.innerHTML=`<p class="warning">读取失败：${h(error.message)}</p>`;
+    }
+  };
+  $('#dialog-body [name=wizard_product]').addEventListener('change',event=>{
+    const p=projectById(event.target.value);
+    const sel=$('#dialog-body [name=wizard_node]');
+    sel.innerHTML=options(Object.fromEntries([['','选择项目 / 执行…'],...nodesOf(p||{}).map(s=>[s.id,s.project])]),'');
+    reload();
+  });
+  $('#dialog-body [name=wizard_node]').addEventListener('change',reload);
+  reload();
+}
+/* 关联现有任务: pull one ZenTao task (by id) into this week's list through the normal sync path,
+   then open it. The node binding comes from the task's own execution id on the server side. */
+async function importExisting(remoteId, node, el) {
+  if (el) { el.disabled=true; el.textContent='正在关联…'; }
+  try {
+    const result=await post('sync',{links:String(remoteId),day:state.week});
+    if (!(result.keys||[]).length) throw new Error((result.warnings||[])[0] || '禅道没有返回该任务。');
+    closeModal(true);
+    state=await load();
+    if (page==='profiles') { showProfiles(); }
+    await navigate('tasks','',true);
+    await openTask('zt-'+remoteId);
+    notice(node ? `已关联「${projectLabel(node)}」的任务 #${remoteId}。` : `已关联禅道任务 #${remoteId}。`);
+  } catch (error) {
+    notice(error.message,true);
+    if (el?.isConnected) { el.disabled=false; el.innerHTML=icon('link')+'关联到我的任务'; }
+  }
+}
 /* New task: a ZenTao-style form. Same fields work for both targets —
    "仅本机创建" saves a local task, "在禅道创建" posts to ZenTao then imports it. */
 const ZENTAO_TYPES = {devel:'开发',test:'测试',design:'设计',study:'研究',discuss:'讨论',affair:'事务',misc:'管理',story:'需求',install:'实施'};
@@ -1113,15 +1212,23 @@ function labelHint(chosen) {
 }
 /* 涉及端 for a task: hidden when the project has a single side; a backend with several
    repositories also offers the repository. Both default to what the task already carries. */
+/* Repositories a task on ``p`` may pick for ``side``: product blocks → sub project branch overrides →
+   own extra rows. Resolved by the Vue bundle when present (same rules as the server), else the legacy
+   backend-only fallback. Names are never used for matching. */
+function reposForSide(p, side) {
+  if (!p) return [];
+  if (window.AIWFrontend?.effectiveRepos) return window.AIWFrontend.effectiveRepos(p, state.profiles, side);
+  return side === 'backend' ? effectiveRepos(p) : (p.local_path ? [{name: p.project || '前端仓库', local_path: p.local_path, gitlab: p.gitlab, branch: p.branch}] : []);
+}
+const repoOptionLabel = (r, i) => window.AIWFrontend?.repoLabel ? window.AIWFrontend.repoLabel(r, i) : (r.name || r.local_path || '仓库 ' + (i + 1));
 function sidePicker(project, t) {
   const sides = project ? sidesOf(project) : [];
   const current = t.side && sides.includes(t.side) ? t.side : sides[0];
-  const repos = project && current === 'backend'
-    ? (t.repos?.length ? t.repos : effectiveRepos(project)) : [];
+  const repos = project ? reposForSide(project, current) : [];
   if (sides.length < 2 && repos.length < 2) return '';
   return `<div class="grid" id="side-picker">${sides.length > 1
       ? select('side', '涉及端', Object.fromEntries(sides.map(s => [s, SIDE_NAMES[s]])), current) : ''}
-    ${repos.length > 1 ? select('repo_index', '后端仓库', Object.fromEntries(repos.map((r, i) => [String(i), r.name || r.local_path || '仓库 ' + (i + 1)])), String(t.repo_index || 0)) : ''}</div>`;
+    ${repos.length > 1 ? select('repo_index', (current === 'backend' ? '后端' : '前端') + '仓库', Object.fromEntries(repos.map((r, i) => [String(i), repoOptionLabel(r, i) + (r.branch ? ' · ' + r.branch : '')])), String(t.repo_index || 0)) : ''}</div>`;
 }
 function updateContext(changedProject=false) {
   const form=$('#task-form'), f=form.elements;
@@ -1131,11 +1238,13 @@ function updateContext(changedProject=false) {
   const story=stories.find(s=>s.id===f.story_id.value);
   $('#inherited-story').innerHTML=story ? `<details class="source"><summary>沿用项目需求 · ${h(story.title)}</summary>
     ${['requirement','acceptance','design'].map(k=>story[k]?`<p>${h(story[k])}</p>`:'').join('')}</details>`:'';
-  // 涉及端 / 后端仓库 pick which slice of the project configuration this task inherits.
+  // 涉及端 / 仓库 pick which slice of the project configuration this task inherits.
   const sides = p ? sidesOf(p) : [];
   if (changedProject && $('#side-picker')) $('#side-picker').outerHTML = sidePicker(p, {side: sides[0], repo_index: 0});
   const side = f.side?.value || sides[0] || 'frontend';
-  const repos = side === 'backend' && p ? effectiveRepos(p) : [];
+  // Both sides resolve through the same product → sub project → task chain; the checkout and branch
+  // come from the repository the admin bound, never from a name match.
+  const repos = p ? reposForSide(p, side) : [];
   const repo = repos[+f.repo_index?.value || 0] || {};
   const base = {...inherited(p)};
   if (side === 'backend') {
@@ -1143,11 +1252,15 @@ function updateContext(changedProject=false) {
     Object.assign(base, {stack: backend.stack || parent.stack || defaults.stack || STACKS.backend[0],
       rules: backend.rules || parent.rules || defaults.rules || base.rules,
       local_path: repo.local_path || '', branch: repo.branch || defaults.branch || '', gitlab: repo.gitlab || ''});
+  } else {
+    Object.assign(base, {local_path: repo.local_path || base.local_path || '', branch: repo.branch || base.branch || '', gitlab: repo.gitlab || base.gitlab || ''});
   }
   const current=field=>f[field]?.value.trim() || base[field];
   const tool=current('tool');
   const mapping=f.repo?.value.trim();
-  $('#effective').textContent=[SIDE_NAMES[side],current('stack'),tools[tool],current('model'),f.local_path?.value || mapping || base.local_path || '未选择代码目录'].filter(Boolean).join(' · ');
+  const source = repo.origin === 'sub' ? '子项目' : (repo.origin === 'task' ? '任务' : (repo.origin === 'product' ? '产品' : ''));
+  $('#effective').textContent=[SIDE_NAMES[side],current('stack'),tools[tool],current('model'),
+    (f.local_path?.value || mapping || base.local_path || '未选择代码目录') + (source && repos.length > 1 ? '（' + source + '）' : '')].filter(Boolean).join(' · ');
   f.tool.options[0].textContent='沿用 · '+tools[base.tool];
   $('#tool-info',form).textContent=toolHint(tool);
   for (const key of ['model','ide','branch','requirement','acceptance','design']) {

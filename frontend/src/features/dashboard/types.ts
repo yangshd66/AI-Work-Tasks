@@ -82,14 +82,14 @@ export interface DashboardInput {
   zentaoReady: boolean
 }
 
-export type MetricLink = { page: 'tasks' | 'bugs' | 'sessions' | 'settings'; scope?: string; week?: string }
+export type MetricLink = { page: 'tasks' | 'bugs' | 'sessions' | 'settings' | 'score'; scope?: string; week?: string }
 
 export interface Metric {
   id: string
   label: string
   value: string
   note: string
-  tone: 'tasks' | 'hours' | 'done' | 'wait' | 'bugs' | 'sync'
+  tone: 'tasks' | 'hours' | 'done' | 'wait' | 'bugs' | 'sync' | 'score'
   icon: string
   link: MetricLink | null
 }
@@ -102,6 +102,7 @@ export interface DashboardView {
   roleName: string
   heroTitle: string
   heroText: string
+  /** The four top cards: 进行中任务 · 本周工时 · 指派给我的 Bug · 能力评分. */
   metrics: Metric[]
   today: Metric
   week: Metric

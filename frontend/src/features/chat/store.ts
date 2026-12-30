@@ -40,6 +40,7 @@ export const useChatStore = defineStore('chat', () => {
   const composing = ref(false)
   const freshKey = ref('')           // identifies the「new」conversation while it has no id yet
   const opening = ref('')
+  const reopenTick = ref(0)          // bumped when the open conversation is clicked again → scroll to latest
   const pending = ref<ChatPending | null>(null)
   const sending = ref(false)
   const stopping = ref(false)
@@ -177,7 +178,7 @@ export const useChatStore = defineStore('chat', () => {
 
   async function open(id: string) {
     if (!id) { startNew(); return }
-    if (current.value?.id === id && !opening.value) return
+    if (current.value?.id === id && !opening.value) { reopenTick.value++; return }
     const rt = must()
     opening.value = id
     detach()
@@ -229,20 +230,14 @@ export const useChatStore = defineStore('chat', () => {
     if (!freshDraft.cwd) freshDraft.cwd = state.value.projects?.[0]?.path || ''
   }
 
-  /** New conversation bound to a sub project row: its working directory is the owning product's checkout. */
-  function newInNode(node: { id: string; parent: string }) {
-    startNew()
-    const profile = profiles.value.find(p => p.id === node.id)
-    const parent = profile?.parent_id ? profiles.value.find(p => p.id === profile.parent_id) : profile
-    freshDraft.cwd = String(parent?.local_path || profile?.local_path || freshDraft.cwd)
-  }
-
-  /** New conversation for a task (legacy shell resolved the task → cwd binding). */
+  /** New conversation for a task (legacy shell resolved the task → cwd binding). The task group is
+   *  expanded so the new draft is visible right under the row that spawned it. */
   function newForTask(key: string, name: string) {
     startNew()
     freshDraft.task_key = key
     freshDraft.task_name = name
     bindTaskContext(name)
+    folded.value = new Set([...folded.value].filter(id => id !== 't:' + key))
   }
 
   /** Put prepared text into the composer of the open draft (never sends it). Used by「开始 AI 开发」:
@@ -575,10 +570,10 @@ export const useChatStore = defineStore('chat', () => {
   const draft = computed<ChatDraft>(() => (current.value?.id && drafts[current.value.id]) || freshDraft)
 
   return {
-    state, profiles, tasks, loading, error, runtime, current, composing, freshKey, opening, pending, sending, stopping,
+    state, profiles, tasks, loading, error, runtime, current, composing, freshKey, opening, reopenTick, pending, sending, stopping,
     query, collapsed, width, folded, layoutReady, runningIds, drafts, freshDraft, popover, files, filesQuery, mention, caret, scrollHint, streamState,
     providers, brief, runningCount, tree, active, provider, draft,
-    configure, load, reload, open, startNew, newInNode, newForTask, newForBug, prefill, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
+    configure, load, reload, open, startNew, newForTask, newForBug, prefill, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
     activeDraft, draftFor, setMode, setAgent, setModel, setWorkspace, loadFiles, toggleFold, setCollapsed, setWidth, syncRunning,
     setContext: (p: ProjectProfile[], t: ProjectTask[]) => {
       profiles.value = p

@@ -215,6 +215,30 @@ def action(root, name, body):
             raise ValueError('请先为子项目绑定禅道项目。')
         _, modules = ZenTao(root).create_form(project)
         return {'modules': modules, 'types': ZenTao.CREATE_TYPES}
+    if name == 'zentao-my-open':
+        # Read-only: the signed-in user's unfinished ZenTao tasks, optionally narrowed to one
+        # execution (禅道项目 / 执行). Feeds the「关联现有任务」list of the new-task wizard; the caller
+        # marks the ones already imported so they are not offered twice.
+        execution = str(body.get('execution') or '').strip()
+        product = str(body.get('product') or '').strip()
+        if execution and not execution.isdigit():
+            raise ValueError('禅道项目编号无效。')
+        if product and not product.isdigit():
+            raise ValueError('禅道产品编号无效。')
+        rows = ZenTao(root).assigned(reuse=body.get('background') is not True)
+        found = []
+        for row in rows:
+            if row.get('status') in ('done', 'closed', 'cancel', 'cancelled', 'canceled'):
+                continue
+            if execution and str(row.get('execution_id') or '') != execution:
+                continue
+            if product and str(row.get('product_id') or '') != product:
+                continue
+            found.append({k: row.get(k, '') for k in (
+                'id', 'name', 'status', 'priority', 'deadline', 'estimate', 'consumed', 'story',
+                'product_id', 'execution_id', 'execution_name', 'url')})
+        found.sort(key=lambda r: (r.get('deadline') or '9999-99-99', r['id']))
+        return {'tasks': found}
     if name == 'zentao-create':
         # Create a real task in ZenTao, then import it into this week's list like a normal sync.
         row = {

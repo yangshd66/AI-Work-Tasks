@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /* The scrolling thread. Saved messages render through keyed ``ChatMessage`` rows so only the
- * streaming row re-renders on each frame; the「回到底部」button appears when the user scrolled up
- * and never forces the scroll position. */
+ * streaming row re-renders on each frame. Opening / switching / re-clicking a conversation always
+ * lands on the latest message; once the user scrolls up the thread stops following and a
+ *「回到底部」button stays available until they return to the bottom. */
 import { computed, nextTick, ref, watch } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import ChatMessage from './ChatMessage.vue'
@@ -32,7 +33,8 @@ function isBottom() {
 }
 function onScroll() {
   atBottom.value = isBottom()
-  hint.value = !atBottom.value && !!store.pending
+  // The hint is offered whenever the user is away from the latest message, streaming or not.
+  hint.value = !atBottom.value && rows.value.length > 0
 }
 function toBottom(behavior: ScrollBehavior = 'smooth') {
   const el = box.value
@@ -40,13 +42,16 @@ function toBottom(behavior: ScrollBehavior = 'smooth') {
   // ``scrollTo(options)`` is missing in a few embedded / test WebViews; fall back to the property.
   if (typeof el.scrollTo === 'function') el.scrollTo({ top: el.scrollHeight, behavior })
   else el.scrollTop = el.scrollHeight
+  atBottom.value = true
+  hint.value = false
 }
 /* Follow the stream only while the user is already at the bottom. */
 watch(() => [store.pending?.text, rows.value.length, store.pending?.steps?.length], async () => {
   if (atBottom.value) { await nextTick(); toBottom('auto') }
   else hint.value = true
 })
-watch(() => store.current?.id, async () => { atBottom.value = true; hint.value = false; await nextTick(); toBottom('auto') })
+// Switching to another conversation (or re-clicking the open one) always lands on the latest message.
+watch(() => [store.current?.id, store.reopenTick], async () => { atBottom.value = true; hint.value = false; await nextTick(); toBottom('auto') })
 void props
 </script>
 
@@ -67,7 +72,6 @@ void props
       </div>
     </div>
     <Transition name="chat-fade">
-      <button v-if="hint" type="button" class="chat-scroll-hint" @click="toBottom()"><BaseIcon :path="icons.arrowDown || ''" />回到底部<template v-if="store.pending"> · 生成中</template></button>
-    </Transition>
+      <button v-if="hint" type="button" class="chat-scroll-hint" @click="toBottom()"><BaseIcon :path="icons.arrowDown || ''" />回到底部<template v-if="store.pending"> · 生成中</template></button>    </Transition>
   </div>
 </template>

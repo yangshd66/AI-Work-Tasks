@@ -1,7 +1,7 @@
 import { createApp, nextTick, type App as VueApp } from 'vue'
 import RootApp from './App.vue'
 import { appPinia } from './pinia'
-import { createAppRouter, pageOf, keyOf, type AppRouter, type AppRouteName } from './router'
+import { createAppRouter, locationFor, pageOf, routeTarget, type AppRouter } from './router'
 import { useShellStore, type PageKey, type SettingsSection, type ShellSnapshot } from './shellStore'
 import { ICONS_KEY, type IconTable } from '../shared/composables/useIcons'
 import { useSyncStore } from '../features/work-index/sync'
@@ -140,16 +140,6 @@ export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot)
   }
 }
 
-/** Route location for a page + selection, in the exact deep-link shape the shell already parses. */
-export function locationFor(page: AppRouteName | 'task' | 'profile' | 'session' | 'settings-section', key = ''): { name: string; params?: Record<string, string> } {
-  if (page === 'tasks' && key) return { name: 'task', params: { key } }
-  if (page === 'profiles' && key) return { name: 'profile', params: { id: key } }
-  if (page === 'sessions' && key) return { name: 'session', params: { id: key } }
-  if (page === 'settings') return key ? { name: 'settings-section', params: { section: key } } : { name: 'settings' }
-  return { name: page }
-}
-
-/** Inverse of ``locationFor``: the page + selection a route denotes. */
-export function routeTarget(route: { name: unknown; params: Record<string, string | string[]> }): { page: PageKey; key: string } {
-  return { page: pageOf(route.name) as PageKey, key: keyOf(route) }
-}
+/* ``locationFor`` / ``routeTarget`` live in router.ts (pure, unit-tested); re-exported here because the
+ * legacy bridge and the shell import them from the app entry. */
+export { locationFor, routeTarget }

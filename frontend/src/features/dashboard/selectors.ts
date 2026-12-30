@@ -97,8 +97,6 @@ export function buildDashboard(input: DashboardInput, now = new Date()): Dashboa
   const week = input.week || mondayOf(input.today)
   const rows = boardRows(input.pipeline?.rows || [], week)
   const mine = openRows(rows)
-  const done = rows.filter(r => scopeOf(r as unknown as ProjectTask) === 'done').length
-  const cancelled = rows.filter(r => scopeOf(r as unknown as ProjectTask) === 'cancelled').length
   const trend = hoursTrend(input.pipeline?.hours || {}, week)
   const usage = input.usage || { today: 0, week: 0, month: 0 }
   //「本周工时」follows the status bar's ``usage.week`` so both say the same number; the chart keeps
@@ -110,11 +108,14 @@ export function buildDashboard(input: DashboardInput, now = new Date()): Dashboa
   const todo = todoItems(rows, bugs)
   const roleName = ROLE_NAMES[input.role] || ''
 
+  // The dashboard keeps four cards: the score card is a placeholder the shell fills (it can take
+  // ~90s); the legacy「已完成」tile and the duplicated today / week / month hour tiles are gone —
+  // hours stay on the「本周工时」card, the trend chart and the status bar.
   const metrics: Metric[] = [
     metric('tasks', '进行中任务', String(mine.length), `${weekLabel(week).split(' – ')[0]} · 含上周遗留`, 'tasks', 'tasks', { page: 'tasks', scope: 'open', week }),
     metric('hours', '本周工时', `${weekHours}h`, `今天 ${todayHours}h · ${trend.note}`, 'hours', 'clock', { page: 'tasks', scope: 'open', week }),
-    metric('done', '已完成', String(done), cancelled ? `另有 ${cancelled} 项已取消` : '按本周口径统计', 'done', 'check', { page: 'tasks', scope: 'done', week }),
     metric('bugs', '指派给我的 Bug', String(activeBugs), bugs.length ? `共 ${bugs.length} 个，${bugs.length - activeBugs} 个已解决或关闭` : '禅道里没有指派给你的 Bug', 'bugs', 'bug', { page: 'bugs', scope: 'active' }),
+    metric('score', '能力评分', '—', '正在读取…', 'score', 'chart', { page: 'score' })
   ]
   const hourMetric = (id: 'today' | 'week' | 'month', label: string, value: number, link: Metric['link']) =>
     metric(id, label, `${Math.round(value * 10) / 10}h`, label === '今日工时' ? (value ? '含已保存草稿' : '还没有记录') : label === '本月工时' ? `本周 ${weekHours}h` : trend.note,

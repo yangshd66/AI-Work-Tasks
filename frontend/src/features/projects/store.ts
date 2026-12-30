@@ -21,7 +21,10 @@ export const useProjectsStore = defineStore('projects', () => {
     profiles: snapshot.value.profiles, tasks: snapshot.value.tasks, defaults: snapshot.value.defaults,
     toolOrder: snapshot.value.toolOrder, week: snapshot.value.week
   }))
-  const view = computed(() => buildProjectList(input.value, query.value))
+  /** 研发 / 测试 only see projects that carry one of their unfinished tasks; admins see the whole tree. */
+  const isAdmin = computed(() => snapshot.value.role === 'admin')
+  const mineOnly = computed(() => !isAdmin.value)
+  const view = computed(() => buildProjectList(input.value, query.value, mineOnly.value))
   const isEmpty = computed(() => !view.value.active.length && !view.value.archived.length && !view.value.unbound.length)
 
   function replace(next: ProjectsSnapshot) { snapshot.value = next }
@@ -31,5 +34,5 @@ export const useProjectsStore = defineStore('projects', () => {
     if (next.has(id)) next.delete(id); else next.add(id)
     collapsed.value = next
   }
-  return { snapshot, query, collapsed, syncing, syncingTasks, view, isEmpty, replace, setQuery, toggle }
+  return { snapshot, query, collapsed, syncing, syncingTasks, view, isEmpty, isAdmin, mineOnly, replace, setQuery, toggle }
 })

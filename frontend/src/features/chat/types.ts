@@ -75,6 +75,10 @@ export interface ChatPending {
 export interface ChatSessionSummary {
   id: string
   title: string
+  /** Short summary of the conversation (preferred over a task-named ``title`` in the sidebar). */
+  summary?: string
+  /** First user message, the fallback caption when there is no summary. */
+  first_message?: string
   agent: string
   agent_name?: string
   model: string

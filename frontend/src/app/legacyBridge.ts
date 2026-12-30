@@ -22,6 +22,8 @@ export { mountApp, locationFor, routeTarget, type AppMount } from './main'
 export type { AppRouter } from './router'
 export { mountProjects, type ProjectsMount } from '../features/projects/mount'
 export type { ProjectsSnapshot } from '../features/projects/store'
+/* Repository resolution (product → sub project → task, both sides) for the legacy task dialog. */
+export { effectiveRepos, repoLabel, taskRepo } from '../features/projects/repos'
 export { mountAccounts, mountUsageStrip, type AccountsMount } from '../features/accounts/mount'
 export type { AccountsState } from '../features/accounts/store'
 export { mountChat, type ChatMount } from '../features/chat/mount'

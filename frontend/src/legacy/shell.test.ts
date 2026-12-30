@@ -30,8 +30,12 @@ interface ShellEntry {
   route: () => string
   confirmCount: () => number
   setConfirm: (value: boolean) => void
+  /** 7.0：研发端「新增任务」向导入口（``taskWizard``），等价于点击项目页的「新增任务」。 */
+  wizard: (profileId: string) => Promise<void>
+  /** 新任务表单（``openTask('', profile_id)``）：研发在子项目下建任务时壳层渲染的旧版表单。 */
+  newTask: (profileId: string) => Promise<void>
 }
-interface ShellWindow extends Record<string, unknown> { __shell: ShellEntry; eval: (code: string) => unknown; document: Document; location: Location }
+interface ShellWindow extends Record<string, unknown> { __shell: ShellEntry; eval: (code: string) => unknown; document: Document; location: Location; Event: typeof Event }
 
 const TODAY = '2026-12-30'
 const baseSnapshot = (extra: Record<string, unknown> = {}) => ({
@@ -126,7 +130,7 @@ function mountShell(respond: Responder) {
   // (``const TaskScope`` in the first script is visible to the second).
   // The scripts are strict-mode: function declarations stay inside the eval scope. Append an
   // explicit export of the entry points under test so the test can drive them like the UI does.
-  win.eval(scopeSrc + '\n' + projectsSrc + '\n' + shellSrc + '\n;window.__shell = {autoSyncAfterLogin, synchronize, navigate, shell, showSettings, hooks: () => window.__t.hooks, setDirty: v => markDirty(v), route: () => location.hash, confirmCount: () => window.__t.confirms, setConfirm: v => { window.__t.answer = v }};')
+  win.eval(scopeSrc + '\n' + projectsSrc + '\n' + shellSrc + '\n;window.__shell = {autoSyncAfterLogin, synchronize, navigate, shell, showSettings, hooks: () => window.__t.hooks, setDirty: v => markDirty(v), route: () => location.hash, confirmCount: () => window.__t.confirms, setConfirm: v => { window.__t.answer = v }, wizard: id => { taskWizard(id); return Promise.resolve() }, newTask: id => navigate("tasks", "").then(() => openTask("", id))};')
   return { calls, win, dom, appHooks, counters, hashOf }
 }
 
@@ -332,6 +336,167 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     expect(shell.route()).toBe('#/settings/accounts')
     await shell.navigate('bugs'); await settle()
     expect(shell.route()).toBe('#/bugs')
+  })
+
+  it('7.0 研发端：新增任务向导按 产品 → 项目/执行 → 关联或新建 走完，关联现有任务走 sync 按 ID 导入', async () => {
+    // Admin-maintained binding: one product with two repositories per side, one bound execution under it.
+    const profiles = [
+      { id: 'p1', project: '产品 A', parent_id: '', product_id: '59', zentao_id: '', status: 'active', stories: [], sides: ['frontend', 'backend'],
+        repositories: { frontend: [{ name: 'fe', local_path: '/src/fe', gitlab: 'g/fe', branch: 'main' }, { name: 'fe-lib', local_path: '/src/fe-lib', gitlab: 'g/fe-lib', branch: 'main' }],
+          backend: [{ name: 'be', local_path: '/src/be', gitlab: 'g/be', branch: 'master' }] } },
+      { id: 'n1', project: '执行 31', parent_id: 'p1', product_id: '', zentao_id: '31', status: 'active', stories: [] },
+      { id: 'n2', project: '执行 32', parent_id: 'p1', product_id: '', zentao_id: '32', status: 'done', stories: [] },
+    ]
+    const { calls, win } = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles, tasks: [{ key: 'zt-7', id: '7', name: '已导入的任务', status: 'doing', stage: 'dev', week: '2026-12-28', project_id: 'n1' }] })
+      if (call.url.endsWith('/zentao-my-open')) return { tasks: [{ id: '18', name: '修复登录', execution_id: '31', execution_name: '执行 31', deadline: '2027-01-05', story: '登录异常' }, { id: '7', name: '已导入的任务', execution_id: '31', execution_name: '执行 31' }] }
+      if (call.url.endsWith('/sync')) return { keys: ['zt-18'], warnings: [], message: 'ok' }
+      if (call.url.endsWith('/detail')) return { task: { key: 'zt-18', id: '18', name: '修复登录', revision: 'r1', stage: 'dev', labels: [], resources: [], routes: [], skills: {}, cases: [], history: [], attachments: [], profile_id: 'n1' } }
+      if (call.url.endsWith('/sync-all')) return { message: 'ok', ok: true, steps: {}, warnings: [], sync: { at: '2026-12-30T09:00:00', ok: true } }
+      return { ok: true }
+    })
+    // Mount hooks for the task page the import navigates to (mirrors ``ready()``).
+    const frontend = win.AIWFrontend as Record<string, unknown>
+    frontend.mountTasks = (el: Element) => {
+      el.innerHTML = '<div id="tasks-list">tasks</div><section id="detail" class="detail"><div id="task-legacy-slot"></div></section>'
+      return { update() {}, refresh: async () => {}, applyFilters() {}, resume: (key: string) => key, select() {}, rendered: async () => {}, setDirty() {},
+        showDetail: async (key: string) => { const slot = el.querySelector<HTMLElement>('#task-legacy-slot'); if (slot) slot.dataset.key = key }, unmount() { el.innerHTML = '' } }
+    }
+    frontend.mountDevPanel = (el: Element) => { el.innerHTML = '<div data-vue-dev>dev</div>'; return { unmount() { el.innerHTML = '' } } }
+    await settle()
+    const doc = win.document as Document
+    // The 「新增任务」button on the project list opens the wizard for the whole tree.
+    await (win.__shell as unknown as { wizard: (id: string) => Promise<void> }).wizard('')
+    await settle()
+    const body = doc.querySelector<HTMLElement>('#dialog-body')!
+    const product = body.querySelector<HTMLSelectElement>('[name=wizard_product]')!
+    const node = body.querySelector<HTMLSelectElement>('[name=wizard_node]')!
+    // Step 1 / 2: only products bound to ZenTao, and only open bound executions under the chosen one.
+    expect([...product.options].map(o => o.value)).toEqual(['', 'p1'])
+    expect(product.value).toBe('p1')
+    expect([...node.options].map(o => o.value)).toEqual(['', 'n1'])
+    // Step 3: the live list asked ZenTao for my open tasks in that execution, marks the imported one, offers the rest.
+    const listCall = calls.find(c => c.url.endsWith('/zentao-my-open'))
+    expect(listCall?.body).toMatchObject({ execution: '31' })
+    const row = body.querySelector<HTMLElement>('.wizard-row[data-remote="18"]')!
+    expect(row.querySelector('[data-action="wizard-import"]')).not.toBeNull()
+    expect(body.querySelector('.wizard-row[data-remote="7"] .badge')?.textContent).toBe('已导入')
+    // Importing is an explicit click: the sync path imports exactly that id and the task opens.
+    calls.length = 0
+    ;(row.querySelector<HTMLElement>('[data-action="wizard-import"]')!).click()
+    await settle()
+    await settle()
+    const sync = calls.find(c => c.url.endsWith('/workspace/sync'))
+    expect(sync?.body).toMatchObject({ links: '18', day: '2026-12-28' })
+    expect(calls.some(c => c.url.endsWith('/zentao-create'))).toBe(false)
+    // The dialog is gone and the imported task is opened on the task page (``creating`` navigation
+    // builds the detail pane itself, so the legacy form renders straight into #detail).
+    expect(doc.querySelector('#dialog-body')).toBeNull()
+    expect(doc.querySelector('#detail')?.textContent).toContain('修复登录')
+    expect(win.__shell.route()).toBe('#/tasks/zt-18')
+  })
+
+  it('7.0 研发端：向导的「填写新任务」先检查仓库绑定，再进入禅道任务表单；写入禅道前必须人工确认', async () => {
+    const profiles = [
+      { id: 'p1', project: '产品 A', parent_id: '', product_id: '59', zentao_id: '', status: 'active', stories: [] },
+      { id: 'n1', project: '执行 31', parent_id: 'p1', product_id: '', zentao_id: '31', status: 'active', stories: [] },
+    ]
+    const { calls, win, counters } = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles })
+      if (call.url.endsWith('/zentao-my-open')) return { tasks: [] }
+      if (call.url.endsWith('/zentao-form')) return { modules: { '1': '登录' } }
+      if (call.url.endsWith('/zentao-create')) return { id: '99', message: '已在禅道创建任务。', keys: ['zt-99'] }
+      if (call.url.endsWith('/detail')) return { task: { key: 'zt-99', id: '99', name: '新任务', revision: 'r1', stage: 'dev', labels: [], resources: [], routes: [], skills: {}, cases: [], history: [], attachments: [], profile_id: 'n1' } }
+      if (call.url.endsWith('/sync-all')) return { message: 'ok', ok: true, steps: {}, warnings: [], sync: { at: '2026-12-30T09:00:00', ok: true } }
+      return { ok: true }
+    })
+    const frontend = win.AIWFrontend as Record<string, unknown>
+    frontend.mountTasks = (el: Element) => {
+      el.innerHTML = '<div id="tasks-list">tasks</div><section id="detail" class="detail"><div id="task-legacy-slot"></div></section>'
+      return { update() {}, refresh: async () => {}, applyFilters() {}, resume: (key: string) => key, select() {}, rendered: async () => {}, setDirty() {},
+        showDetail: async (key: string) => { const slot = el.querySelector<HTMLElement>('#task-legacy-slot'); if (slot) slot.dataset.key = key }, unmount() { el.innerHTML = '' } }
+    }
+    frontend.mountDevPanel = (el: Element) => { el.innerHTML = '<div data-vue-dev>dev</div>'; return { unmount() { el.innerHTML = '' } } }
+    await settle()
+    const doc = win.document as Document
+    await (win.__shell as unknown as { wizard: (id: string) => Promise<void> }).wizard('n1')
+    await settle()
+    // No repositories bound on the product → the form still opens, with a warning naming the node.
+    ;(doc.querySelector<HTMLElement>('[data-action="wizard-new-form"]')!).click()
+    await settle()
+    expect(doc.querySelector('#notice')?.textContent).toContain('尚未绑定代码仓库')
+    expect(doc.querySelector('#dialog-body [name=name]')).not.toBeNull()
+    // The form is the ZenTao-style one for the bound execution; submitting asks first and a
+    // refused confirmation writes nothing upstream.
+    await settle()
+    const submit = () => doc.querySelector<HTMLButtonElement>('#modal [data-action="zentao-create"]')!
+    expect(submit().disabled).toBe(false)
+    const name = doc.querySelector<HTMLInputElement>('#dialog-body [name=name]')!
+    name.value = '新任务'
+    counters.answer = false
+    submit().click()
+    await settle()
+    expect(counters.confirms).toBe(1)
+    expect(calls.some(c => c.url.endsWith('/zentao-create'))).toBe(false)
+    // Confirming writes once and opens the imported task.
+    counters.answer = true
+    submit().click()
+    await settle()
+    await settle()
+    expect(calls.filter(c => c.url.endsWith('/zentao-create'))).toHaveLength(1)
+    expect(doc.querySelector('#detail')?.textContent).toContain('新任务')
+  })
+
+  it('7.0 仓库关联：任务表单的「涉及端 / 仓库」按 产品 → 子项目 → 任务 解析，切换端时两侧各自列出仓库并标注来源', async () => {
+    // Product-level binding (admin maintained): two frontend repositories, one backend. The sub project
+    // overrides the branch of the first frontend repository and adds a backend service of its own.
+    const profiles = [
+      { id: 'p1', project: '产品 A', parent_id: '', product_id: '59', zentao_id: '', status: 'active', stories: [], sides: ['frontend', 'backend'],
+        repositories: [
+          { side: 'frontend', name: 'web', local_path: '/src/web', gitlab: 'g/web', branch: 'main' },
+          { side: 'frontend', name: 'shared', local_path: '/src/shared', gitlab: 'g/shared', branch: 'main' },
+          { side: 'backend', name: 'api', local_path: '/src/api', gitlab: 'g/api', branch: 'master' } ] },
+      { id: 'n1', project: '执行 31', parent_id: 'p1', product_id: '', zentao_id: '31', status: 'active', stories: [],
+        repositories: [
+          { side: 'frontend', gitlab: 'g/web', branch: 'release/1.2' },
+          { side: 'backend', name: 'job', local_path: '/src/job', gitlab: 'g/job', branch: 'dev' } ] },
+    ]
+    const { win } = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return baseSnapshot({ profiles })
+      if (call.url.endsWith('/sync-all')) return { message: 'ok', ok: true, steps: {}, warnings: [], sync: { at: '2026-12-30T09:00:00', ok: true } }
+      return { ok: true }
+    })
+    const frontend = win.AIWFrontend as Record<string, unknown>
+    // The real resolver from the Vue bundle: the shell and the server share these rules.
+    const repos = await import('../features/projects/repos')
+    Object.assign(frontend, { effectiveRepos: repos.effectiveRepos, repoLabel: repos.repoLabel })
+    await settle()
+    const doc = win.document as Document
+    await win.__shell.newTask('n1')
+    await settle()
+    const picker = () => doc.querySelector<HTMLElement>('#side-picker')!
+    expect(picker()).not.toBeNull()
+    // Both sides are offered; the frontend side lists the two product repositories, the first one on the
+    // branch the sub project chose.
+    const side = picker().querySelector<HTMLSelectElement>('[name=side]')!
+    expect([...side.options].map(o => o.value)).toEqual(['frontend', 'backend'])
+    const repoIndex = () => picker().querySelector<HTMLSelectElement>('[name=repo_index]')!
+    expect([...repoIndex().options].map(o => o.textContent)).toEqual(['web · release/1.2', 'shared · main'])
+    expect(doc.querySelector('#effective')?.textContent).toContain('（产品）')
+    // Switching the side re-renders the repository list for the backend: the product's service first,
+    // then the one the sub project registered.
+    // Switching the side re-renders the repository list for the backend: the product's service first,
+    // then the one the sub project registered. (A real <select> fires ``input`` then ``change``; the
+    // shell listens on ``input`` for the task form.)
+    const pick = (el: HTMLSelectElement, value: string) => { el.value = value; el.dispatchEvent(new win.Event('input', { bubbles: true })); el.dispatchEvent(new win.Event('change', { bubbles: true })) }
+    pick(side, 'backend')
+    expect([...repoIndex().options].map(o => o.textContent)).toEqual(['api · master', 'job · dev'])
+    expect(doc.querySelector('#effective')?.textContent).toContain('后端')
+    // Picking the sub project's own repository names the sub project as the source.
+    pick(repoIndex(), '1')
+    expect(doc.querySelector('#effective')?.textContent).toContain('（子项目）')
+    // The branch placeholder follows the chosen repository, never a name match.
+    expect(doc.querySelector<HTMLElement>('#task-form [name=branch]')?.getAttribute('placeholder')).toContain('dev')
   })
 
   it('7.0: mounts the dev panel inside the task detail, tears it down on leave, and mounts reports on #/reports', async () => {

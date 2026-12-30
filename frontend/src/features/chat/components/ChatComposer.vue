@@ -5,6 +5,7 @@
  * while streaming. The textarea is never re-created while typing: state updates only patch chips. */
 import { computed, nextTick, ref, watch } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import ChatModelPicker from './ChatModelPicker.vue'
 import { useChatStore } from '../store'
 import { CHAT_COMMANDS, commandOf, mentionAt, providerOf } from '../selectors'
@@ -178,7 +179,7 @@ void props
         <button type="button" class="mini" aria-label="添加图片" title="添加图片（PNG / JPG / GIF / WEBP，单张 ≤ 3MB）" @click="fileInput?.click()"><BaseIcon :path="icons.plus || ''" /></button>
         <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden @change="fileInput?.files && addImages(fileInput.files)">
         <button type="button" class="composer-chip" :aria-expanded="store.popover === 'model'" title="选择智能体与模型" @click="store.popover = store.popover === 'model' ? '' : 'model'">
-          <BaseIcon :path="icons.ai || ''" /><span>{{ agentText }}</span><BaseIcon :path="icons.arrowDown || ''" /></button>
+          <AgentLogo :agent="store.draft.agent" :icons="icons" /><span>{{ agentText }}</span><BaseIcon :path="icons.arrowDown || ''" /></button>
         <button type="button" class="composer-chip model" :aria-expanded="store.popover === 'model'" title="切换模型" @click="store.popover = store.popover === 'model' ? '' : 'model'">
           <span>{{ modelText }}</span><BaseIcon :path="icons.arrowDown || ''" /></button>
         <button type="button" class="composer-chip" :title="'工作区：' + (draft.cwd || '未指定') + '（点击修改）'" @click="openContext"><BaseIcon :path="icons.folder || ''" /><span>{{ (draft.cwd || '').split('/').filter(Boolean).pop() || '选择工作区' }}</span></button>

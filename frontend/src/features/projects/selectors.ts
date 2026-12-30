@@ -1,9 +1,17 @@
 import { inWeekView, scopeOf, type ProjectCardView, type ProjectDefaults, type ProjectListInput,
   type ProjectListView, type ProjectProfile, type ProjectTask, type SubProjectView } from './types'
 
-/* Pure derivation of the project list from the workspace snapshot. Mirrors the legacy
- * projectList()/projectCard()/timelineMarkup() in workspace-projects.js so the Vue view can
- * replace that markup without changing what the user sees. */
+/* Pure derivation of the project list from the workspace snapshot.
+ *
+ * Two audiences:
+ * - 研发 (dev / test): only the projects that relate to **their own unfinished tasks** — a main
+ *   project (禅道产品) is listed when it or one of its sub projects (禅道项目 / 执行) has at least one
+ *   open task of theirs, carried over from earlier weeks included. A main project's task count is
+ *   the de-duplicated union of its own tasks and those of its sub projects. Sub projects without
+ *   such tasks are hidden.
+ * - 管理员: every bound product and node, so the tree can be maintained.
+ *
+ * Mirrors the legacy projectList()/projectCard() in workspace-projects.js. */
 
 export const SIDE_NAMES: Record<string, string> = { frontend: '前端', backend: '后端' }
 
@@ -11,10 +19,19 @@ const projectById = (profiles: ProjectProfile[], id?: string | null) =>
   id ? profiles.find(p => p.id === id) : undefined
 const projectTasks = (tasks: ProjectTask[], id: string) =>
   tasks.filter(t => !t.archived && t.profile_id === id)
+const openTasks = (tasks: ProjectTask[]) => tasks.filter(t => scopeOf(t) === 'open')
 export const mainProjects = (profiles: ProjectProfile[]) => profiles.filter(p => !p.parent_id)
 export const subProjects = (profiles: ProjectProfile[], id: string) =>
   profiles.filter(p => p.parent_id === id)
 const period = (p: ProjectProfile) => [p.start || '未定', p.end || '未定'].join(' 至 ')
+const unique = (rows: ProjectTask[]) => {
+  const seen = new Set<string>()
+  return rows.filter(t => {
+    if (seen.has(t.key)) return false
+    seen.add(t.key)
+    return true
+  })
+}
 
 /** Sub projects fall back to their main project before personal defaults. */
 export function inherited(profiles: ProjectProfile[], defaults: ProjectDefaults, toolOrder: string[], p: ProjectProfile = {} as ProjectProfile) {
@@ -26,35 +43,25 @@ export function inherited(profiles: ProjectProfile[], defaults: ProjectDefaults,
 }
 
 const sidesOf = (p: ProjectProfile) => p.sides?.length ? p.sides : ['frontend']
-const toTs = (s?: string) => s ? new Date(s + 'T00:00:00').getTime() : NaN
-const dayOf = (ts: number) => {
-  const d = new Date(ts)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+/** Tasks of a main project plus all of its sub projects, de-duplicated by task key. */
+function allTasks(profiles: ProjectProfile[], tasks: ProjectTask[], parent: ProjectProfile): ProjectTask[] {
+  const ids = [parent.id, ...subProjects(profiles, parent.id).map(s => s.id)]
+  return unique(tasks.filter(t => !t.archived && ids.includes(String(t.profile_id || ''))))
 }
 
-/** [min, max] day across a product and its nodes; falls back to today when nothing is dated. */
-function timelineSpan(parent: ProjectProfile, subs: ProjectProfile[]): [number, number] {
-  const spans = [parent, ...subs].map(s => [toTs(s.start), toTs(s.end)]).flat().filter(Number.isFinite)
-  if (!spans.length) spans.push(Date.now())
-  const min = Math.min(...spans)
-  return [min, Math.max(...spans, min + 24 * 3600 * 1000)]
-}
-
-function timeline(parent: ProjectProfile, subs: ProjectProfile[], tasks: ProjectTask[], [min, max]: [number, number]): SubProjectView[] {
-  const pct = (ts: number) => Number.isFinite(ts) ? Math.max(0, Math.min(100, (ts - min) / (max - min) * 100)) : null
-  return subs.map(s => {
+function subRows(profiles: ProjectProfile[], tasks: ProjectTask[], parent: ProjectProfile, week: string, mineOnly: boolean): SubProjectView[] {
+  return subProjects(profiles, parent.id).map(s => {
     const rows = projectTasks(tasks, s.id)
-    const l = pct(toTs(s.start)), r = pct(toTs(s.end))
-    return {
-      profile: s, taskCount: rows.length, done: s.status === 'done',
-      left: l ?? 0, width: (r ?? 100) - (l ?? 0)
-    }
-  })
+    return { profile: s, taskCount: rows.length, myOpen: openTasks(rows).length, done: s.status === 'done',
+      weekOpen: rows.filter(t => inWeekView(t, week) && scopeOf(t) === 'open').length }
+  }).filter(s => !mineOnly || s.myOpen > 0)
 }
 
-export function projectCard(input: ProjectListInput, p: ProjectProfile): ProjectCardView {
+export function projectCard(input: ProjectListInput, p: ProjectProfile, mineOnly = false): ProjectCardView {
   const { profiles, tasks, defaults, toolOrder, week } = input
-  const rows = projectTasks(tasks, p.id)
+  const own = projectTasks(tasks, p.id)
+  const rows = p.parent_id ? own : allTasks(profiles, tasks, p)
   const archived = p.status === 'archived'
   const missing = Array.isArray(p.missing) ? p.missing : []
   const blocks = (p.repositories || []).filter(r => r.path || r.local_path || r.url)
@@ -68,38 +75,40 @@ export function projectCard(input: ProjectListInput, p: ProjectProfile): Project
       }))
     : [{ name: stackText, side: '', incomplete: false, tip: stackText }]
   const all = subProjects(profiles, p.id)
-  const span = timelineSpan(p, all)
+  const subs = subRows(profiles, tasks, p, week, mineOnly)
   return {
-    profile: p, archived, taskCount: rows.length,
+    profile: p, archived,
+    taskCount: rows.length,
+    myOpen: openTasks(rows).length,
     weekOpen: rows.filter(t => inWeekView(t, week) && scopeOf(t) === 'open').length,
     config: inherited(profiles, defaults, toolOrder, p), missing, period: period(p),
     sideNames: sidesOf(p).map(s => SIDE_NAMES[s] || s), repos,
-    subProjects: timeline(p, all, tasks, span), allSubCount: all.length,
-    doneSubCount: all.filter(s => s.status === 'done').length,
-    axis: [dayOf(span[0]), dayOf(span[1])]
+    subProjects: subs, allSubCount: all.length,
+    doneSubCount: all.filter(s => s.status === 'done').length
   }
 }
 
 const matches = (p: ProjectProfile, needle: string) =>
   [p.project, p.release, p.stack].join(' ').toLowerCase().includes(needle)
 
-export function buildProjectList(input: ProjectListInput, query = ''): ProjectListView {
+export function buildProjectList(input: ProjectListInput, query = '', mineOnly = false): ProjectListView {
   const needle = query.trim().toLowerCase()
   const { profiles, tasks } = input
   const mains = mainProjects(profiles)
   const hit = (p: ProjectProfile) => matches(p, needle) || subProjects(profiles, p.id).some(s => matches(s, needle))
+  const relevant = (p: ProjectProfile) => !mineOnly || openTasks(allTasks(profiles, tasks, p)).length > 0
   const card = (p: ProjectProfile) => {
-    const view = projectCard(input, p)
+    const view = projectCard(input, p, mineOnly)
     if (needle) view.subProjects = view.subProjects.filter(s => matches(s.profile, needle))
     return view
   }
   const unmatched = new Map<string, ProjectTask>()
   for (const t of tasks) {
-    if (!t.profile_id && !t.archived && t.project) unmatched.set(String(t.project_id || t.project), t)
+    if (!t.profile_id && !t.archived && t.project && (!mineOnly || scopeOf(t) === 'open')) unmatched.set(String(t.project_id || t.project), t)
   }
   return {
-    active: mains.filter(p => p.status !== 'archived').filter(hit).map(card),
-    archived: mains.filter(p => p.status === 'archived').filter(hit).map(card),
+    active: mains.filter(p => p.status !== 'archived').filter(relevant).filter(hit).map(card),
+    archived: mineOnly ? [] : mains.filter(p => p.status === 'archived').filter(hit).map(card),
     unbound: [...unmatched.values()]
       .filter(t => [t.project].join(' ').toLowerCase().includes(needle))
       .map(t => ({ key: t.key, project: String(t.project || ''), projectId: String(t.project_id || '') }))

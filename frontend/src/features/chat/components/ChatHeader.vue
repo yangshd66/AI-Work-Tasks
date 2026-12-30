@@ -4,6 +4,7 @@
  * link and the settings entry delegate to the shell. */
 import { computed, ref } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import { useChatStore } from '../store'
 import { agentLabel, modelLabel } from '../selectors'
 
@@ -44,11 +45,11 @@ async function remove() {
       </template>
       <h2 v-else :title="session?.title || '新会话'">{{ session?.title || (store.composing ? '新会话' : '会话') }}</h2>
       <p class="chat-meta">
-        <span class="chat-meta-item"><BaseIcon :path="icons.ai || ''" />{{ agentName || '选择智能体' }}</span>
+        <span class="chat-meta-item"><AgentLogo :agent="session?.agent || store.draft.agent" :icons="icons" />{{ agentName || '选择智能体' }}</span>
         <span v-if="modelName" class="chat-meta-item">{{ modelName }}</span>
         <span v-if="where" class="chat-meta-item clip" :title="session?.cwd || store.draft.cwd"><BaseIcon :path="icons.folder || ''" />{{ where }}</span>
         <span v-if="session?.branch" class="chat-meta-item" :title="'当前分支：' + session.branch"><BaseIcon :path="icons.branch || ''" />{{ session.branch }}</span>
-        <button v-if="session?.task_key" type="button" class="chat-task-link" @click="store.runtime?.openTask(session.task_key)"><BaseIcon :path="icons.tasks || ''" />{{ session.task_name || session.task_key }}</button>
+        <button v-if="session?.task_key" type="button" class="chat-task-link" :title="'打开任务：' + (session.task_name || session.task_key)" @click="store.runtime?.openTask(session.task_key)"><BaseIcon :path="icons.tasks || ''" /><span class="chat-task-name">{{ session.task_name || session.task_key }}</span></button>
         <span class="chat-state" :class="running ? 'running' : 'idle'"><i></i>{{ running ? (store.pending?.phase === 'starting' ? '启动中' : '执行中') : '空闲' }}</span>
         <span v-if="streamText && running" class="chat-stream-state" :title="store.streamState === 'polling' ? '浏览器不支持流式读取，已降级为轮询' : ''">{{ streamText }}</span>
       </p>

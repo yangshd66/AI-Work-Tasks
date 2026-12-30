@@ -1,12 +1,13 @@
 <script setup lang="ts">
-/* Session tree, Antumi-style: rows are **sub projects (nodes)** with the parent product in brackets,
- * tasks under them, sessions under tasks. Only paths carrying a session are listed; sessions on an
- * unregistered checkout go to「其他会话」with the folder as caption. Search, pin, rename, delete,
- * folding, and the drag handle for the width live here. */
+/* Session sidebar, Antumi-style: **two levels only — task → session**. Products / sub projects are no
+ * longer part of the tree. Clicking a task folds / unfolds its sessions; the「＋」next to it starts a
+ * new conversation bound to that task. Tasks without sessions are not listed; sessions without a task
+ * are listed flat at the bottom. Row captions never repeat the task name (``sessionCaption`` picks the
+ * summary / first user line instead). Search, pin, rename, delete, folding and the width drag stay. */
 import { computed, ref } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import { useChatStore } from '../store'
-import { relativeTime } from '../selectors'
+import { relativeTime, sessionCaption } from '../selectors'
 import type { ChatSessionSummary } from '../types'
 
 const props = defineProps<{ icons: Record<string, string> }>()
@@ -17,7 +18,11 @@ const tree = computed(() => store.tree)
 const runningIn = (s: ChatSessionSummary) => s.status === 'running'
 const currentId = computed(() => store.current?.id || '')
 const menuPinned = computed(() => !!menu.value && !!store.state.sessions.find(s => s.id === menu.value?.id)?.pinned)
+const isOpen = (taskKey: string) => !store.folded.has('t:' + taskKey)
+const caption = (s: ChatSessionSummary, taskName = '') => sessionCaption(s, taskName)
+const rowTitle = (s: ChatSessionSummary, taskName = '') => sessionCaption(s, taskName) + (s.task_name ? ' · ' + s.task_name : '')
 
+function toggle(key: string) { store.toggleFold('t:' + key) }
 function contextMenu(event: MouseEvent, id: string) {
   event.preventDefault()
   menu.value = { id, x: event.clientX, y: event.clientY }
@@ -62,6 +67,7 @@ function startDrag(event: MouseEvent) {
   window.addEventListener('mouseup', up)
   event.preventDefault()
 }
+void props
 </script>
 
 <template>
@@ -72,53 +78,42 @@ function startDrag(event: MouseEvent) {
         @click="store.setCollapsed(!store.collapsed)"><BaseIcon :path="icons.sidebar || ''" /></button>
     </header>
     <div class="chat-side-search">
-      <BaseIcon :path="icons.search || ''" /><input data-vue="1" :value="store.query" @input="store.query = ($event.target as HTMLInputElement).value" placeholder="搜索会话" aria-label="搜索会话">
+      <BaseIcon :path="icons.search || ''" /><input data-vue="1" :value="store.query" @input="store.query = ($event.target as HTMLInputElement).value" placeholder="搜索会话或任务" aria-label="搜索会话或任务">
     </div>
     <div class="chat-side-list">
-      <template v-if="tree.nodes.length">
-        <section v-for="node in tree.nodes" :key="node.id" class="chat-tree-node">
-          <div class="chat-proj-row">
-            <button type="button" class="chat-proj-toggle" :aria-expanded="!store.folded.has('n:' + node.id)" @click="store.toggleFold('n:' + node.id)" :title="node.parent ? node.parent + ' / ' + node.name : node.name">
-              <span class="chat-proj-caret"><BaseIcon :path="icons.chevron || ''" /></span>
-              <BaseIcon :path="icons.layer || ''" class="chat-proj-icon" />
-              <span class="chat-proj-name">{{ node.name }}</span>
-              <small v-if="node.parent" class="chat-proj-parent">{{ node.parent }}</small>
-            </button>
-            <button type="button" class="mini chat-proj-add" :aria-label="'在 ' + node.name + ' 新建会话'" title="在这里新建会话" @click="store.newInNode(node)"><BaseIcon :path="icons.plus || ''" /></button>
-          </div>
-          <div v-if="!store.folded.has('n:' + node.id)" class="chat-tree-children">
-            <button v-for="s in node.sessions" :key="s.id" type="button" class="chat-item chat-leaf" :class="{ selected: s.id === currentId }" :title="s.title" @click="store.open(s.id)" @contextmenu="contextMenu($event, s.id)">
-              <span v-if="s.pinned" class="chat-pin" :title="'置顶'"><BaseIcon :path="icons.pin || ''" /></span>
-              <span class="chat-item-main"><span class="chat-item-title">{{ s.title || '新会话' }}</span></span>
-              <small class="chat-item-stamp">{{ relativeTime(s.updated) }}</small>
-              <span v-if="runningIn(s)" class="chat-item-state running" aria-label="执行中"><i></i></span>
-            </button>
-            <div v-for="task in node.tasks" :key="task.key" class="chat-task-group">
-              <button type="button" class="chat-task" :title="task.project || task.name" @click="store.newForTask(task.key, task.name)">
-                <BaseIcon :path="icons.tasks || ''" /><span class="clip">{{ task.name }}</span>
-              </button>
-              <button v-for="s in task.sessions" :key="s.id" type="button" class="chat-item chat-leaf" :class="{ selected: s.id === currentId }" :title="s.title" @click="store.open(s.id)" @contextmenu="contextMenu($event, s.id)">
-                <span v-if="s.pinned" class="chat-pin"><BaseIcon :path="icons.pin || ''" /></span>
-                <span class="chat-item-main"><span class="chat-item-title">{{ s.title === task.name || !s.title ? s.title || task.name : s.title }}</span></span>
-                <small class="chat-item-stamp">{{ relativeTime(s.updated) }}</small>
-                <span v-if="runningIn(s)" class="chat-item-state running" aria-label="执行中"><i></i></span>
-              </button>
-            </div>
-          </div>
-        </section>
-      </template>
+      <section v-for="task in tree.tasks" :key="task.id" class="chat-tree-node" :data-task="task.id">
+        <div class="chat-proj-row">
+          <button type="button" class="chat-proj-toggle" :aria-expanded="isOpen(task.id)" @click="toggle(task.id)" :title="task.name">
+            <span class="chat-proj-caret"><BaseIcon :path="icons.chevron || ''" /></span>
+            <BaseIcon :path="icons.tasks || ''" class="chat-proj-icon" />
+            <span class="chat-proj-name">{{ task.name }}</span>
+            <small class="chat-proj-count">{{ task.sessions.length }}</small>
+          </button>
+          <button type="button" class="mini chat-proj-add" :aria-label="'在 ' + task.name + ' 新建会话'" title="在此任务下新建会话" @click="store.newForTask(task.key, task.name)"><BaseIcon :path="icons.plus || ''" /></button>
+        </div>
+        <div v-if="isOpen(task.id)" class="chat-tree-children">
+          <button v-for="s in task.sessions" :key="s.id" type="button" class="chat-item chat-leaf" :class="{ selected: s.id === currentId }" :title="rowTitle(s, task.name)"
+            @click="store.open(s.id)" @contextmenu="contextMenu($event, s.id)">
+            <span v-if="s.pinned" class="chat-pin"><BaseIcon :path="icons.pin || ''" /></span>
+            <span class="chat-item-main"><span class="chat-item-title">{{ caption(s, task.name) }}</span></span>
+            <small class="chat-item-stamp">{{ relativeTime(s.updated) }}</small>
+            <span v-if="runningIn(s)" class="chat-item-state running" aria-label="执行中"><i></i></span>
+          </button>
+        </div>
+      </section>
       <section v-if="tree.other.length" class="chat-group">
-        <div class="chat-group-title"><span>其他会话</span><b>{{ tree.other.length }}</b></div>
-        <button v-for="s in tree.other" :key="s.id" type="button" class="chat-item chat-leaf" :class="{ selected: s.id === currentId }" :title="s.title" @click="store.open(s.id)" @contextmenu="contextMenu($event, s.id)">
+        <div v-if="tree.tasks.length" class="chat-group-title"><span>未关联任务</span><b>{{ tree.other.length }}</b></div>
+        <button v-for="s in tree.other" :key="s.id" type="button" class="chat-item chat-leaf" :class="{ selected: s.id === currentId }" :title="rowTitle(s)"
+          @click="store.open(s.id)" @contextmenu="contextMenu($event, s.id)">
           <span v-if="s.pinned" class="chat-pin"><BaseIcon :path="icons.pin || ''" /></span>
-          <span class="chat-item-main"><small v-if="s._repo" class="chat-leaf-repo">{{ s._repo }}</small><span class="chat-item-title">{{ s.title || '新会话' }}</span></span>
+          <span class="chat-item-main"><small v-if="s._repo" class="chat-leaf-repo">{{ s._repo }}</small><span class="chat-item-title">{{ caption(s) }}</span></span>
           <small class="chat-item-stamp">{{ relativeTime(s.updated) }}</small>
           <span v-if="runningIn(s)" class="chat-item-state running" aria-label="执行中"><i></i></span>
         </button>
       </section>
-      <div v-if="!tree.nodes.length && !tree.other.length" class="chat-tree-empty">
+      <div v-if="!tree.tasks.length && !tree.other.length" class="chat-tree-empty">
         <p>{{ store.query ? '没有匹配的会话。' : '还没有会话。' }}</p>
-        <p v-if="!store.query" class="hint">点「新会话」选一个工作区开始；会话会按 子项目（主项目）→ 任务 整理在这里。</p>
+        <p v-if="!store.query" class="hint">点「新会话」开始，或从任务进入「开始 AI 开发」；会话会按任务整理在这里。</p>
       </div>
     </div>
     <div v-if="renaming" class="chat-inline-rename">

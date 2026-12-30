@@ -6,18 +6,18 @@ import type {
 } from './types'
 import type { ProjectProfile, ProjectTask } from '../projects/types'
 
-export interface ChatTreeTask { key: string; name: string; project: string; deadline: string; sessions: ChatSessionSummary[] }
-export interface ChatTreeNode {
+export interface ChatTreeTask {
+  /** Stable group id: the task key, or ``name:<task_name>`` for sessions that only carry a name. */
   id: string
+  key: string
   name: string
-  /** The parent product, shown in brackets behind the node name (Antumi-style). */
-  parent: string
-  /** Sessions bound straight to the node (no task), pinned first. */
+  /** '' when the group is not a listed task (Bug / detached sessions that only share a name). */
+  project: string
+  deadline: string
+  /** Sessions of this task, pinned first then most recent. */
   sessions: ChatSessionSummary[]
-  tasks: ChatTreeTask[]
 }
-export interface ChatTreeOther { sessions: ChatSessionSummary[] }
-export interface ChatTreeView { nodes: ChatTreeNode[]; other: ChatSessionSummary[] }
+export interface ChatTreeView { tasks: ChatTreeTask[]; other: ChatSessionSummary[] }
 
 /** Parse the shell's navigation key. ``task:<key>:<name>`` (both parts URI-encoded, the name may itself
  * contain ``:``) asks for a new conversation bound to that task; ``new`` asks for a blank one; anything
@@ -35,113 +35,78 @@ export function parseOpenKey(openKey: string): { kind: 'task'; key: string; name
   return { kind: 'session', id: openKey }
 }
 
-/* Sessions are grouped by **sub project (node)**; the product (主项目) is the bracketed hint.
- * A session is placed through its task binding (task → profile → parent product / node) or, for
- * task-less sessions, through its working directory. Nodes with nothing in them are hidden. */
+/** Normalise a title for the "does this just repeat the task name?" check. */
+const norm = (s: string | undefined) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
+
+/** The title shown in the sidebar for a session. Older sessions were auto-named after their task, which
+ * made every row under a task read the same; in that case ``''`` is returned so the row shows the
+ * summary / first user line instead (``sessionCaption``). A real summary always wins. */
+export function sessionTitle(session: ChatSessionSummary, taskName = ''): string {
+  const title = String(session.title || '').trim()
+  if (!title) return ''
+  if (taskName && norm(title) === norm(taskName)) return ''
+  // Auto names like「登录页 · 会话 2」are still the task name with a counter.
+  if (taskName && new RegExp('^' + norm(taskName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*([·:：-]\\s*(会话|对话|chat)\\s*\\d+)?$', 'i').test(norm(title))) return ''
+  return title
+}
+
+/** Text the sidebar shows when the title is empty or repeats the task: the session's summary, else its
+ * first user message, else a stable placeholder. Never the task name twice. */
+export function sessionCaption(session: ChatSessionSummary, taskName = ''): string {
+  return sessionTitle(session, taskName) || String(session.summary || '').trim() || String(session.first_message || '').trim() || '新会话'
+}
+
+/* Two levels only (Antumi-style): **task → session**. Products / sub projects are no longer shown in
+ * the sidebar. A session is placed through its task binding (``task_key``); sessions that only carry a
+ * ``task_name`` (Bug threads, detached tasks) group under that name so they stay together; sessions with
+ * neither are listed flat at the bottom. Tasks without sessions are not listed. */
 export function buildChatTree(
   sessions: ChatSessionSummary[],
-  profiles: ProjectProfile[],
+  _profiles: ProjectProfile[],
   tasks: ProjectTask[],
   projects: ChatProject[],
   query = ''
 ): ChatTreeView {
   const q = query.trim().toLowerCase()
   const visible = q
-    ? sessions.filter(s => (s.title || '').toLowerCase().includes(q) || (s.task_name || '').toLowerCase().includes(q)
-      || (s.workspace || s.cwd || '').toLowerCase().includes(q))
+    ? sessions.filter(s => [s.title, s.task_name, s.summary, s.first_message, s.workspace, s.cwd].some(v => String(v || '').toLowerCase().includes(q)))
     : sessions
-  const roots = profiles.filter(p => !p.parent_id && p.local_path)
-  const nodes = profiles.filter(p => p.parent_id)
-  const byPath = new Map<string, { id: string; name: string; product: string }>()
-  const nameOf = (p: ProjectProfile, fallback: string) => p.project || String(p.zentao_id || '') || fallback
-  for (const r of roots) {
-    const product = nameOf(r, String(r.local_path || r.id).split('/').pop() || r.id)
-    for (const n of nodes.filter(n => n.parent_id === r.id)) {
-      byPath.set(`${r.id}/${n.id}`, { id: n.id, name: nameOf(n, '子项目'), product })
-    }
-    byPath.set(r.id, { id: r.id, name: product, product: '' })
-  }
-  const extra = new Map<string, string>()
-  for (const p of projects) {
-    if (p.nested) extra.set(p.path, p.name)
+  // Folder caption for task-less sessions whose working directory is a registered checkout.
+  const repoOf = (cwd: string) => projects.find(p => p.nested && p.path && (cwd === p.path || cwd.startsWith(p.path + '/')))?.name
+    || projects.find(p => p.path && (cwd === p.path || cwd.startsWith(p.path + '/')))?.name || ''
+  const withRepo = (s: ChatSessionSummary): ChatSessionSummary => {
+    const name = s.task_key ? '' : repoOf(String(s.cwd || ''))
+    return name ? { ...s, _repo: name } : s
   }
   const taskById = new Map(tasks.filter(t => !t.archived).map(t => [t.key, t]))
-  const ownerOf = (path: string): { node: { id: string; name: string; product: string } | null; repo: string } => {
-    if (!path) return { node: null, repo: '' }
-    for (const r of roots) {
-      const base = r.local_path || ''
-      if (!base) continue
-      if (path === base || path.startsWith(base + '/')) {
-        // Deeper checkout (a nested repo under the product): list under the product, with the folder as caption.
-        const nested = [...extra.entries()].find(([p]) => path === p || path.startsWith(p + '/'))
-        return { node: byPath.get(r.id) || null, repo: nested ? nested[1] : '' }
-      }
-    }
-    for (const [p, name] of extra) if (path === p || path.startsWith(p + '/')) return { node: null, repo: name }
-    return { node: null, repo: '' }
-  }
-  const place = (session: ChatSessionSummary): { node: { id: string; name: string; product: string } | null; task: ProjectTask | null; repo: string } => {
-    const task = session.task_key ? taskById.get(session.task_key) : undefined
-    if (task) {
-      const profile = task.profile_id ? profiles.find(p => p.id === task.profile_id) : undefined
-      if (profile) {
-        if (profile.parent_id) {
-          const parent = roots.find(r => r.id === profile.parent_id)
-          const node = parent ? byPath.get(`${parent.id}/${profile.id}`) : undefined
-          if (node) return { node, task, repo: '' }
-          return { node: { id: profile.id, name: nameOf(profile, '子项目'), product: parent ? nameOf(parent, parent.id) : '' }, task, repo: '' }
-        }
-        return { node: byPath.get(profile.id) || null, task, repo: '' }
-      }
-      // Task without a profile binding: fall through to its checkout folder.
-      const folder = ownerOf(String(task.local_path || ''))
-      if (folder.node) return { node: folder.node, task, repo: folder.repo }
-    }
-    const folder = ownerOf(session.cwd || '')
-    return { node: folder.node, task: null, repo: folder.repo }
-  }
-  const buckets = new Map<string, ChatTreeNode>()
-  const nodeOf = (key: string, spec: { id: string; name: string; product: string }) => {
-    let node = buckets.get(key)
-    if (!node) { node = { id: spec.id, name: spec.name, parent: spec.product, sessions: [], tasks: [] }; buckets.set(key, node) }
-    return node
-  }
+  const groups = new Map<string, ChatTreeTask>()
   const other: ChatSessionSummary[] = []
-  for (const s of visible) {
-    const { node, task, repo } = place(s)
-    if (!node) { other.push(repo ? { ...s, _repo: repo } : s); continue }
-    const n = nodeOf(node.id, node)
-    const row: ChatSessionSummary = repo ? { ...s, _repo: repo } : s
-    const taskKey = task?.key || s.task_key || ''
-    if (taskKey) {
-      let entry = n.tasks.find(t => t.key === taskKey)
-      if (!entry) {
-        const created: ChatTreeTask = { key: taskKey, name: String(task?.name || s.task_name || taskKey), project: String(task?.project || ''),
-          deadline: String(task?.deadline || ''), sessions: [] }
-        n.tasks.push(created)
-        entry = created
-      }
-      entry.sessions.push(row)
-    } else {
-      n.sessions.push(row)
+  for (const raw of visible) {
+    const s = withRepo(raw)
+    const key = String(s.task_key || '')
+    const nameOnly = !key ? String(s.task_name || '').trim() : ''
+    if (!key && !nameOnly) { other.push(s); continue }
+    const id = key || `name:${nameOnly}`
+    let entry = groups.get(id)
+    if (!entry) {
+      const task = key ? taskById.get(key) : undefined
+      entry = { id, key, name: String(task?.name || s.task_name || key || nameOnly), project: String(task?.project || ''),
+        deadline: String(task?.deadline || ''), sessions: [] }
+      groups.set(id, entry)
     }
+    entry.sessions.push(s)
   }
-  const latest = (s: ChatSessionSummary) => String(s.updated || '')
-  const list = [...buckets.values()]
-  for (const n of list) {
-    n.sessions.sort(byRecent)
-    n.tasks.sort((a, b) => latest(b.sessions[0] ?? { updated: '' } as ChatSessionSummary).localeCompare(latest(a.sessions[0] ?? { updated: '' } as ChatSessionSummary)) || a.name.localeCompare(b.name, 'zh'))
-    for (const t of n.tasks) t.sessions.sort(byRecent)
-  }
-  const hasPin = (n: ChatTreeNode) => n.sessions.some(s => s.pinned) || n.tasks.some(t => t.sessions.some(s => s.pinned))
+  const list = [...groups.values()]
+  for (const t of list) t.sessions.sort(byRecent)
+  const hasPin = (t: ChatTreeTask) => t.sessions.some(s => s.pinned)
   list.sort((a, b) => {
     if (hasPin(a) !== hasPin(b)) return hasPin(a) ? -1 : 1
     return stamp(b).localeCompare(stamp(a)) || a.name.localeCompare(b.name, 'zh')
   })
-  return { nodes: list, other: other.sort(byRecent) }
+  return { tasks: list, other: other.sort(byRecent) }
 }
 
-const stamp = (n: ChatTreeNode) => [...n.sessions, ...n.tasks.flatMap(t => t.sessions)].map(s => String(s.updated || '')).sort().pop() || ''
+const stamp = (t: ChatTreeTask) => t.sessions.map(s => String(s.updated || '')).sort().pop() || ''
 
 /** Pinned first, then most recently updated. */
 export function byRecent(a: ChatSessionSummary, b: ChatSessionSummary): number {

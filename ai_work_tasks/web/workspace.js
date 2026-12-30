@@ -382,26 +382,35 @@ function scoreLabel(period) {
   if (period.type === 'Annual') return `${id.slice(0, 4)} 年度`;
   return id;
 }
-// Fifth metric card on the home page. Three states: loading, nothing found (retry), loaded (click through).
-function scoreMetric() {
-  const base = '<span class="chip-icon">' + icon('check') + '</span>';
+// Fourth metric card on the home page (能力评分). The Vue dashboard owns the clickable card
+// (``#score-card`` → ``data-action="dashboard-metric"`` with ``data-page="score"``) and leaves a
+// ``#score-slot`` inside it; ``scoreMetricBody`` only fills that slot with the live score, so the
+// whole card is one button and the click goes through the shell's router. Three states: loading,
+// nothing found (retry inside the card), loaded. ``scoreMetric`` wraps the same body for the
+// no-bundle fallback, which has no Vue card.
+function scoreMetricBody() {
   if (!state.connections.zentao_ready) {
-    return `<div class="metric score empty">${base}<div><small>能力评分</small><strong>—</strong>
-      <p>${button('nav','去连接禅道','link','text',data('settings')+' data-section="connections"')}</p></div></div>`;
+    return `<small>能力评分</small><strong>—</strong><p>${button('nav','去连接禅道','link','text',data('settings')+' data-section="connections"')}</p>`;
   }
   if (scoreLoading || !scores) {
-    return `<div class="metric score loading">${base}<div><small>能力评分</small><strong class="skeleton-text">—</strong>
-      <p><span class="spinner"></span>正在读取…</p></div></div>`;
+    return `<small>能力评分</small><strong class="skeleton-text">—</strong><p><span class="spinner"></span>正在读取…</p>`;
   }
   if (scores.error) {
-    return `<div class="metric score empty">${base}<div><small>能力评分</small><strong>—</strong>
-      <p>暂未查到评分</p>${button('score-refresh','再次查看','sync','text')}</div></div>`;
+    return `<small>能力评分</small><strong>—</strong><p>暂未查到评分 ${button('score-refresh','再次查看','sync','text')}</p>`;
   }
   const value = scores.score ?? 0, level = scoreLevel(value);
-  return `<button type="button" class="metric score ${level[2]}" data-action="nav" ${data('score')}
-    title="${h(scoreLabel(scores.period))} · 点击查看指标明细">
-    ${base}<div><small>能力评分 · ${h(scoreLevel(value)[1])}</small><strong>${value.toFixed(1)}</strong>
-    <p>${h(scoreLabel(scores.period))} · 全公司 ${scores.rank}/${scores.total}</p></div></button>`;
+  return `<small>能力评分 · ${h(level[1])}</small><strong>${value.toFixed(1)}</strong>
+    <p>${h(scoreLabel(scores.period))} · 全公司 ${scores.rank}/${scores.total}</p>`;
+}
+function scoreMetric() {
+  const base = '<span class="chip-icon">' + icon('check') + '</span>';
+  const body = scoreMetricBody();
+  const cls = !state.connections.zentao_ready || scoreLoading || !scores || scores.error ? 'empty' : scoreLevel(scores.score ?? 0)[2];
+  if (scores && !scores.error && !scoreLoading) {
+    return `<button type="button" class="metric score ${cls}" data-action="nav" ${data('score')}
+    title="${h(scoreLabel(scores.period))} · 点击查看指标明细">${base}<div>${body}</div></button>`;
+  }
+  return `<div class="metric score ${cls}">${base}<div>${body}</div></div>`;
 }
 function scorePeerList(scores, value) {
   const peers = (scores.peers || []).slice(0, 10);
@@ -680,7 +689,7 @@ function taskHoursList(rows) {
   const line = row => `<li class="hours-row ${isFinished(row) ? 'finished' : ''}"><button type="button" class="clip" data-action="nav" data-id="tasks" data-key="${h(row.key)}" title="${h(row.name)}">${h(row.name)}</button>${hoursCell(row)}</li>`;
   return `<ul class="hours-list">${open.map(line).join('')}${done.map(line).join('')}</ul>`;
 }
-/* 工作台：Vue 挂载（frontend/src/features/dashboard）。``scoresOnly`` 只刷新壳层负责的能力评分卡。 */
+/* 工作台：Vue 挂载（frontend/src/features/dashboard）。``scoresOnly`` 只刷新 Vue 能力评分卡里的 ``#score-slot``。 */
 function showHome({scoresOnly=false}={}) {
   const content = $('#content');
   if (!content || !window.AIWFrontend?.mountDashboard) {
@@ -688,16 +697,25 @@ function showHome({scoresOnly=false}={}) {
     return;
   }
   if (scoresOnly) {
-    const slot = $('#score-slot');
-    if (slot) slot.innerHTML = scoreMetric();
+    fillScoreSlot();
     return;
   }
   if (!dashboardMount) {
     content.innerHTML = '<div id="dashboard-vue"></div>';
     dashboardMount = window.AIWFrontend.mountDashboard($('#dashboard-vue'), icons, featureTransport, dashboardSeed());
   } else dashboardMount.update(dashboardSeed());
+  fillScoreSlot();
+}
+/* The Vue card carries the level class too (ring colour / excellent / good …), so mirror it on ``#score-card``. */
+function fillScoreSlot() {
   const slot = $('#score-slot');
-  if (slot) slot.innerHTML = scoreMetric();
+  if (!slot) return;
+  slot.innerHTML = scoreMetricBody();
+  const card = $('#score-card');
+  if (!card) return;
+  const cls = !state.connections.zentao_ready || scoreLoading || !scores || scores.error ? 'empty' : scoreLevel(scores.score ?? 0)[2];
+  card.classList.remove('excellent', 'good', 'average', 'poor', 'empty', 'loading');
+  card.classList.add(cls);
 }
 const taskScope = t => TaskScope.scopeOf(t);
 const inWeekView = (t, week) => TaskScope.inWeekView(t, week);
@@ -2966,10 +2984,24 @@ function appearanceSection() {
         </div>
       </div></section>`;
 }
+/* Official brand marks for the coding agents (Simple Icons, CC0; inlined for offline + CSP). The legacy
+ * shell still renders the settings / accounts pages, so it needs the same glyphs as the Vue bundle.
+ * Unknown ids and WorkBuddy (no public mark) fall back to a neutral line icon. */
+const AGENT_BRAND_SVG = {
+  codex: '<path fill="currentColor" d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>',
+  claude: '<path fill="currentColor" d="M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z"/>',
+  cursor: '<path fill="currentColor" d="M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23"/>',
+  dsh: '<path fill="currentColor" d="M23.748 4.651c-.254-.124-.364.113-.512.233-.051.04-.094.09-.137.137-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.155-.708-.311-.955-.65-.172-.24-.219-.509-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.094.172.187.129.323-.082.28-.18.553-.266.833-.055.179-.137.218-.328.14a5.5 5.5 0 0 1-1.737-1.179c-.857-.828-1.631-1.743-2.597-2.46a12 12 0 0 0-.689-.47c-.985-.957.13-1.743.387-1.836.27-.098.094-.433-.778-.428-.872.003-1.67.295-2.687.685a3 3 0 0 1-.465.136 9.6 9.6 0 0 0-2.883-.101c-1.885.21-3.39 1.1-4.497 2.622C.082 8.776-.231 10.854.152 13.02c.403 2.284 1.568 4.175 3.36 5.653 1.857 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.132-.284 4.994-1.86.47.234.962.328 1.78.398.629.058 1.235-.031 1.705-.129.735-.155.684-.836.418-.961-2.155-1.004-1.682-.595-2.112-.926 1.095-1.295 2.768-3.598 3.284-6.733.05-.346.115-.834.108-1.114-.004-.171.035-.238.23-.257a4.2 4.2 0 0 0 1.545-.475c1.397-.763 1.96-2.016 2.093-3.517.02-.23-.004-.467-.247-.588M11.58 18.168c-2.088-1.642-3.101-2.183-3.52-2.16-.39.024-.32.472-.234.763.09.288.207.487.371.74.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.168-1.361-.801-2.5-1.86-3.301-3.306-.775-1.393-1.225-2.888-1.299-4.482-.02-.385.094-.522.477-.592a4.7 4.7 0 0 1 1.53-.038c2.131.311 3.946 1.264 5.467 2.774.868.86 1.525 1.887 2.202 2.89.72 1.066 1.494 2.082 2.48 2.915.348.291.626.513.892.677-.802.09-2.14.109-3.055-.615zm1.001-6.44a.306.306 0 0 1 .415-.287.3.3 0 0 1 .113.074.3.3 0 0 1 .086.214c0 .17-.136.307-.308.307a.303.303 0 0 1-.306-.307m3.11 1.596c-.2.081-.4.151-.591.16a1.25 1.25 0 0 1-.798-.254c-.274-.23-.47-.358-.551-.758a1.7 1.7 0 0 1 .015-.588c.07-.327-.007-.537-.238-.727-.188-.156-.426-.199-.689-.199a.6.6 0 0 1-.254-.078.253.253 0 0 1-.114-.358 1 1 0 0 1 .192-.21c.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.392.451.462.576.685.915.176.264.336.536.446.848.066.194-.02.353-.25.45"/>',
+  codebuddy: '<path fill="currentColor" d="M18.636.289a1 1 0 0 0-.11 0c-.18.01-.195.02-.442.24-.716.636-1.722 2.546-2.703 5.137l-.274.72-.499.16c-1.554.498-2.934 1.128-4.157 1.893-1.174.73-1.81 1.207-2.768 2.056l-.578.51-.262-.045c-2.528-.447-4.8-.612-5.843-.43-.414.077-.757.216-.862.35-.092.12-.138.263-.138.474 0 .182.034.414.098.727.265 1.236.952 2.854 2.035 4.78l.7 1.236-.023.466c-.027.499 0 1.27.06 1.793.036.319.031.327-.135.516-.565.647-.708 1.676-.408 2.84h5.364l-.33-.57c-.64-1.108-.96-1.663-1.134-2.177a5.46 5.46 0 0 1 1.564-5.84c.408-.358.962-.678 2.072-1.32l6.38-3.683c1.11-.64 1.665-.96 2.18-1.134A5.46 5.46 0 0 1 24 10.275V6.462l-.117-.06-.504-.25-.357-.662c-.924-1.702-2.41-3.696-3.477-4.666-.4-.364-.655-.517-.91-.535M11.57 17.634a1.26 1.26 0 0 1 1.722.462l1.358 2.35c.842 1.455-1.341 2.717-2.183 1.262l-1.358-2.352a1.26 1.26 0 0 1 .461-1.722m6.802-3.926a1.26 1.26 0 0 1 1.721.46l1.358 2.352c.84 1.455-1.343 2.715-2.183 1.26l-1.358-2.35a1.26 1.26 0 0 1 .462-1.722"/>',
+};
 function agentIcon(id) {
   return {codex:'ai', claude:'ai', cursor:'code', dsh:'ai', codebuddy:'ai', workbuddy:'laptop'}[id] || 'ai';
 }
-async function copyPlain(text) {
+function agentMark(id) {
+  const brand = AGENT_BRAND_SVG[id];
+  if (brand) return `<svg class="icon agent-brand" data-agent="${h(id)}" aria-hidden="true" viewBox="0 0 24 24">${brand}</svg>`;
+  return icon(agentIcon(id));
+}async function copyPlain(text) {
   if (navigator.clipboard?.writeText && window.isSecureContext) {
     try { await navigator.clipboard.writeText(text); return; } catch (error) { /* fall through to execCommand */ }
   }
@@ -3054,7 +3086,7 @@ function agentsSection() {
         return `<div class="agent-item${open ? ' open' : ''}" data-off="${!row.ready}">
           <div class="agent-item-main">
             <button type="button" class="agent-expand" data-action="agent-expand" ${data(row.id)} aria-expanded="${open ? 'true' : 'false'}" title="查看安装与登录步骤">
-              <span class="agent-row-icon">${icon(agentIcon(row.id))}</span>
+              <span class="agent-row-icon">${agentMark(row.id)}</span>
               <div class="agent-item-text">
                 <div class="agent-row-head">
                   <span class="settings-row-label">${h(row.name)}</span>
@@ -3204,7 +3236,7 @@ function loginDrawerHTML(job) {
   const statusClass = running ? 'running' : done ? 'done' : stopped ? 'stopped' : job.state === 'error' ? 'error' : '';
   return `<div class="login-drawer stack small-gap">
     <div class="login-head">
-      <span class="agent-row-icon">${icon(agentIcon(job.agent))}</span>
+      <span class="agent-row-icon">${agentMark(job.agent)}</span>
       <div><strong>${h(job.name || job.agent)} 登录</strong>
         <p class="login-sub"><span class="login-state ${statusClass}"><i></i>${h(statusText)}</span>${job.login ? ` · 当前：${h(agentLoginText({login: job.login, login_account: job.login_account || ''}))}` : ''}</p></div>
     </div>
@@ -3440,7 +3472,7 @@ function accountsSection() {
     const count = mine.length ? `<span class="account-count">${mine.length} 个账号</span>` : '';
     return `<section class="settings-card pad account-group">
       <div class="between"><div>
-        <h2><span class="agent-row-icon">${icon(custom ? 'key' : agentIcon(group.id))}</span>${h(group.name)}
+        <h2><span class="agent-row-icon">${custom ? icon('key') : agentMark(group.id)}</span><span class="agent-row-name">${h(group.name)}</span>
           ${count}</h2>
         <p class="settings-row-description">${custom ? '自定义 OpenAI 兼容接口：登记地址、模型与 API Key，Key 只保存到系统凭据库，不会回显。保存后可在会话的模型列表里选用。' : '这里只记录同一工具下的多个账号与各自额度；账号的登录由工具自身完成。'}</p>
       </div>
@@ -4366,6 +4398,8 @@ async function dispatch(b) {
       const target = b.dataset.page || 'tasks';
       if (target === 'bugs') { if (leave()) await navigate('bugs'); break; }
       if (target === 'sessions') { if (leave()) await navigate('sessions', b.dataset.key || 'new'); break; }
+      // 能力评分卡：整卡可点，进入评分明细页（路由 #score）。
+      if (target === 'score') { if (leave()) await navigate('score'); break; }
       if (!leave()) break;
       dashboardPendingScope = b.dataset.scope || '';
       dashboardPendingWeek = b.dataset.week || '';
@@ -4742,6 +4776,7 @@ async function dispatch(b) {
     case 'sub-repo-add': case 'sub-repo-remove':
     case 'side-edit': case 'side-done':
     case 'task-create': case 'zentao-create':
+    case 'task-new': case 'task-new-in': case 'wizard-new-form': case 'wizard-import':
     case 'story': case 'story-save': case 'story-delete': case 'remote-story':
     case 'root-add': case 'root-remove': case 'tool-up': case 'tool-down': case 'group-toggle':
     case 'repo-block-add': case 'repo-block-edit': case 'repo-block-cancel': case 'repo-block-pick':

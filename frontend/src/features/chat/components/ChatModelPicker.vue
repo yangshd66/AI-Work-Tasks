@@ -4,6 +4,7 @@
  * bound accounts. Unusable agents stay visible with their reason so the user knows what to fix. */
 import { computed, ref, watch } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import { useChatStore } from '../store'
 import type { ChatProvider } from '../types'
 
@@ -21,9 +22,6 @@ const usableCount = computed(() => list.value.filter(p => p.usable).length)
 watch(() => store.draft.agent, id => { tab.value = id || tab.value })
 watch(() => store.popover, open => { if (open === 'model') search.value = '' })
 
-function iconOf(id: string) {
-  return (id === 'codex' ? props.icons.ai : id === 'claude' ? props.icons.terminal : id === 'cursor' ? props.icons.code : id === 'custom' ? props.icons.key : props.icons.ai) || ''
-}
 function pick(p: ChatProvider) {
   if (!p.usable) return
   store.setAgent(p.id)
@@ -40,7 +38,7 @@ function pickModel(model: string, account?: string) {
     <header><strong>智能体与模型</strong><small>{{ usableCount }} 个可用 · 切换智能体会开始新的对话线程</small></header>
     <div class="chat-pop-tabs">
       <button v-for="p in list" :key="p.id" type="button" class="chat-pop-tab" :class="{ active: p.id === current?.id, disabled: !p.usable }" :title="p.usable ? p.name : p.reason"
-        :aria-label="p.name" @click="tab = p.id"><BaseIcon :path="iconOf(p.id)" /></button>
+        :aria-label="p.name" @click="tab = p.id"><AgentLogo :agent="p.id" :icons="icons" label /></button>
     </div>
     <template v-if="current">
       <p v-if="!current.usable" class="chat-pop-empty">{{ current.reason || '这个智能体暂不可用。' }}<br><a href="#" @click.prevent="store.runtime?.openSettings('agents')">打开设置</a></p>

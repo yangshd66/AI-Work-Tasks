@@ -1699,7 +1699,7 @@ class Workspace:
         if not setup['ready'] and name not in SETUP_ACTIONS:
             # Nothing else works until the role is chosen and both ZenTao and GitLab are configured.
             raise FileExistsError('请先完成首次配置：选择角色，并保存禅道与 GitLab 连接。')
-        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-scores', 'setup-state'):
+        if name in ('connections-save', 'connections-test', 'sync', 'zentao-form', 'zentao-my-open', 'zentao-scores', 'setup-state'):
             if name == 'setup-state':
                 return {'setup': setup}
             return connections.action(self.root, name, body)

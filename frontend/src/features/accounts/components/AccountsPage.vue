@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import AccountRow from './AccountRow.vue'
 import { useAccountsStore } from '../store'
 import type { AccountGroup } from '../types'
@@ -18,8 +19,6 @@ const signedIn = computed(() => store.accounts.filter(a => a.virtual).length)
 const tooledGroups = computed(() => store.groups.filter(g => (g.accounts || []).length).length)
 const standalone = computed(() => (store.state?.standalone || []).map(s => s.name).join('、'))
 const busyAll = computed(() => store.refreshing === 'all')
-const iconOf = (id: string) => props.icons[id] || props.icons[id === 'custom' ? 'key' : 'ai'] || ''
-const agentIcon = (id: string) => (id === 'codex' ? props.icons.ai : id === 'claude' ? props.icons.terminal : id === 'cursor' ? props.icons.code : props.icons.ai) || ''
 
 const hint = (g: AccountGroup) => g.login === 'in'
   ? `已在本机登录${g.login_account ? ' · ' + g.login_account : ''}，可直接在会话里使用；有多个账号时再在这里登记。`
@@ -49,7 +48,7 @@ const hint = (g: AccountGroup) => g.login === 'in'
       <div class="stack">
         <section v-for="g in builtin" :key="g.id" class="settings-card pad account-group">
           <div class="between"><div>
-            <h2><span class="agent-row-icon"><BaseIcon :path="agentIcon(g.id)" /></span>{{ g.name }}<span v-if="store.rowsOf(g.id).length" class="account-count">{{ store.rowsOf(g.id).length }} 个账号</span></h2>
+            <h2><AgentLogo :agent="g.id" :icons="icons" class="agent-row-icon" label tint /><span v-if="store.rowsOf(g.id).length" class="account-count">{{ store.rowsOf(g.id).length }} 个账号</span></h2>
             <p class="settings-row-description">这里只记录同一工具下的多个账号与各自额度；账号的登录由工具自身完成。</p>
           </div>
           <span class="actions">
@@ -70,7 +69,7 @@ const hint = (g: AccountGroup) => g.login === 'in'
     <section v-if="custom" class="settings-subsection"><h3 class="settings-subsection-title">自定义模型</h3>
       <section class="settings-card pad account-group">
         <div class="between"><div>
-          <h2><span class="agent-row-icon"><BaseIcon :path="icons.key || ''" /></span>{{ custom.name }}<span v-if="store.rowsOf('custom').length" class="account-count">{{ store.rowsOf('custom').length }} 个账号</span></h2>
+          <h2><span class="agent-row-icon"><BaseIcon :path="icons.key || ''" /></span><span class="agent-row-name">{{ custom.name }}</span><span v-if="store.rowsOf('custom').length" class="account-count">{{ store.rowsOf('custom').length }} 个账号</span></h2>
           <p class="settings-row-description">自定义 OpenAI 兼容接口：登记地址、模型与 API Key，Key 只保存到系统凭据库，不会回显。保存后可在会话的模型列表里选用。</p>
         </div>
         <span class="actions"><button type="button" class="primary" data-action="account-add" data-agent="custom"><BaseIcon :path="icons.plus || ''" />添加模型</button></span></div>

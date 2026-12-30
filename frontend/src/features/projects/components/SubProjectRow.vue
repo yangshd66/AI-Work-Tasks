@@ -1,27 +1,36 @@
 <script setup lang="ts">
 import type { SubProjectView } from '../types'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
+import { useProjectsStore } from '../store'
 
+/* One sub project (禅道项目 / 执行) as a compact row under its product. The whole row opens the
+ * project; the settings / finish controls stay admin-only. data-action keeps the legacy dispatcher
+ * in charge of the dialogs. */
 defineProps<{ sub: SubProjectView; icons: Record<string, string> }>()
+const store = useProjectsStore()
 const period = (s: SubProjectView) => [s.profile.start || '未定', s.profile.end || '未定'].join(' 至 ')
 </script>
 <template>
-  <!-- Same markup as timelineMarkup(): data-action keeps the legacy dispatcher handling
-       open / settings / finish, so those dialogs are reused unchanged. -->
   <div class="sub-project" :class="{ done: sub.done }" data-action="project-open" :data-id="sub.profile.id" role="button" tabindex="0">
-    <i><BaseIcon :path="icons[sub.done ? 'check' : 'branch'] || ''" /></i>
     <span class="sub-body">
       <strong>{{ sub.profile.project }}</strong>
-      <small>{{ sub.profile.release || '未设版本' }}{{ sub.profile.zentao_id ? ' · 节点 #' + sub.profile.zentao_id + (sub.profile.auto ? ' · 自动' : '') : '' }} · {{ sub.taskCount }} 项任务{{ sub.profile.start || sub.profile.end ? ' · ' + period(sub) : ' · 未设周期' }}</small>
+      <small>
+        <template v-if="sub.profile.release">{{ sub.profile.release }} · </template>
+        <template v-if="sub.profile.zentao_id">禅道项目 #{{ sub.profile.zentao_id }}{{ sub.profile.auto ? ' · 自动' : '' }} · </template>
+        <b>{{ sub.myOpen }}</b> 未完成<span v-if="sub.taskCount !== sub.myOpen"> / {{ sub.taskCount }}</span>
+        <template v-if="sub.profile.start || sub.profile.end"> · {{ period(sub) }}</template>
+      </small>
     </span>
-    <span class="tl-track"><span class="tl-bar" :class="{ unset: !(sub.profile.start || sub.profile.end) }" :style="{ left: sub.left!.toFixed(1) + '%', width: Math.max(sub.width!, 3).toFixed(1) + '%' }"></span></span>
-    <span class="actions">
-      <span class="dot-host" :data-tip="(sub.profile.missing?.length ?? 0) ? '待完善：' + sub.profile.missing!.join('、') : undefined">
-        <button type="button" class="mini" data-action="profile" :data-id="sub.profile.id" data-tip="节点设置" aria-label="节点设置"><BaseIcon :path="icons.settings || ''" /></button>
-        <i v-if="sub.profile.missing?.length" class="dot"></i>
-      </span>
-      <button v-if="sub.done" type="button" class="mini" data-action="profile-reopen" :data-id="sub.profile.id" data-tip="重新开启" aria-label="重新开启"><BaseIcon :path="icons.back || ''" /></button>
-      <button v-else type="button" class="mini" data-action="profile-finish" :data-id="sub.profile.id" data-tip="完结节点" aria-label="完结节点"><BaseIcon :path="icons.check || ''" /></button>
+    <span class="actions" @click.stop>
+      <button type="button" class="quiet" data-action="task-new-in" :data-id="sub.profile.id"><BaseIcon :path="icons.plus || ''" />新增任务</button>
+      <template v-if="store.isAdmin">
+        <span class="dot-host" :data-tip="(sub.profile.missing?.length ?? 0) ? '待完善：' + sub.profile.missing!.join('、') : undefined">
+          <button type="button" class="mini" data-action="profile" :data-id="sub.profile.id" data-tip="子项目设置" aria-label="子项目设置"><BaseIcon :path="icons.settings || ''" /></button>
+          <i v-if="sub.profile.missing?.length" class="dot"></i>
+        </span>
+        <button v-if="sub.done" type="button" class="mini" data-action="profile-reopen" :data-id="sub.profile.id" data-tip="重新开启" aria-label="重新开启"><BaseIcon :path="icons.back || ''" /></button>
+        <button v-else type="button" class="mini" data-action="profile-finish" :data-id="sub.profile.id" data-tip="完结子项目" aria-label="完结子项目"><BaseIcon :path="icons.check || ''" /></button>
+      </template>
     </span>
   </div>
 </template>

@@ -74,8 +74,9 @@ describe('buildDashboard', () => {
     const v = buildDashboard(base, new Date('2026-01-07T10:00:00'))
     expect(v.roleName).toBe('测试')
     expect(v.heroTitle).toBe('上午好，今天有 2 项任务等你推进')
+    expect(v.metrics.map(m => m.id)).toEqual(['tasks', 'hours', 'bugs', 'score'])
     expect(v.metrics.find(m => m.id === 'tasks')?.value).toBe('2')
-    expect(v.metrics.find(m => m.id === 'done')?.value).toBe('1')
+    expect(v.metrics.find(m => m.id === 'hours')?.value).toBe('8h')
     expect(v.metrics.find(m => m.id === 'bugs')?.value).toBe('1')
     expect(v.metrics.find(m => m.id === 'bugs')?.note).toBe('共 2 个，1 个已解决或关闭')
     expect(v.week.value).toBe('8h')
@@ -89,8 +90,10 @@ describe('buildDashboard', () => {
     const v = buildDashboard(base)
     const links = Object.fromEntries(v.metrics.map(m => [m.id, m.link]))
     expect(links.tasks).toEqual({ page: 'tasks', scope: 'open', week: '2026-01-05' })
-    expect(links.done).toEqual({ page: 'tasks', scope: 'done', week: '2026-01-05' })
+    expect(links.hours).toEqual({ page: 'tasks', scope: 'open', week: '2026-01-05' })
     expect(links.bugs).toEqual({ page: 'bugs', scope: 'active' })
+    // The score card is a real route (#score) so the card click, a refresh and Back all resolve.
+    expect(links.score).toEqual({ page: 'score' })
   })
   it('reports a partially failed sync as an error while keeping the last update time', () => {
     const v = buildDashboard({ ...base, sync: { at: '2026-01-07T09:00:00', ok: false, steps: { bugs: { ok: false, message: '数据库繁忙' } } } })

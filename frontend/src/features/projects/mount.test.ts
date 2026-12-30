@@ -1,0 +1,96 @@
+/* @vitest-environment jsdom */
+import { afterEach, describe, expect, it } from 'vitest'
+import { createApp, h, nextTick } from 'vue'
+import { createPinia } from 'pinia'
+import ProjectList from './components/ProjectList.vue'
+import { useProjectsStore, type ProjectsSnapshot } from './store'
+
+/* Mount the real project list on jsdom. Verifies the two audience modes (dev: only projects with my
+ * open tasks, no maintenance buttons; admin: whole tree with maintenance), the compact row markup
+ * (no timeline), the de-duplicated counts and the 新增任务 entry points. */
+
+let app: ReturnType<typeof createApp> | null = null
+const hosts: HTMLElement[] = []
+
+const profiles = [
+  { id: 'p1', project: 'Gridview', product_id: '7', release: 'v2', stack: 'Vue 3', start: '2026-12-01', end: '2026-12-31', sides: ['frontend', 'backend'],
+    repositories: [{ name: 'web', side: 'frontend', local_path: '/code/web' }] },
+  { id: 'n1', parent_id: 'p1', project: '节点 A', zentao_id: '31' },
+  { id: 'n2', parent_id: 'p1', project: '节点 B', zentao_id: '32' },
+  { id: 'p2', project: 'SACP', product_id: '9' },
+  { id: 'p3', project: 'Old', product_id: '11', status: 'archived' }
+] as never[]
+const tasks = [
+  { key: 'zt-1', profile_id: 'p1', status: 'doing', task_week: '2026-12-28', name: '登录页' },
+  { key: 'zt-2', profile_id: 'n1', status: 'wait', task_week: '2026-12-14', name: '接口联调' },
+  { key: 'zt-3', profile_id: 'n2', status: 'done', task_week: '2026-12-28', name: '样式修复' },
+  { key: 'local-1', project: 'Legacy', project_id: '12', status: 'wait', name: '孤儿' }
+] as never[]
+
+function mount(role: 'dev' | 'admin', query = '') {
+  const el = document.createElement('div')
+  document.body.appendChild(el)
+  hosts.push(el)
+  app = createApp({ render: () => h(ProjectList, { icons: {} }) })
+  app.use(createPinia())
+  app.mount(el)
+  const snapshot: ProjectsSnapshot = { profiles, tasks, defaults: {}, toolOrder: ['codex'], week: '2026-12-28', role, tools: { codex: 'Codex' } }
+  useProjectsStore().replace(snapshot)
+  if (query) useProjectsStore().setQuery(query)
+  return el
+}
+
+afterEach(() => { app?.unmount(); app = null; hosts.forEach(h => h.remove()); hosts.length = 0 })
+
+describe('project list mount', () => {
+  it('dev: lists only products with my open tasks, nests the sub projects that have them, no maintenance', async () => {
+    const el = mount('dev')
+    await nextTick()
+    const rows = [...el.querySelectorAll('.project-row')].map(r => r.getAttribute('data-project'))
+    expect(rows).toEqual(['p1'])                                  // p2 has no task, p3 archived
+    const subs = [...el.querySelectorAll('.sub-project')].map(r => r.getAttribute('data-id'))
+    expect(subs).toEqual(['n1'])                                   // n2 only has a done task
+    // Main project count = own + sub tasks, de-duplicated; 未完成 shows my open count.
+    expect(el.querySelector('.project-row[data-project=p1] .project-count')!.textContent).toContain('2')
+    // Maintenance actions are admin-only.
+    expect(el.querySelector('[data-action=profile-archive]')).toBeNull()
+    expect(el.querySelector('[data-action=profile-sub]')).toBeNull()
+    expect(el.querySelector('[data-action=profile]')).toBeNull()
+    expect(el.querySelector('[data-action=profile-reopen]')).toBeNull()
+    // 新增任务 entries exist (page header + per row), and the timeline is gone.
+    expect(el.querySelector('[data-action=task-new]')).not.toBeNull()
+    expect(el.querySelector('.project-row[data-project=p1] [data-action=task-new-in]')).not.toBeNull()
+    expect(el.querySelector('.tl-track, .tl-axis')).toBeNull()
+    expect(el.querySelector('.sub-project [data-action=task-new-in][data-id=n1]')).not.toBeNull()
+    // Unbound list offers only open tasks.
+    expect(el.querySelector('[data-action=project-bind][data-id=local-1]')).not.toBeNull()
+  })
+
+  it('admin: sees the whole tree with maintenance actions and the archived section', async () => {
+    const el = mount('admin')
+    await nextTick()
+    const rows = [...el.querySelectorAll('#project-list > .project-list .project-row')].map(r => r.getAttribute('data-project'))
+    expect(rows).toEqual(['p1', 'p2'])
+    expect(el.querySelector('.archived-projects .project-row[data-project=p3]')).not.toBeNull()
+    expect(el.querySelectorAll('.sub-project').length).toBe(2)     // both nodes listed for admins
+    expect(el.querySelector('[data-action=profile-archive][data-id=p1]')).not.toBeNull()
+    expect(el.querySelector('[data-action=profile-sub][data-id=p1]')).not.toBeNull()
+    expect(el.querySelector('[data-action=profile-finish][data-id=n1]')).not.toBeNull()
+    expect(el.querySelector('.archived-projects')).not.toBeNull()
+  })
+
+  it('search narrows the list and the empty state explains the dev filter', async () => {
+    const el = mount('dev', 'gridview')
+    await nextTick()
+    expect(el.querySelectorAll('.project-row').length).toBe(1)
+    useProjectsStore().setQuery('nope')
+    await nextTick()
+    expect(el.querySelector('.blank')!.textContent).toContain('没有匹配的产品')
+    expect(el.querySelector('.blank')!.textContent).toContain('只显示您有未完成任务的产品')
+    expect(el.querySelector('.blank [data-action=task-new]')).not.toBeNull()
+    useProjectsStore().setQuery('')
+    useProjectsStore().replace({ profiles: [], tasks: [], defaults: {}, toolOrder: [], week: '2026-12-28', role: 'dev', tools: {} })
+    await nextTick()
+    expect(el.querySelector('.blank')!.textContent).toContain('还没有与您相关的项目')
+  })
+})

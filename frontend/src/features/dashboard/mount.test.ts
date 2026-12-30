@@ -52,7 +52,13 @@ describe('dashboard mount', () => {
     expect(el.querySelectorAll('[data-action=dashboard-metric]').length).toBeGreaterThanOrEqual(4)
     expect(el.querySelector('[data-action=dashboard-bug][data-id="77"]')).not.toBeNull()
     expect(el.querySelector('[data-action=dashboard-task][data-id="zt-18"]')).not.toBeNull()
-    expect(el.querySelector('#score-slot')).not.toBeNull()
+    // The score card is one clickable button (#score-card → #score) that hosts the shell's #score-slot.
+    const scoreCard = el.querySelector<HTMLButtonElement>('#score-card[data-action=dashboard-metric][data-page=score]')
+    expect(scoreCard).not.toBeNull()
+    expect(scoreCard!.querySelector('#score-slot')).not.toBeNull()
+    // The duplicated hour tiles and the 已完成 card are gone.
+    expect(el.querySelector('.hours-metrics')).toBeNull()
+    expect(el.querySelector('[data-page=tasks][data-scope=done]')).toBeNull()
   })
 
   it('keeps the page usable when the pipeline read fails (error shown, nothing crashes)', async () => {

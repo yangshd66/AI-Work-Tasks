@@ -13,8 +13,9 @@ import { boardRows, rowWeek } from '../selectors'
 
 /* The legacy shell keeps navigation, the request transport and the dialogs; this module owns the
  * dashboard's data + rendering. Rows / metric cards carry ``data-action`` so the shell's dispatcher
- * opens the task / Bug / chat page with the right selection. The 能力评分 card stays legacy (it can
- * take ~90s) and is rendered by the shell into ``#score-slot``. */
+ * opens the task / Bug / score page with the right selection. The 能力评分 card is the fourth
+ * ``MetricGrid`` tile: Vue renders the clickable button and a ``#score-slot`` inside it, and the
+ * shell fills that slot (the ZenTao score can take ~90s) so the whole card stays one button. */
 const props = defineProps<{ icons: Record<string, string> }>()
 const store = useDashboardStore()
 const view = computed(() => store.view)
@@ -38,13 +39,6 @@ onMounted(() => { void store.start() })
     <LoadingBlock v-if="store.loadingPipeline && !store.pipeline" text="正在读取任务面板…" />
     <section class="metrics-grid">
       <MetricGrid :metrics="view.metrics" />
-      <!-- 能力评分（最多 ~90s 的禅道请求）仍由壳层渲染，避免 Vue 整页等待它。 -->
-      <div id="score-slot" class="metric-slot"></div>
-    </section>
-    <section class="metrics-grid hours-metrics">
-      <div class="metric hours"><span class="chip-icon">今</span><div><small>{{ view.today.label }}</small><strong>{{ view.today.value }}</strong><p>{{ view.today.note }}</p></div></div>
-      <div class="metric hours"><span class="chip-icon">周</span><div><small>{{ view.week.label }}</small><strong>{{ view.week.value }}</strong><p>{{ view.week.note }}</p></div></div>
-      <div class="metric hours"><span class="chip-icon">月</span><div><small>{{ view.month.label }}</small><strong>{{ view.month.value }}</strong><p>{{ view.month.note }}</p></div></div>
     </section>
     <div class="home-grid">
       <section class="tile"><HoursChart :trend="store.trend" :today="store.input.today" :week-offset="store.weekOffset" @page="store.weekOffset = $event" /></section>
