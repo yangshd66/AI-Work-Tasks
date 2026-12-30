@@ -55,7 +55,9 @@ def preflight():
 
 
 def choose_version(previous, version, interactive):
-    current = version_tuple(previous['tagName'].removeprefix('v') if previous else '1.2.0')
+    # No release yet: anything above 0.0.0 is accepted (the first public version was 0.1.0). From then
+    # on every version must be strictly higher than the previous release.
+    current = version_tuple(previous['tagName'].removeprefix('v') if previous else '0.0.0')
     major, minor, patch = current
     default = f'{major}.{minor}.{patch+1}'
     if interactive:
