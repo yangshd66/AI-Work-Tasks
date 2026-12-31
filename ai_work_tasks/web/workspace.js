@@ -1130,6 +1130,8 @@ function resetFilters(keepWeek=false) {
    ``shellNavigating``（见 main.ts）在壳层自己写路由时跳过守卫，避免两边互相触发。 */
 function routeKey(next, key) {
   if (next === 'settings') return settingsTitle[key] ? key : '';
+  // Drawer launch options contain a local path and possibly an external thread id. Keep them in memory.
+  if (next === 'sessions' && key?.startsWith('task:') && key.includes('?')) return '';
   return key || '';
 }
 /* The current selection of the page, as the URL should carry it. */
@@ -2202,7 +2204,7 @@ function finishFromTask() {
 }
 /* 8.0 「开发」：浮在当前页面上的抽屉（不再跳到工时页）。支持多个智能体，绑定后不自动关闭。 */
 const devDrawer = {
-  key: '', busy: false, state: null,
+  key: '', busy: false, state: null, generation: 0,
 };
 function devDrawerNode(id) { return document.getElementById(id); }
 function devDrawerWarn(text) {
@@ -2231,17 +2233,25 @@ function renderDevDrawer() {
     opt.textContent = '尚未启用任何智能体';
     select.replaceChildren(opt);
   }
-  if (agents.some(a => a.id === previous)) select.value = previous;
-  else if (st.agent && agents.some(a => a.id === st.agent)) select.value = st.agent;
+  if (st.agent && !agents.some(a => a.id === st.agent)) {
+    select.append(new Option(`${st.agent}（未启用）`, st.agent));
+  }
+  if (st.agent) select.value = st.agent;
+  else if (agents.some(a => a.id === previous)) select.value = previous;
   else if (agents.length) select.value = agents[0].id;
   const bound = Boolean(st.thread);
+  const pending = !bound && Boolean(st.pending);
+  select.disabled = bound || pending;
   const agentId = st.agent || select.value;
   devDrawerNode('dev-unbound').hidden = bound;
   devDrawerNode('dev-bound').hidden = !bound;
   devDrawerNode('dev-bind').hidden = bound;
-  devDrawerNode('dev-new').hidden = bound;
+  devDrawerNode('dev-new').hidden = bound || pending;
   devDrawerNode('dev-launch').hidden = !bound;
-  devDrawerNode('dev-unbind').hidden = !bound;
+  devDrawerNode('dev-unbind').hidden = !bound && !pending;
+  devDrawerNode('dev-unbind').textContent = pending ? '取消等待' : '解除绑定';
+  devDrawerNode('dev-refresh').hidden = !pending;
+  devDrawerNode('dev-drawer-state').textContent = pending ? '等待 Codex 首条消息' : '绑定保存在本机';
   const meta = devDrawerNode('dev-bound-meta');
   if (bound) {
     const name = (agents.find(a => a.id === agentId) || {}).name || agentId || 'Codex';
@@ -2249,13 +2259,16 @@ function renderDevDrawer() {
     meta.textContent = `ID ${st.thread.id}` + (st.workspace ? ` · ${st.workspace}` : '');
   } else meta.textContent = '';
   const hint = devDrawerNode('dev-agent-hint');
-  hint.textContent = agentId === 'codex'
-    ? 'Codex 聊天 ID 是本地 thread UUID，可粘贴 codex://threads/… 链接。'
-    : '填写该智能体里已有会话的 ID；留空则直接新建。';
+  if (bound) hint.textContent = '';
+  else if (pending) hint.textContent = '在 Codex 发出首条消息后，点击「刷新绑定」。也可以手动绑定聊天 ID。';
+  else if (agentId === 'codex') hint.textContent = '填写本机聊天 ID，或粘贴 codex://threads/… 链接。';
+  else hint.textContent = '填写该智能体已有的会话 ID，或点击「新建聊天」。';
   if (!devDrawerNode('dev-workspace').value && st.workspace) devDrawerNode('dev-workspace').value = st.workspace;
 }
 async function openDevDrawer() {
   if (!task?.key) return;
+  devDrawer.generation++;
+  devDrawer.busy = false;
   devDrawer.key = task.key;
   devDrawerNode('dev-drawer-subtitle').textContent = `#${task.id} · ${task.name}`;
   devDrawerNode('dev-thread').value = '';
@@ -2266,12 +2279,10 @@ async function openDevDrawer() {
   renderDevDrawer();
   const dlg = devDrawerNode('dev-drawer');
   if (!dlg.open) dlg.showModal();
-  try {
-    devDrawer.state = await post('dev-bind-state', {key: devDrawer.key});
-    renderDevDrawer();
-  } catch (error) { devDrawerWarn(error.message); }
+  await devDrawerPost('dev-bind-state', {});
 }
 function closeDevDrawer() {
+  devDrawer.generation++;
   const dlg = devDrawerNode('dev-drawer');
   if (dlg?.open) dlg.close();
   devDrawerWarn('');
@@ -2279,20 +2290,28 @@ function closeDevDrawer() {
 }
 async function devDrawerPost(action, body, note) {
   if (devDrawer.busy) return null;
+  const generation = devDrawer.generation;
   devDrawer.busy = true;
   devDrawerWarn('');
   devDrawerNote('正在处理…');
   try {
     const result = await post(action, {key: devDrawer.key, ...body});
-    devDrawer.state = result;
-    renderDevDrawer();
+    if (generation !== devDrawer.generation) return null;
+    // Launch-only responses carry no binding state and must not clear an existing link.
+    if (Array.isArray(result.agents)) {
+      devDrawer.state = result;
+      if (result.workspace && (result.thread || result.pending)) devDrawerNode('dev-workspace').value = result.workspace;
+      renderDevDrawer();
+      devDrawerWarn(result.warning);
+    }
     devDrawerNote(note || '');
     return result;
   } catch (error) {
+    if (generation !== devDrawer.generation) return null;
     devDrawerWarn(error.message);
     devDrawerNote('');
     return null;
-  } finally { devDrawer.busy = false; }
+  } finally { if (generation === devDrawer.generation) devDrawer.busy = false; }
 }
 async function devDrawerBind() {
   const agent = devDrawerNode('dev-agent').value;
@@ -2303,31 +2322,39 @@ async function devDrawerBind() {
   // 绑定成功后抽屉保持打开（用户要求），只刷新已绑定区。
   await devDrawerPost('dev-bind', {agent, thread, workspace}, '已绑定。可以关闭，或继续开发。');
 }
+async function openDevSession(result) {
+  if (!result.agent || (!result.fresh && !result.thread)) return devDrawerWarn('会话信息不完整，请刷新绑定后再试。');
+  if (!leave()) return;
+  const key = devDrawer.key;
+  const name = task?.name || (state.tasks || []).find(t => t.key === key)?.name || key;
+  const options = new URLSearchParams({agent: result.agent});
+  if (result.workspace) options.set('workspace', result.workspace);
+  if (result.thread) options.set('thread', result.thread);
+  if (result.session_id) options.set('session', result.session_id);
+  closeDevDrawer();
+  await navigate('sessions', `task:${encodeURIComponent(key)}:${encodeURIComponent(name)}?${options}`);
+}
 async function devDrawerNew() {
   const agent = devDrawerNode('dev-agent').value;
   const workspace = devDrawerNode('dev-workspace').value.trim();
   if (!agent) return devDrawerWarn('请先在「设置」里启用一个智能体。');
   const result = await devDrawerPost('dev-new-chat', {agent, workspace});
   if (!result) return;
-  if (result.mode === 'session') {
-    if (!leave()) return;
-    const found = (state.tasks || []).find(t => t.key === devDrawer.key);
-    closeDevDrawer();
-    await navigate('sessions', `task:${encodeURIComponent(devDrawer.key)}:${encodeURIComponent(found?.name || devDrawer.key)}?agent=${encodeURIComponent(agent)}`);
-  } else devDrawerNote('已打开 Codex 新聊天。发出首条消息后可回来刷新绑定。');
+  if (result.mode === 'session') return openDevSession(result);
+  devDrawerNote('已打开 Codex 新聊天。发出首条消息后可回来刷新绑定。');
 }
 async function devDrawerLaunch() {
-  const result = await devDrawerPost('dev-launch', {});
+  const result = await devDrawerPost('dev-launch', {expected: devDrawer.state?.thread?.id, agent: devDrawer.state?.agent});
   if (!result) return;
-  if (result.mode === 'session') {
-    if (!leave()) return;
-    closeDevDrawer();
-    await navigate('sessions', `task:${encodeURIComponent(devDrawer.key)}:${encodeURIComponent(task?.name || devDrawer.key)}?agent=${encodeURIComponent(result.agent)}&thread=${encodeURIComponent(result.thread)}`);
-  } else devDrawerNote('已打开 Codex 聊天。');
+  if (result.mode === 'session') return openDevSession(result);
+  devDrawerNote('已打开 Codex 聊天。');
 }
 async function devDrawerUnbind() {
   const id = devDrawer.state?.thread?.id || '';
-  await devDrawerPost('dev-unbind-chat', {expected: id}, '已解除绑定。');
+  const marker = devDrawer.state?.pending_marker;
+  if (!id && !marker) return devDrawerWarn('未找到绑定，请刷新后重试。');
+  const result = await devDrawerPost('dev-unbind-chat', {expected: id, agent: devDrawer.state?.agent, pending_marker: marker}, id ? '已解除绑定。' : '已取消等待。');
+  if (result) devDrawerNode('dev-thread').value = '';
 }
 function developFromTask() {
   if (dirty && !leave()) return;
@@ -4297,6 +4324,7 @@ async function taskAction(action,id,b) {
     case 'dev-drawer-bind': await devDrawerBind(); break;
     case 'dev-drawer-new': await devDrawerNew(); break;
     case 'dev-drawer-launch': await devDrawerLaunch(); break;
+    case 'dev-drawer-refresh': await devDrawerPost('dev-bind-state', {}); break;
     case 'dev-drawer-unbind': await devDrawerUnbind(); break;
     case 'goto-project':
       if (leave()) { await navigate('profiles'); showProject(id); }

@@ -22,11 +22,19 @@ const MAX_IMAGE_BYTES = 3 * 1024 * 1024
 
 const draft = computed(() => store.draft)
 const running = computed(() => !!store.pending || store.current?.status === 'running')
+const pickerLocked = computed(() => running.value || store.sending || !!store.opening)
+watch([pickerLocked, () => store.current?.id, () => store.freshKey], () => {
+  if (store.popover === 'model') store.popover = ''
+})
 const provider = computed(() => providerOf(store.providers, draft.value.agent))
 const disabled = computed(() => !draft.value.agent || !provider.value?.usable)
-const modelText = computed(() => (draft.value.agent ? provider.value?.models.find(m => m.id === draft.value.model)?.name || draft.value.model || 'Auto' : '选择模型'))
+const modelText = computed(() => {
+  if (!draft.value.agent) return '选择模型'
+  const model = provider.value?.models.find(m => m.id === draft.value.model && (!m.account || m.account === draft.value.account))
+  return model?.name || draft.value.model || 'Auto'
+})
 const agentText = computed(() => provider.value?.name || '选择智能体')
-const canSend = computed(() => !disabled.value && !running.value && (draft.value.text.trim().length > 0 || draft.value.images.length > 0) && !store.sending)
+const canSend = computed(() => !disabled.value && !pickerLocked.value && (draft.value.text.trim().length > 0 || draft.value.images.length > 0))
 
 /* --- files (@) ------------------------------------------------------------------------------- */
 const fileItems = computed(() => {
@@ -189,9 +197,9 @@ void props
       <span class="composer-left">
         <button type="button" class="mini" aria-label="添加图片" title="添加图片（PNG / JPG / GIF / WEBP，单张 ≤ 3MB）" @click="fileInput?.click()"><BaseIcon :path="icons.plus || ''" /></button>
         <input ref="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden @change="fileInput?.files && addImages(fileInput.files)">
-        <button type="button" class="composer-chip agent-chip" :class="{ active: store.popover === 'model' }" :aria-expanded="store.popover === 'model'" :title="'智能体：' + agentText + '（点击切换）'" :aria-label="'智能体：' + agentText" @click="store.popover = store.popover === 'model' ? '' : 'model'">
+        <button type="button" class="composer-chip agent-chip" :disabled="pickerLocked" :class="{ active: store.popover === 'model' }" :aria-expanded="store.popover === 'model'" :title="'智能体：' + agentText + (pickerLocked ? '' : '（点击切换）')" :aria-label="'智能体：' + agentText" @click="store.popover = store.popover === 'model' ? '' : 'model'">
           <AgentLogo :agent="store.draft.agent" :icons="icons" /></button>
-        <button type="button" class="composer-chip model" :aria-expanded="store.popover === 'model'" title="切换模型" @click="store.popover = store.popover === 'model' ? '' : 'model'">
+        <button type="button" class="composer-chip model" :disabled="pickerLocked" :aria-expanded="store.popover === 'model'" title="切换模型" @click="store.popover = store.popover === 'model' ? '' : 'model'">
           <span>{{ modelText }}</span><BaseIcon :path="icons.arrowDown || ''" /></button>
         <button type="button" class="composer-chip" :title="'工作区：' + (draft.cwd || '未指定') + '（点击修改）'" @click="openContext"><BaseIcon :path="icons.folder || ''" /><span>{{ (draft.cwd || '').split('/').filter(Boolean).pop() || '选择工作区' }}</span></button>
       </span>

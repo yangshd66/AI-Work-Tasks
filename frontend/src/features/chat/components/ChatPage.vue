@@ -13,7 +13,7 @@ import { providerOf } from '../selectors'
 const props = defineProps<{ icons: Record<string, string> }>()
 const store = useChatStore()
 const blocked = computed(() => {
-  const id = store.current?.agent || store.draft.agent
+  const id = store.draft.agent
   if (!id) return { reason: '请先选择一个可用的智能体。', login: false, name: '' }
   const p = providerOf(store.providers, id)
   if (p?.usable) return null
@@ -32,7 +32,7 @@ const active = computed(() => !!store.current || store.composing)
         <div v-if="blocked" class="chat-blocked">
           <p>{{ blocked.reason }}</p>
           <div class="actions">
-            <button v-if="blocked.login" type="button" class="primary" data-action="agent-login-start" :data-agent="store.current?.agent || store.draft.agent"><BaseIcon :path="icons.key || ''" />去登录 {{ blocked.name }}</button>
+            <button v-if="blocked.login" type="button" class="primary" data-action="agent-login-start" :data-agent="store.draft.agent"><BaseIcon :path="icons.key || ''" />去登录 {{ blocked.name }}</button>
             <button type="button" :class="blocked.login ? '' : 'primary'" data-action="nav" data-id="settings" data-section="agents"><BaseIcon :path="icons.settings || ''" />打开外部智能体设置</button>
           </div>
         </div>

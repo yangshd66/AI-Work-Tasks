@@ -7,25 +7,47 @@ import { computed, ref, watch } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import { useChatStore } from '../store'
+import type { ChatModel } from '../types'
 
 const props = defineProps<{ icons: Record<string, string> }>()
 const store = useChatStore()
 const tab = ref(store.draft.agent || '')
+const account = ref(store.draft.agent === 'custom' ? store.draft.account : '')
 const search = ref('')
 // Hidden, not disabled: an agent without a configured account must not appear at all (8.0 rule).
 const list = computed(() => store.providers.filter(p => p.usable))
 const current = computed(() => list.value.find(p => p.id === tab.value) || list.value[0])
-const models = computed(() => (current.value?.models || []).filter(m => !search.value || m.name.toLowerCase().includes(search.value.toLowerCase()) || m.id.toLowerCase().includes(search.value.toLowerCase())))
-const accounts = computed(() => current.value?.accounts || [])
-const customModels = computed(() => models.value.filter(m => !store.draft.account || !m.account || m.account === store.draft.account))
+const accounts = computed(() => current.value?.id === 'custom' ? current.value.accounts || [] : [])
+// The server normally puts the custom account on each model and returns accounts: [].
+// Only filter when there is a separate list that lets the user change accounts.
+const selectedAccount = computed(() => accounts.value.find(a => a.id === account.value)?.id || accounts.value.find(a => a.active)?.id || accounts.value[0]?.id || '')
+const models = computed(() => {
+  const provider = current.value
+  if (!provider) return []
+  // A signed-in CLI can run with its own default before it has cached a catalog.
+  const catalog: ChatModel[] = provider.models.length || provider.id === 'custom' ? provider.models : [{ id: '', name: 'Auto' }]
+  const query = search.value.toLowerCase().trim()
+  return catalog.filter(m =>
+    (!selectedAccount.value || !m.account || m.account === selectedAccount.value) &&
+    (!query || m.name.toLowerCase().includes(query) || m.id.toLowerCase().includes(query)))
+})
 
 watch(() => store.draft.agent, id => { tab.value = id || tab.value })
-watch(() => store.popover, open => { if (open === 'model') search.value = '' })
+watch(tab, () => { search.value = '' })
 // Keep the highlighted tab on a listed agent even if the draft points at a hidden one.
 watch(list, rows => { if (rows.length && !rows.some(p => p.id === tab.value)) tab.value = rows[0]!.id }, { immediate: true })
 
-function pickModel(model: string, account?: string) {
-  store.setModel(model, account)
+function isCurrent(model: ChatModel) {
+  return current.value?.id === store.draft.agent && model.id === store.draft.model &&
+    (model.account || selectedAccount.value) === store.draft.account
+}
+
+function pickModel(model: ChatModel) {
+  const provider = current.value
+  if (!provider || !models.value.includes(model) || store.sending || store.pending || store.current?.status === 'running' || store.opening) return
+  // Browsing tabs and accounts must not modify the draft until a model is picked.
+  if (provider.id !== store.draft.agent) store.setAgent(provider.id)
+  store.setModel(model.id, provider.id === 'custom' ? model.account || selectedAccount.value : undefined)
   store.popover = ''
 }
 </script>
@@ -40,18 +62,18 @@ function pickModel(model: string, account?: string) {
     <template v-if="current">
       <div class="chat-pop-search"><BaseIcon :path="icons.search || ''" /><input v-model="search" data-vue="1" placeholder="搜索模型" aria-label="搜索模型"></div>
       <div class="chat-pop-list">
-        <button v-for="m in customModels" :key="m.id + (m.account || '')" type="button" class="chat-pop-row" :class="{ current: m.id === store.draft.model && (!m.account || m.account === store.draft.account) }" @click="pickModel(m.id, m.account)">
+        <button v-for="m in models" :key="JSON.stringify([current.id, m.id, m.account])" type="button" class="chat-pop-row" :class="{ current: isCurrent(m) }" @click="pickModel(m)">
           <span class="chat-pop-row-main"><strong>{{ m.name }}</strong><small v-if="m.note || m.id">{{ m.note || m.id }}</small></span>
-          <BaseIcon v-if="m.id === store.draft.model" :path="icons.check || ''" class="chat-pop-check" />
+          <BaseIcon v-if="isCurrent(m)" :path="icons.check || ''" class="chat-pop-check" />
         </button>
-        <p v-if="!customModels.length" class="chat-pop-empty">没有匹配的模型。</p>
+        <p v-if="!models.length" class="chat-pop-empty">没有匹配的模型。</p>
       </div>
       <template v-if="current.id === 'custom' && accounts.length > 1">
         <div class="chat-pop-sub">账号</div>
         <div class="chat-pop-list">
-          <button v-for="a in accounts" :key="a.id" type="button" class="chat-pop-row" :class="{ current: a.id === store.draft.account }" @click="store.draft.account = a.id">
+          <button v-for="a in accounts" :key="a.id" type="button" class="chat-pop-row" :class="{ current: a.id === selectedAccount }" @click="account = a.id">
             <span class="chat-pop-row-main"><strong>{{ a.label }}</strong><small>{{ a.email || a.model }}</small></span>
-            <BaseIcon v-if="a.id === store.draft.account" :path="icons.check || ''" class="chat-pop-check" />
+            <BaseIcon v-if="a.id === selectedAccount" :path="icons.check || ''" class="chat-pop-check" />
           </button>
         </div>
       </template>

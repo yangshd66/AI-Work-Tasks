@@ -19,13 +19,28 @@ export interface ChatTreeTask {
 }
 export interface ChatTreeView { tasks: ChatTreeTask[]; other: ChatSessionSummary[] }
 
-/** Parse the shell's navigation key. ``task:<key>:<name>`` (both parts URI-encoded, the name may itself
- * contain ``:``) asks for a new conversation bound to that task; ``new`` asks for a blank one; anything
- * else is a session id (``''`` = "whatever is open / most recent"). */
-export function parseOpenKey(openKey: string): { kind: 'task'; key: string; name: string } | { kind: 'bug'; id: string; name: string } | { kind: 'new' } | { kind: 'session'; id: string } {
+export interface TaskChatTarget {
+  kind: 'task'
+  key: string
+  name: string
+  agent?: string
+  workspace?: string
+  thread?: string
+  session?: string
+}
+
+/** Split the drawer options before decoding. An encoded '?' or ':' belongs to the task name. */
+export function parseOpenKey(openKey: string): TaskChatTarget | { kind: 'bug'; id: string; name: string } | { kind: 'new' } | { kind: 'session'; id: string } {
   if (openKey.startsWith('task:')) {
-    const [, taskKey, ...rest] = openKey.split(':')
-    return { kind: 'task', key: decodeURIComponent(taskKey || ''), name: decodeURIComponent(rest.join(':') || '') }
+    const [path, query] = openKey.split('?', 2)
+    const [, taskKey, ...rest] = (path || '').split(':')
+    const target: TaskChatTarget = { kind: 'task', key: decodeURIComponent(taskKey || ''), name: decodeURIComponent(rest.join(':')) }
+    const options = new URLSearchParams(query)
+    for (const key of ['agent', 'workspace', 'thread', 'session'] as const) {
+      const value = options.get(key)
+      if (value) target[key] = value
+    }
+    return target
   }
   if (openKey.startsWith('bug:')) {
     const [, id, ...rest] = openKey.split(':')

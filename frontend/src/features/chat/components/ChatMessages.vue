@@ -64,7 +64,8 @@ void props
         <ChatMessage v-if="hasPending && store.pending" :key="'pending'" :message="pendingRow" :pending="store.pending" :icons="icons" :providers="store.providers"
           :session-id="store.current?.id || ''" :can-regenerate="false" @copy="copy" />
         <div v-if="!rows.length && !hasPending" class="chat-guide compact">
-          <h3>有什么可以帮你的？</h3>
+          <h3>{{ store.draft.resume_thread ? '继续已绑定的会话' : '有什么可以帮你的？' }}</h3>
+          <p v-if="store.draft.resume_thread" class="chat-guide-hint">发送后将续接原线程，之前的消息请在原应用查看。</p>
           <p v-if="store.current?.task_name" class="chat-guide-task"><BaseIcon :path="icons.tasks || ''" />{{ store.current.task_name }}</p>
           <p v-else-if="store.current?.workspace" class="chat-guide-task"><BaseIcon :path="icons.folder || ''" />{{ store.current.workspace }}</p>
           <p class="chat-guide-hint">支持 Markdown 回复、代码高亮与复制；输入 <kbd>@</kbd> 引用工作区文件，<kbd>/</kbd> 选命令。</p>

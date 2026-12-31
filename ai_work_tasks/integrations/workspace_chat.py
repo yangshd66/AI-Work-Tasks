@@ -803,12 +803,13 @@ def _run(root, sid, job, session):
                 parser = PARSERS[job['agent']]
                 stderr_lines = []
                 prompt_text = job['_prompt']
+                prompt_written = threading.Event()
 
                 def feed():
                     try:
                         proc.stdin.write(prompt_text)
                         proc.stdin.close()
-                        job['_prompt_done'] = True
+                        prompt_written.set()
                     except (OSError, ValueError):
                         pass
 
@@ -862,7 +863,7 @@ def _run(root, sid, job, session):
                         job['_phase'] = 'thinking'
                         job['_phase_hint'] = ''
                         _job_event(job, 'phase', dict(phase='thinking'))
-                    if not prompt_sent and job['_prompt_done']:
+                    if not prompt_sent and prompt_written.is_set():
                         # The prompt reached the CLI's stdin: from here on a failure must be
                         # reported, never retried (the message may already be executing).
                         prompt_sent = True
@@ -956,9 +957,9 @@ def _run(root, sid, job, session):
                         thread.join(timeout=0.5)
             if proc is not None:
                 # Drain threads own the pipe while active; close only completed streams.
-                for thread, stream in zip(threads, (proc.stdin, proc.stdout, proc.stderr)):
-                    if not thread.is_alive() and stream is not None and not stream.closed:
-                        stream.close()
+                for thread, pipe in zip(threads, (proc.stdin, proc.stdout, proc.stderr)):
+                    if not thread.is_alive() and pipe is not None and not pipe.closed:
+                        pipe.close()
         finally:
             if early_terminal:
                 with _lock:
@@ -985,6 +986,29 @@ def _resolve_cwd(root, cwd):
     return str(path.resolve())
 
 
+def bound_target(root, task_key, target):
+    """Identify a local transcript by its app id or native thread. Never guess across tasks."""
+    agent, thread = target['agent'], target['thread']
+    cwd = _resolve_cwd(root, target['workspace']) if target.get('workspace') else ''
+    with _lock:
+        sessions = _read(root)
+    direct = _find(sessions, thread)
+    matches = [direct] if direct else [
+        s for s in sessions if s.get('agent') == agent and s.get('thread') == thread]
+    if not matches:
+        # An external thread has no local messages yet. Only persist it on the first send.
+        return dict(target, workspace=cwd)
+    eligible = [s for s in matches if s.get('agent') == agent and s.get('task_key') in ('', None, task_key)
+                and (not cwd or not s.get('cwd') or Path(s['cwd']).resolve() == Path(cwd))]
+    if len(eligible) != 1:
+        raise ValueError('无法唯一匹配会话，请核对智能体、任务和项目目录。')
+    session = eligible[0]
+    if not _valid_thread(session.get('thread')):
+        raise ValueError('该会话还没有可恢复的智能体线程，请检查绑定的 ID。')
+    return dict(target, session_id=session['id'], thread=session['thread'],
+                workspace=cwd or session.get('cwd') or '')
+
+
 def _new_session(root, body):
     ident = str(body.get('agent') or '').strip()
     account_id = str(body.get('account') or '').strip()
@@ -1001,7 +1025,7 @@ def _new_session(root, body):
                 created=stamp, updated=stamp, messages=[])
 
 
-def send(root, body):
+def send(root, body, *, resume_thread=''):
     text = str(body.get('text') or '').strip()
     if len(text) > MAX_TEXT:
         raise ValueError(f'消息过长，请控制在 {MAX_TEXT} 字以内。')
@@ -1017,12 +1041,18 @@ def send(root, body):
                 raise ValueError('会话不存在，可能已被删除。')
             if _JOBS.get(session['id'], {}).get('state') == 'running':
                 raise ValueError('当前会话正在回复中，请等待结束或先停止。')
+            if resume_thread:
+                if (session.get('thread') != resume_thread or session.get('agent') != body.get('agent')
+                        or session.get('task_key') not in ('', None, body['task_key'])):
+                    raise FileExistsError('会话已更新，请从任务重新进入。')
+                session.update(task_key=body['task_key'], task_name=body['task_name'])
             original_messages = list(session.get('messages') or [])
         # A session may switch provider/model/account/workspace between turns.
         if body.get('agent'):
             account_id = str(body.get('account') if body.get('account') is not None else session.get('account') or '')
             ready = _usable_agent(root, str(body['agent']), account_id)
-            if body['agent'] != session.get('agent') or (body.get('model') or '') != (session.get('model') or ''):
+            if (body['agent'] != session.get('agent') or (body.get('model') or '') != (session.get('model') or '')
+                    or account_id != (session.get('account') or '')):
                 session['thread'] = ''
             session['agent'] = str(body['agent'])
             session['model'] = _valid_model(body.get('model')) or ((ready.get('model') or '') if body['agent'] == 'custom' else '')
@@ -1036,13 +1066,18 @@ def send(root, body):
         _usable_agent(root, session['agent'], session.get('account') or '')
     else:
         session = _new_session(root, body)
-        sessions = _read(root)
-        sessions.append(session)
+        if resume_thread:
+            if not _valid_thread(resume_thread):
+                raise ValueError('无法恢复该智能体会话，请检查会话 ID。')
+            session['thread'] = resume_thread
     request = _chat_request(root, session, text)
     sid = session['id']
     with _lock:
         stored = _read(root)
         existing = _find(stored, sid)
+        if resume_thread and not existing and any(s.get('agent') == session['agent']
+                                                   and s.get('thread') == resume_thread for s in stored):
+            raise FileExistsError('会话已更新，请从任务重新进入。')
         if original_messages is not None:
             if existing is None:
                 raise ValueError('会话不存在，可能已被删除。')
@@ -1375,7 +1410,13 @@ def login_start(root, agent):
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             job['state'], job['error'] = 'error', str(exc) or '无法启动登录命令。'
         finally:
-            job.pop('_proc', None)
+            proc = job.pop('_proc', None)
+            if proc is not None:
+                for pipe in (proc.stdin, proc.stdout):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             # Starting ``codex login`` removes the old auth record; if the flow did not finish,
             # put the previous one back so an accidental click never signs the user out.
             path = _auth_file(ident)

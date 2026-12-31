@@ -196,9 +196,15 @@ class DevelopmentChats:
             'cwd': workspace, 'limit': 30, 'sortKey': 'updated_at',
             'sourceKinds': ['appServer', 'cli', 'vscode', 'exec'],
         }).get('data', [])
+        if not isinstance(items, list):
+            raise ValueError('Codex 聊天列表暂不可用。')
+        # Recheck cwd even when the server accepts a cwd filter. Only the exact tag added by
+        # new_prompt identifies a pending chat, never an arbitrary prefix or the most recent row.
+        items = [item for item in items if isinstance(item, dict) and item.get('cwd') == workspace]
         candidates = [display_thread(item) for item in items]
         marker = pending.get('marker') if pending.get('workspace') == workspace else ''
-        matches = [item for item in items if marker and marker in (item.get('preview') or '')]
+        matches = [item for item in items if marker and isinstance(item.get('preview'), str)
+                   and f'[{marker}]' in item['preview']]
         linked = display_thread(matches[0]) if len(matches) == 1 else None
         return [item for item in candidates if item], linked
 
@@ -264,6 +270,8 @@ class DevelopmentChats:
             if action == 'continue':
                 if not link:
                     raise ValueError('这项任务还没有绑定聊天。')
+                if link.get('agent') not in (None, '', 'codex'):
+                    raise ValueError('此任务绑定了其他智能体，请从工作台的「开发」入口继续。')
                 self.launch('codex://threads/' + thread_id(link['id']))
                 return result
             if action == 'unlink':

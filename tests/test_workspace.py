@@ -2758,6 +2758,103 @@ sys.exit(1)
         with self.assertRaises(ValueError):
             self.call('dev-launch', task)
 
+    def test_dev_resume_runs_the_original_cli_thread_then_reopens_its_transcript(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        from ai_work_tasks.integrations.agent_runtime.commands import build_chat_command
+        task = self.create()
+        cwd = self.root / 'checkout + 中文'
+        cwd.mkdir()
+        script = self.root / 'fake-chat.py'
+        script.write_text("""import json, os, sys
+sys.stdin.read()
+args = sys.argv[1:]
+print(json.dumps({'type':'result', 'result':json.dumps([os.getcwd(), args])}))
+""", encoding='utf-8')
+
+        def fake_command(*args, **kwargs):
+            # Keep the actual CLI flags, substitute only the executable.
+            return [sys.executable, str(script), *build_chat_command(*args, **kwargs)[1:]]
+
+        class SlowInput(chat.subprocess.Popen):
+            def __init__(self, args, **kwargs):
+                super().__init__(args, **kwargs)
+                if str(script) in args:
+                    write = self.stdin.write
+
+                    def delayed_write(text):
+                        # The worker must survive polling before stdin finishes.
+                        time.sleep(.04)
+                        return write(text)
+
+                    self.stdin.write = delayed_write
+
+        def turn(**params):
+            sid = self.call('chat-send', text='继续', **params)['session']['id']
+            self.addCleanup(chat._JOBS.pop, sid, None)
+            for _ in range(200):
+                result = self.call('chat-poll', id=sid)
+                if not result['pending']:
+                    row = result['session']
+                    self.assertFalse(row['messages'][-1].get('error'))
+                    actual_cwd, flags = json.loads(row['messages'][-1]['text'])
+                    self.assertEqual(actual_cwd, str(cwd))
+                    return row, flags
+                time.sleep(.02)
+            self.fail('模拟会话未结束')
+
+        with patch.object(chat, '_exe', return_value=sys.executable), \
+             patch.object(chat, '_usable_agent', return_value={}), \
+             patch.object(chat, '_warm'), patch.object(chat.subprocess, 'Popen', SlowInput), \
+             patch.object(chat, 'build_chat_command', side_effect=fake_command):
+            for agent in ('cursor', 'claude'):
+                native = agent + '-native'
+                self.call('dev-bind', task, agent=agent, thread=native, workspace=str(cwd))
+                launch = self.call('dev-launch', task, agent=agent, expected=native)
+                self.assertNotIn('session_id', launch)
+                self.assertEqual(self.call('chat-brief')['count'], 0)
+                row, flags = turn(agent=launch['agent'], task_key=task['key'], cwd=launch['workspace'],
+                                  resume_thread=launch['thread'])
+                self.assertEqual(flags[flags.index('--resume') + 1], native)
+                self.assertEqual((row['thread'], row['task_key'], row['task_name']), (native, task['key'], task['name']))
+                reopened = self.call('dev-launch', task)
+                self.assertEqual(reopened['session_id'], row['id'])
+                self.assertEqual(self.call('chat-open', id=row['id'])['session']['messages'], row['messages'])
+                self.call('dev-unbind-chat', task, expected=native, agent=agent)
+                self.call('dev-bind', task, agent=agent, thread=row['id'], workspace=str(cwd))
+                self.assertEqual(self.call('dev-launch', task)['thread'], native)
+                again, flags = turn(id=row['id'], agent=agent, cwd=str(cwd), resume_thread=native,
+                                    task_key=task['key'])
+                self.assertEqual(flags[flags.index('--resume') + 1], native)
+                self.assertEqual(len(again['messages']), 4)
+                # Switching provider starts a separate CLI thread even when both use Auto.
+                other = 'claude' if agent == 'cursor' else 'cursor'
+                switched, flags = turn(id=row['id'], agent=other, cwd=str(cwd))
+                self.assertNotIn('--resume', flags)
+                self.assertEqual(switched['thread'], '')
+                with self.assertRaisesRegex(ValueError, '无法唯一匹配'):
+                    self.call('dev-launch', task)
+                self.call('dev-unbind-chat', task, expected=row['id'])
+                self.call('chat-delete', id=row['id'])
+
+    def test_dev_resume_rejects_stale_or_unsupported_bindings_before_starting_a_job(self):
+        task = self.create()
+        for agent, thread in [('workbuddy', 'desktop-only'), ('cursor', '--invalid'), ('claude', 'one\ntwo')]:
+            with self.assertRaises(ValueError):
+                self.call('dev-bind', task, agent=agent, thread=thread)
+        with self.assertRaisesRegex(ValueError, '暂不支持'):
+            self.call('dev-new-chat', task, agent='workbuddy')
+        self.call('dev-bind', task, agent='cursor', thread='same', workspace=str(self.root))
+        self.call('dev-bind', task, agent='claude', thread='same', workspace=str(self.root))
+        for action in ('dev-launch', 'dev-unbind-chat'):
+            with self.assertRaises(FileExistsError):
+                self.call(action, task, expected='same', agent='cursor')
+        for agent, thread, cwd in [('cursor', 'same', self.root), ('claude', 'old', self.root),
+                                   ('claude', 'same', self.root.parent)]:
+            with self.assertRaises(FileExistsError):
+                self.call('chat-send', text='test', task_key=task['key'], agent=agent,
+                          resume_thread=thread, cwd=str(cwd))
+        self.assertEqual(self.call('chat-brief')['count'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

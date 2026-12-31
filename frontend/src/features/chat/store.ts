@@ -2,7 +2,7 @@ import { computed, reactive, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { chatApi, openChatStream, type StreamReader } from './api'
 import type { WorkspaceTransport } from '../../api/workspaceClient'
-import { applyEvent, buildChatTree, emptyPending, parseOpenKey, providerOf, type ChatTreeView } from './selectors'
+import { applyEvent, buildChatTree, emptyPending, parseOpenKey, providerOf, type ChatTreeView, type TaskChatTarget } from './selectors'
 import type {
   ChatBrief, ChatDraft, ChatEvent, ChatPending, ChatProvider, ChatSessionDetail, ChatSessionSummary, ChatState
 } from './types'
@@ -61,6 +61,8 @@ export const useChatStore = defineStore('chat', () => {
   // ---- composer ----------------------------------------------------------------------------
   const drafts = reactive<Record<string, ChatDraft>>({})
   const freshDraft = reactive<ChatDraft>(blankDraft())
+  let explicitAgent = false
+  let explicitWorkspace = false
   const popover = ref<'' | 'agent' | 'model' | 'account' | 'files' | 'commands'>( '' )
   const files = shallowRef<{ cwd: string; items: { path: string; dir: boolean }[] } | null>(null)
   const filesQuery = ref('')
@@ -107,11 +109,7 @@ export const useChatStore = defineStore('chat', () => {
       const rt = must()
       const next = await chatApi.state(rt.transport)
       state.value = next
-      const target = parseOpenKey(openId)
-      if (target.kind === 'task') { newForTask(target.key, target.name); return }
-      if (target.kind === 'bug') { newForBug(target.id, target.name); return }
-      if (target.kind === 'session' && target.id) { await open(target.id); return }
-      if (target.kind === 'new') { startNew(); return }
+      if (openId) { await show(openId); return }
       if (!current.value && !composing.value) {
         const first = [...next.sessions].sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')))[0]
         if (first) await open(first.id); else startNew()
@@ -126,12 +124,11 @@ export const useChatStore = defineStore('chat', () => {
   /** The composer may be opened before the first ``state`` arrives (or while a login page is
    * shown); once providers are known, a fresh draft without an agent takes the first usable one. */
   function ensureDraftAgent() {
-    if (!composing.value) return
+    if (!composing.value || explicitAgent) return
     const known = state.value.providers.some(p => p.id === freshDraft.agent)
     if (known && providerOf(state.value.providers, freshDraft.agent)?.usable) return
     const usable = state.value.providers.find(p => p.usable)
-    if (usable) { freshDraft.agent = usable.id }
-    else if (!known) { freshDraft.agent = state.value.providers[0]?.id || '' }
+    if (usable || !known) setAgent(usable?.id || state.value.providers[0]?.id || '')
   }
 
   function must(): ChatRuntime {
@@ -176,9 +173,29 @@ export const useChatStore = defineStore('chat', () => {
 
   // ---- opening ----------------------------------------------------------------------------
 
-  async function open(id: string) {
+  async function show(key: string) {
+    try {
+      const target = parseOpenKey(key)
+      if (target.kind === 'new') return startNew()
+      if (target.kind === 'bug') return newForBug(target.id, target.name)
+      if (target.kind === 'session') return await open(target.id)
+      if (target.thread || target.session) {
+        if (!target.key || !target.agent || !target.thread || !['cursor', 'claude', 'codebuddy', 'dsh'].includes(target.agent)) {
+          throw new Error('该智能体暂不支持在工作台恢复此会话，请检查任务绑定。')
+        }
+        const id = target.session || state.value.sessions.find(s =>
+          s.agent === target.agent && s.thread === target.thread && (!s.task_key || s.task_key === target.key))?.id
+        if (id) return await open(id, target)
+      }
+      newForTask(target.key, target.name, target)
+    } catch (e) {
+      must().notify((e as Error).message || '会话打开失败。', true)
+    }
+  }
+
+  async function open(id: string, bound?: TaskChatTarget) {
     if (!id) { startNew(); return }
-    if (current.value?.id === id && !opening.value) { reopenTick.value++; return }
+    if (!bound && current.value?.id === id && !opening.value) { reopenTick.value++; return }
     const rt = must()
     opening.value = id
     detach()
@@ -186,6 +203,17 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const detail = await chatApi.open(rt.transport, id)
       if (opening.value !== id) return
+      if (bound) {
+        if (detail.agent !== bound.agent || detail.thread !== bound.thread ||
+            (detail.task_key && detail.task_key !== bound.key) ||
+            (bound.workspace && detail.cwd && detail.cwd !== bound.workspace)) {
+          throw new Error('会话绑定已变化，请从任务重新进入。')
+        }
+        // A previous, unsent choice in the picker must not redirect a bound continuation.
+        drafts[id] = { ...(drafts[id] || blankDraft()), agent: detail.agent, model: detail.model || '', resume_thread: bound.thread,
+          account: detail.account || '', mode: detail.mode || 'agent', cwd: detail.cwd || bound.workspace || '',
+          task_key: bound.key, task_name: bound.name }
+      }
       adopt(detail)
     } catch (e) {
       if (opening.value !== id) return
@@ -214,6 +242,7 @@ export const useChatStore = defineStore('chat', () => {
 
   function startNew(key = '') {
     detach()
+    opening.value = ''
     current.value = null
     pending.value = null
     composing.value = true
@@ -221,21 +250,28 @@ export const useChatStore = defineStore('chat', () => {
     // A fresh conversation starts unbound; agent/model/cwd defaults are kept, task binding is not.
     freshDraft.task_key = ''
     freshDraft.task_name = ''
-    const usable = state.value.providers.find(p => p.usable)
-    if (!freshDraft.agent || !state.value.providers.some(p => p.id === freshDraft.agent)) {
-      freshDraft.agent = usable?.id || state.value.providers[0]?.id || ''
-      freshDraft.model = ''
-      freshDraft.account = ''
-    }
+    delete freshDraft.resume_thread
+    explicitAgent = explicitWorkspace = false
+    ensureDraftAgent()
     if (!freshDraft.cwd) freshDraft.cwd = state.value.projects?.[0]?.path || ''
   }
 
   /** New conversation for a task (legacy shell resolved the task → cwd binding). The task group is
    *  expanded so the new draft is visible right under the row that spawned it. */
-  function newForTask(key: string, name: string) {
+  function newForTask(key: string, name: string, target?: TaskChatTarget) {
     startNew()
     freshDraft.task_key = key
     freshDraft.task_name = name
+    if (target?.agent) {
+      explicitAgent = true
+      setAgent(target.agent)
+      if (target.thread) {
+        freshDraft.resume_thread = target.thread
+        freshDraft.model = freshDraft.account = ''
+      }
+      freshDraft.cwd = target.workspace || ''
+      explicitWorkspace = !!target.workspace
+    }
     bindTaskContext(name)
     folded.value = new Set([...folded.value].filter(id => id !== 't:' + key))
   }
@@ -272,7 +308,7 @@ export const useChatStore = defineStore('chat', () => {
     // sub project chain, or the task's own override). Never prefer the product's flat checkout: on a
     // product with several frontend repositories that would silently open the wrong one.
     const cwd = String(task?.local_path || '')
-    if (cwd) freshDraft.cwd = cwd
+    if (cwd && !explicitWorkspace) freshDraft.cwd = cwd
   }
 
   // ---- streaming ---------------------------------------------------------------------------
@@ -414,6 +450,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!text.trim() && !images.length) throw new Error('请输入消息内容。')
     if (current.value && (pending.value || current.value.status === 'running')) throw new Error('当前会话正在回复中，请等待结束或先停止。')
     const body = { id: current.value?.id, text, agent: draft.agent, model: draft.model || '', account: draft.account || '', cwd: draft.cwd || '',
+      resume_thread: draft.resume_thread,
       mode: draft.mode || 'agent', task_key: draft.task_key || '', task_name: draft.task_name || '', images: images.length ? images : undefined }
     sending.value = true
     detach()
@@ -432,6 +469,7 @@ export const useChatStore = defineStore('chat', () => {
       if (!drafts[key]) drafts[key] = { ...blankDraft(), agent: detail.agent, model: detail.model || '', account: detail.account || '', cwd: detail.cwd || '', mode: detail.mode || 'agent', task_key: detail.task_key || '', task_name: detail.task_name || '' }
       draft.text = ''
       draft.images = []
+      delete draft.resume_thread
       patchSummary({ ...detail, pending: optimistic })
       syncRunning()
       attach()
@@ -522,6 +560,10 @@ export const useChatStore = defineStore('chat', () => {
 
   function setAgent(id: string) {
     const d = activeDraft()
+    if (d.agent !== id) {
+      d.model = d.account = ''
+      delete d.resume_thread
+    }
     d.agent = id
     const provider = providerOf(state.value.providers, id)
     if (provider && !provider.models.some(m => m.id === d.model)) d.model = ''
@@ -537,6 +579,7 @@ export const useChatStore = defineStore('chat', () => {
 
   function setWorkspace(cwd: string, taskKey = '', taskName = '') {
     const d = activeDraft()
+    if (d === freshDraft) explicitWorkspace = !!cwd
     d.cwd = cwd
     d.task_key = taskKey
     d.task_name = taskName
@@ -568,14 +611,14 @@ export const useChatStore = defineStore('chat', () => {
   const runningCount = computed(() => Object.keys(runningIds).length)
   const tree = computed<ChatTreeView>(() => buildChatTree(state.value.sessions, profiles.value, tasks.value, state.value.projects || [], query.value))
   const active = computed(() => current.value)
-  const provider = computed(() => (current.value ? providerOf(providers.value, current.value.agent) : providerOf(providers.value, freshDraft.agent)))
   const draft = computed<ChatDraft>(() => (current.value?.id && drafts[current.value.id]) || freshDraft)
+  const provider = computed(() => providerOf(providers.value, draft.value.agent))
 
   return {
     state, profiles, tasks, loading, error, runtime, current, composing, freshKey, opening, reopenTick, pending, sending, stopping,
     query, collapsed, width, folded, layoutReady, runningIds, drafts, freshDraft, popover, files, filesQuery, mention, caret, scrollHint, streamState,
     providers, brief, runningCount, tree, active, provider, draft,
-    configure, load, reload, open, startNew, newForTask, newForBug, prefill, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
+    configure, load, show, reload, open, startNew, newForTask, newForBug, prefill, send, stop, regenerate, rename, togglePin, remove, refreshSummary,
     activeDraft, draftFor, setMode, setAgent, setModel, setWorkspace, loadFiles, toggleFold, setCollapsed, setWidth, syncRunning,
     setContext: (p: ProjectProfile[], t: ProjectTask[]) => {
       profiles.value = p

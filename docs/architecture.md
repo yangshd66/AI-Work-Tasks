@@ -97,6 +97,10 @@ frontend/src/**/*.test.ts         TypeScript 功能单测
 
 **研发记录。** `application/development.record(root, key, task, data)` 把本地 Git（`commits_of`，按天读、按作者）、GitLab MR（`merge_requests_of`，只读）、绑定会话（`sessions_of` 读 `chats.json`）、工时（`hours_of`：草稿 + 已写入）、流转与 Bug 步骤（`transitions_of`）、人工说明（`workspace.notes`）汇成一条时间线；`build_record` + `dedupe_events` 去重，自动事实与人工备注分开（`origin: auto | manual`），每条带 `source`。`fingerprint` 随记录内容变化，供成果整理缓存。
 
+**任务开发抽屉与会话。** 在「开发」中选择智能体和项目目录，再新建或绑定聊天。Codex 打开桌面端。发出首条消息后，重新打开抽屉或点击「刷新绑定」，工作台只关联同目录、带本次唯一标记的会话。可以取消等待或手工绑定。解除绑定保留历史消息。
+
+Cursor、Claude Code、CodeBuddy 和 DeepSeek Harness 通过工作台续接。开聊时，抽屉指定的目录优先于任务解析的目录。继续开发时，`dev-launch` 区分工作台会话 ID（`session_id`）与智能体线程 ID（`thread`）。本机已有记录就打开原历史。只有外部线程时，原消息仍在原工具中查看，工作台从本次发言开始记录。首条 `chat-send` 通过 `resume_thread` 复核任务、智能体、线程和目录，绑定失效或不支持续接时提示用户。目录和线程参数只在内存传递。选择模型后，输入栏、会话标题与发送请求使用同一份草稿。更换智能体会开启独立的智能体线程。
+
 **AI 开发上下文。** `development.context(root, key, task, data, full=, role=)`：「开始 AI 开发」自动收集任务 / 需求 / 验收 / 设计 / Bug 描述 / 本地目录 / 分支 / 技术栈 / 规范 / 近期记录 / 提交 / MR；完整版复用 `workspace_ai.prompt`，轻量版只含名称 / 禅道 / 分支 / 版本 / 技术栈 / 验收；缺失资料列入 `missing` 而不是编造；不读凭据；12000 字截断。前端先在 `dialog` 里预览、可编辑，进会话后 `chatMount.prefill(text)` 只预填不自动发送；有绑定会话就打开最新一条，否则按任务新建。
 
 **AI 整理与报告。** `application/summaries.rule_summary(record, day)` 按事实生成 8 个小节（今日完成 / 进度 / 变更摘要 / Bug 根因方案 / 验证结果 / 未完成及风险 / 交付说明 / 工时内容），每节带 `sources`；没有实际执行过的检查标 `unverified`。`model_summary(..., runner)` 让模型只改写文字、保留来源、失败回退规则文本。结果按 `fingerprint` 缓存在顶层 `summaries`（数据没变就复用）。`report(root, records, kind, start, end)` 生成日报（6 项）/ 周报（8 项），工时分 `written` / `draft`，`to_markdown` / `to_feishu` 导出；草稿存顶层 `reports`，只由用户保存、不自动发送。

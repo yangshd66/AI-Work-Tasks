@@ -154,6 +154,7 @@ export interface ChatState {
 
 export interface ChatSendBody {
   id?: string
+  resume_thread?: string
   text: string
   agent: string
   model?: string
@@ -206,6 +207,7 @@ export interface ChatFileItem { path: string; dir: boolean }
 export interface ChatFilesResult { cwd: string; items: ChatFileItem[] }
 
 export interface ChatDraft {
+  resume_thread?: string
   text: string
   agent: string
   model: string

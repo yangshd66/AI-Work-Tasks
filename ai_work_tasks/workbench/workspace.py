@@ -1680,6 +1680,10 @@ class Workspace:
                     atomic(self.path, json_text(current))
             return {'message': f'已解除 Bug #{key} 与任务的关联。', 'key': bound['key']}
 
+    def development_task(self, local, data, key):
+        _, task = self.record(local, data, key)
+        return dict(task, local_path=resolve(local, task).get('local_path') or task.get('local_path') or '')
+
     def development_action(self, name, body):
         """Development records, delivery links and the AI dev context (7.0).
 
@@ -1725,7 +1729,7 @@ class Workspace:
         if name in ('dev-bind-state', 'dev-bind', 'dev-unbind-chat', 'dev-launch', 'dev-new-chat'):
             from ai_work_tasks.application import agent_bind
             from ai_work_tasks.tasks.work_task_materials import Materials
-            _week, task = self.record(local, data, key)
+            task = self.development_task(local, data, key)
             try:
                 reference = Materials(self.root).reference(task)
             except (OSError, ValueError, KeyError):
@@ -1735,9 +1739,14 @@ class Workspace:
             if name == 'dev-bind':
                 return agent_bind.bind(self.root, task, body.get('agent'), body.get('thread'), body.get('workspace'))
             if name == 'dev-unbind-chat':
-                return agent_bind.unbind(self.root, task, body.get('expected'))
+                return agent_bind.unbind(self.root, task, body.get('expected'), pending_marker=body.get('pending_marker'),
+                                         expected_agent=body.get('agent'))
             if name == 'dev-launch':
-                return agent_bind.launch(self.root, task, reference)
+                target = agent_bind.launch(self.root, task, reference, expected=body.get('expected'),
+                                           expected_agent=body.get('agent'))
+                if target['mode'] == 'session':
+                    return chat.bound_target(self.root, key, target)
+                return target
             return agent_bind.new_chat(self.root, task, body.get('agent'), body.get('workspace'), reference)
         if name in ('dev-link', 'dev-unlink', 'dev-note'):
             with self.store.lock():
@@ -1950,6 +1959,20 @@ class Workspace:
         if name in ('accounts-state', 'accounts-prime', 'account-save', 'account-usage', 'account-usage-refresh', 'account-delete', 'account-use',
                     'accounts-autoswitch', 'account-rename'):
             return accounts.action(self.root, name, body)
+        if name == 'chat-send' and body.get('resume_thread'):
+            # Only a still-bound task may import an external thread, never a navigation string alone.
+            from ai_work_tasks.application import agent_bind
+            key = str(body.get('task_key') or '')
+            task = self.development_task(self.read(), self.store.read(), key)
+            target = agent_bind.target(self.root, task, expected_agent=body.get('agent'))
+            if target['mode'] != 'session' or target['agent'] != body.get('agent'):
+                raise FileExistsError('智能体绑定已变化，请从任务重新进入。')
+            target = chat.bound_target(self.root, key, target)
+            if target['thread'] != body['resume_thread'] or (body.get('id') or '') != target.get('session_id', ''):
+                raise FileExistsError('会话已更新，请从任务重新进入。')
+            if target['workspace'] and target['workspace'] != body.get('cwd'):
+                raise FileExistsError('绑定的项目目录已变化，请从任务重新进入。')
+            return chat.send(self.root, dict(body, task_name=task.get('name') or key), resume_thread=target['thread'])
         if name.startswith('chat-') or name.startswith('agent-login-'):
             return chat.action(self.root, name, body)
         if name in ('bugs-state', 'bug-open', 'bug-bind-task', 'bug-resolve-quick', 'bug-unbind'):

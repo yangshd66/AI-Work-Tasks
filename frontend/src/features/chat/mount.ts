@@ -2,7 +2,6 @@ import { createApp, watch, type App } from 'vue'
 import { appPinia } from '../../app/pinia'
 import ChatPage from './components/ChatPage.vue'
 import { useChatStore } from './store'
-import { parseOpenKey } from './selectors'
 import type { ChatRuntime } from './store'
 import type { ProjectProfile, ProjectTask } from '../projects/types'
 
@@ -44,14 +43,7 @@ export function mountChat(el: Element, icons: Record<string, string>, runtime: C
   return {
     app,
     update: context => store.setContext(context.profiles, context.tasks),
-    show: key => {
-      if (!key) return
-      const target = parseOpenKey(key)
-      if (target.kind === 'new') { store.startNew(); return }
-      if (target.kind === 'task') { store.newForTask(target.key, target.name); return }
-      if (target.kind === 'bug') { store.newForBug(target.id, target.name); return }
-      void store.open(target.id)
-    },
+    show: key => { if (key) void store.show(key) },
     reload: () => store.reload(),
     currentKey: () => store.current?.id || '',
     prefill: text => store.prefill(text),

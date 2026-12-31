@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 
@@ -7,6 +7,7 @@ import { JSDOM } from 'jsdom'
  * 研发绑定 → 预览产品经理 → 新建需求 → 保存 → 拆分 → 产品 / UI / 研发 / 测试各角色流转 → 退出恢复原页面。 */
 
 const web = new URL('../../../ai_work_tasks/web/', import.meta.url)
+const workspaceHtml = readFileSync(new URL('workspace.html', web), 'utf8')
 const scopeSrc = readFileSync(new URL('task-scope.js', web), 'utf8')
 const projectsSrc = readFileSync(new URL('workspace-projects.js', web), 'utf8')
 const shellSrc = readFileSync(new URL('workspace.js', web), 'utf8')
@@ -39,10 +40,9 @@ const click = (el: Element | null | undefined) => { if (!el) throw new Error('mi
 const byText = (doc: Document, sel: string, text: string) => $$(doc, sel).find(e => (e.textContent || '').trim() === text)
 const hasText = (doc: Document, sel: string, text: string) => $$(doc, sel).find(e => (e.textContent || '').includes(text))
 
-function mount(respond: (url: string, body: Record<string, unknown> | undefined) => unknown) {
-  const dom = new JSDOM(`<!doctype html><html><body><div id="app"><div class="blank">正在打开工作台…</div></div>
-    <dialog id="modal"></dialog><dialog id="task-drawer" class="task-drawer"><div id="drawer-body"></div></dialog><div id="notice" hidden></div></body></html>`,
-    { url: 'http://127.0.0.1:0/workspace', runScripts: 'outside-only', pretendToBeVisual: true })
+function mount(respond: (url: string, body: Record<string, unknown> | undefined) => unknown, hash = '') {
+  const dom = new JSDOM(workspaceHtml,
+    { url: 'http://127.0.0.1:0/workspace' + hash, runScripts: 'outside-only', pretendToBeVisual: true })
   doms.push(dom)
   const win = dom.window as unknown as Win
   const proto = (dom.window as unknown as { HTMLDialogElement: { prototype: HTMLDialogElement } }).HTMLDialogElement.prototype
@@ -65,6 +65,149 @@ function mount(respond: (url: string, body: Record<string, unknown> | undefined)
   win.eval(scopeSrc + '\n' + projectsSrc + '\n' + shellSrc)
   return { win, doc: dom.window.document }
 }
+
+describe('开发抽屉 · legacy shell + Vue 会话', () => {
+  const task = {
+    id: '101', key: 'zt-101', name: '优化列表：A/B?agent=codex&thread=旧值 #50% + 多选',
+    stage: 'dev', status: 'doing', local_path: '/tmp/demo-old', week: '2026-12-28',
+    resources: [], routes: [], attachments: [], cases: [], history: [], skills: {}
+  }
+  const agents = [{ id: 'codex', name: 'Codex' }, { id: 'cursor', name: 'Cursor' }]
+  const empty = { agents, agent: '', workspace: task.local_path, thread: null, pending: false, pending_marker: '' }
+  const waiting = { ...empty, mode: 'url', agent: 'codex', pending: true, pending_marker: 'zt-demo' }
+
+  async function openDrawer(respond: (url: string, body: Record<string, unknown>) => unknown, sessions: Record<string, unknown>[] = []) {
+    const mounted = mount((url, body) => {
+      if (url.startsWith('/api/workspace?')) return snapshot({ tasks: [task], profiles: [] })
+      if (url.endsWith('/detail')) return { task }
+      if (url.includes('/zentao-scores')) return { error: '测试环境不读取评分' }
+      if (url.includes('/pipeline-state')) return { rows: [], counts: { active: 0, review: 0 } }
+      if (url.includes('/bugs')) return { rows: [] }
+      if (url.includes('/sync-all')) return { ok: true, steps: {}, warnings: [], sync: { at: TODAY + 'T09:00:00', ok: true, steps: {} } }
+      if (url.endsWith('/chat-state')) return {
+        sessions, projects: [], brief: { count: sessions.length, running: 0 },
+        providers: agents.map(a => ({ ...a, usable: true, state: 'ready', models: [] }))
+      }
+      if (url.includes('/dev-') || url.endsWith('/chat-open')) return respond(url, body || {})
+      return { ok: true }
+    }, '#/tasks/' + task.key)
+    const { doc } = mounted
+    await vi.waitFor(() => expect($(doc, '[data-action="develop"]')).toBeTruthy())
+    click($(doc, '[data-action="develop"]'))
+    await vi.waitFor(() => expect($(doc, '#dev-drawer[open] #dev-agent option[value="cursor"]')).toBeTruthy())
+    return mounted
+  }
+
+  it('Cursor 新建聊天沿用选定目录、智能体和完整任务名，地址栏不泄露目录', async () => {
+    const cwd = '/tmp/private-checkout/用户 + 50% & 图#1'
+    let request: Record<string, unknown> | undefined
+    const { doc, win } = await openDrawer((url, body) => {
+      if (url.endsWith('/dev-new-chat')) {
+        request = body
+        return { mode: 'session', agent: body.agent, workspace: body.workspace, fresh: true }
+      }
+      return empty
+    })
+    const agent = $(doc, '#dev-agent') as HTMLSelectElement
+    agent.value = 'cursor'
+    agent.dispatchEvent(new win.Event('change', { bubbles: true }))
+    const input = $(doc, '#dev-workspace') as HTMLInputElement
+    input.value = cwd
+    click($(doc, '#dev-new'))
+    await vi.waitFor(() => expect($(doc, '.agent-chip')?.getAttribute('aria-label')).toBe('智能体：Cursor'))
+    expect(request).toMatchObject({ key: task.key, agent: 'cursor', workspace: cwd })
+    expect(win.location.hash.startsWith('#/sessions')).toBe(true)
+    expect(win.location.hash).not.toContain('private-checkout')
+    expect($(doc, '#dev-drawer[open]')).toBeNull()
+    click($(doc, '.composer-chip[title^="工作区"]'))
+    await vi.waitFor(() => expect($(doc, '#chat-cwd')).toBeTruthy())
+    expect(($(doc, '#chat-cwd') as HTMLInputElement).value).toBe(cwd)
+    expect($(doc, '#dialog-body strong')?.textContent).toBe(task.name)
+  })
+
+  it('Cursor 继续开发按绑定恢复本地历史，即使有另一个更近的会话', async () => {
+    const session = {
+      id: 'app-1', title: '列表多选优化', agent: 'cursor', thread: 'cursor-native', cwd: '/tmp/proj',
+      task_key: task.key, task_name: task.name, model: 'auto', status: 'idle', updated: TODAY + 'T09:00:00'
+    }
+    const newer = { ...session, id: 'app-2', title: '另一个会话', thread: 'other', updated: TODAY + 'T10:00:00' }
+    const messages = [
+      { id: 'q1', role: 'user', text: '上次讨论了什么？' },
+      { id: 'a1', role: 'assistant', agent: 'cursor', text: '跨页保留选中项。' }
+    ]
+    const opened: unknown[] = []
+    let launch: Record<string, unknown> | undefined
+    const { doc } = await openDrawer((url, body) => {
+      if (url.endsWith('/dev-launch')) {
+        launch = body
+        return { mode: 'session', agent: session.agent, thread: session.thread, session_id: session.id, workspace: session.cwd }
+      }
+      if (url.endsWith('/chat-open')) {
+        opened.push(body.id)
+        return { session: body.id === session.id ? { ...session, messages } : { ...newer, messages: [] } }
+      }
+      return { ...empty, agent: session.agent, workspace: session.cwd, thread: { agent: session.agent, id: session.thread, title: session.title } }
+    }, [newer, session])
+    expect($(doc, '#dev-launch')?.hidden).toBe(false)
+    click($(doc, '#dev-launch'))
+    await vi.waitFor(() => expect($(doc, '.chat-msg.user .chat-text')?.textContent).toBe('上次讨论了什么？'))
+    expect($(doc, '.chat-msg.agent')?.textContent).toContain('跨页保留选中项。')
+    expect(launch).toMatchObject({ key: task.key, agent: session.agent, expected: session.thread })
+    expect(opened).toEqual([session.id])
+    expect($(doc, '.chat-meta-item.clip')?.title).toBe(session.cwd)
+    expect($(doc, '.agent-chip')?.getAttribute('aria-label')).toBe('智能体：Cursor')
+  })
+
+  it('Codex 新建聊天后可刷新绑定、解除并重新绑定', async () => {
+    const first = '10000000-0000-4000-8000-000000000001'
+    const second = '10000000-0000-4000-8000-000000000002'
+    let pending = false
+    let unbind: Record<string, unknown> | undefined
+    const { doc } = await openDrawer((url, body) => {
+      if (url.endsWith('/dev-new-chat')) {
+        pending = true
+        return waiting
+      }
+      if (url.endsWith('/dev-bind-state') && pending) {
+        pending = false
+        return { ...empty, agent: 'codex', thread: { id: first, title: '已识别聊天', agent: 'codex' } }
+      }
+      if (url.endsWith('/dev-unbind-chat')) unbind = body
+      if (url.endsWith('/dev-bind')) return { ...empty, agent: body.agent, thread: { id: body.thread, title: '二次绑定', agent: body.agent } }
+      return empty
+    })
+    click($(doc, '#dev-new'))
+    await vi.waitFor(() => expect($(doc, '#dev-refresh:not([hidden])')?.textContent).toBe('刷新绑定'))
+    expect($(doc, '#dev-unbind:not([hidden])')?.textContent).toContain('取消等待')
+    click($(doc, '#dev-refresh'))
+    await vi.waitFor(() => expect($(doc, '#dev-bound-meta')?.textContent).toContain(first))
+    expect($(doc, '#dev-launch:not([hidden])')).toBeTruthy()
+    click($(doc, '#dev-unbind'))
+    await vi.waitFor(() => expect($(doc, '#dev-bind:not([hidden])')).toBeTruthy())
+    expect(unbind).toMatchObject({ key: task.key, expected: first })
+    const input = $(doc, '#dev-thread') as HTMLInputElement
+    input.value = second
+    click($(doc, '#dev-bind'))
+    await vi.waitFor(() => expect($(doc, '#dev-bound-meta')?.textContent).toContain(second))
+    expect($(doc, '#dev-drawer[open]')).toBeTruthy()
+  })
+
+  it('取消 Codex 等待时带回当前标记，恢复新建入口', async () => {
+    let cancel: Record<string, unknown> | undefined
+    const { doc } = await openDrawer((url, body) => {
+      if (url.endsWith('/dev-new-chat')) return waiting
+      if (url.endsWith('/dev-unbind-chat')) cancel = body
+      return empty
+    })
+    click($(doc, '#dev-new'))
+    await vi.waitFor(() => expect($(doc, '#dev-unbind:not([hidden])')?.textContent).toBe('取消等待'))
+    expect($(doc, '#dev-new')?.hidden).toBe(true)
+    click($(doc, '#dev-unbind'))
+    await vi.waitFor(() => expect($(doc, '#dev-new')?.hidden).toBe(false))
+    expect(cancel).toMatchObject({ key: task.key, pending_marker: waiting.pending_marker })
+    expect($(doc, '#dev-refresh')?.hidden).toBe(true)
+  })
+})
 
 describe('8.0 role preview · end-to-end with the real bundle', () => {
   it('runs the full demo: dev-bound workbench → product preview → new requirement → split → cross-role flow → exit restores', async () => {
