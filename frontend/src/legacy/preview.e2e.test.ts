@@ -268,10 +268,12 @@ describe('8.0 role preview · end-to-end with the real bundle', () => {
     // 4. Split into 4 tasks (UI + frontend + backend + test) with a preview step.
     click(byText(doc, 'button', '拆分任务')); await settle()
     expect($(doc, '.split-dialog')).toBeTruthy()
-    expect($$(doc, '.split-table tbody tr').length).toBe(4)
+    expect($$(doc, '.split-dialog .split-edit .task-card').length).toBe(4)
+    expect($$(doc, '.split-edit select[aria-label="示例负责人"]').length).toBe(4)
     click(byText(doc, 'button', '预览并提交')); await settle()
     expect(doc.body.textContent).toContain('提交前预览')
-    expect(doc.body.textContent).toContain('共 4 个任务')
+    expect($$(doc, '.split-dialog .split-preview .task-card').length).toBe(4)
+    expect(byText(doc, 'button', '确认拆分（4 个任务）')).toBeTruthy()
     click(hasText(doc, 'button', '确认拆分')); await settle(60)
     expect($(doc, '.split-dialog')).toBeNull()
 
