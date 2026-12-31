@@ -9,6 +9,21 @@ from pathlib import Path
 from ai_work_tasks.runtime import atomic, disk_lock, json_text
 
 
+ARCHIFY_DIR = '~/.agents/skills/archify'
+ARCHIFY_PROMPT = (
+    f'使用本机 Archify 绘图。先读 {ARCHIFY_DIR}/SKILL.md，按其中的指南用 Node.js 运行同目录下的 bin/archify.mjs。'
+    '缺少技能、运行环境或写入权限时说明原因，不自行安装。\n'
+    '只查阅任务相关资料，标出关键判断、异常路径和结果。不读取凭据或个人数据，不上传资料，不发布。\n'
+    '默认在当前工作区的 .archify/ 下新建独立目录，保留图源和中文交互式 HTML。'
+    '运行 Archify 校验，返回文件路径及校验结果，失败时说明未通过的步骤。'
+)
+ARCHIFY = (
+    'Archify 交互图',
+    '用本机 Archify 把需求、代码或 Mermaid 画成可离线编辑的 HTML 架构图、流程图或时序图。',
+    ARCHIFY_PROMPT,
+)
+
+
 EXAMPLES = {
     'dev': {
         'vue': ('Vue 页面开发', '根据需求、Figma 和接口约定实现或检查 Vue 页面。',
@@ -23,18 +38,21 @@ EXAMPLES = {
                    '1. 核对仓库支持的 Python 版本、运行入口和输入输出约定。\n'
                    '2. 将业务计算与文件、网络操作分开，显式处理超时、空输入及重复执行。\n'
                    '3. 使用临时目录和替代服务验证关键分支，记录可复现的测试命令。'),
+        'archify': ARCHIFY,
     },
     'product': {
         'requirements': ('需求梳理与验收', '把原始文档、讨论记录整理成可交接的需求。',
                          '1. 标明资料来源、目标用户、触发场景和本次范围，分开记录已确认事项与待确认问题。\n'
                          '2. 按用户路径拆分功能，列出涉及的数据、权限和异常分支。\n'
                          '3. 为每条需求提供可观察的验收条件，关联设计任务和待确认负责人。'),
+        'archify': ARCHIFY,
     },
     'ui': {
         'figma': ('Figma 设计交接', '检查设计稿与需求对应关系，整理开发标注。',
                   '1. 针对每条需求记录 Figma 页面、节点链接及适用版本。\n'
                   '2. 说明复用组件、布局约束、交互与状态差异，核对长文本、无权限和错误反馈。\n'
                   '3. 输出设计变更清单和未定细节，无法访问的节点明确标为待核对。'),
+        'archify': ARCHIFY,
     },
     'qa': {
         'test-cases': ('测试用例设计', '从需求、设计和研发变更提取测试场景与回归范围。',

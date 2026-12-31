@@ -35,6 +35,7 @@ from ai_work_tasks.integrations.agent_runtime.events import (
 )
 from ai_work_tasks.integrations.agent_runtime import session as app_server_session
 from ai_work_tasks.integrations.agent_runtime.app_server import AppServerError
+from ai_work_tasks.integrations.workspace_skills import ARCHIFY_DIR, ARCHIFY_PROMPT
 
 MAX_SESSIONS = 80
 MAX_MESSAGES = 400
@@ -621,6 +622,24 @@ def _store_images(root, sid, raw):
     return saved, files
 
 
+def _chat_request(root, session, text):
+    """Expand the explicit command only for the agent. Keep the original turn in history."""
+    if not re.match(r'^/archify(?:\s|$)', text):
+        return text
+    request = text[len('/archify'):].strip()
+    if not request:
+        raise ValueError('请在 /archify 后描述要画的图，例如「/archify 画出登录流程」。')
+    if session['agent'] == 'custom' or session.get('mode') == 'plan':
+        raise ValueError('请使用本地智能体的 Agent 模式生成 Archify 文件。')
+    cwd = _resolve_cwd(root, session.get('cwd'))
+    if Path(cwd).resolve().is_relative_to(Path(root).resolve()):
+        raise ValueError('请先选择项目工作区，避免在个人数据目录中绘图。')
+    skill = Path(ARCHIFY_DIR).expanduser()
+    if not all((skill / name).is_file() for name in ('SKILL.md', 'bin/archify.mjs')):
+        raise ValueError(f'未找到完整的 Archify，请将 tt-a1i/archify 的 archify 目录安装到 {ARCHIFY_DIR}。')
+    return f'{ARCHIFY_PROMPT}\n\n绘图要求\n{request}'
+
+
 def _prompt_text(text, files):
     if files:
         lines = [text.strip()] if text.strip() else []
@@ -1002,6 +1021,7 @@ def send(root, body):
         session = _new_session(root, body)
         sessions = _read(root)
         sessions.append(session)
+    request = _chat_request(root, session, text)
     sid = session['id']
     with _lock:
         stored = _read(root)
@@ -1031,7 +1051,7 @@ def send(root, body):
         job = dict(id=uuid.uuid4().hex, state='running', text='', error='', started=stamp,
                    agent=session['agent'], model=session.get('model') or '',
                    _cancel=False, _first_done=bool(_valid_thread(session.get('thread'))),
-                   _prompt=_prompt_text(text, files), _model=session.get('model') or '')
+                   _prompt=_prompt_text(request, files), _model=session.get('model') or '')
         _JOBS[sid] = job
         # Finished jobs of other sessions linger for a minute (their ``done`` event may still
         # be unread by a stream); only really old ones are dropped here.
@@ -1139,6 +1159,7 @@ def regenerate(root, sid, message_id):
         text = str(user.get('text') or '')
         if not text.strip() and not user.get('images'):
             raise ValueError('原来的提问为空，无法重新生成。')
+        _chat_request(root, session, text)  # Validate before trimming a previous reply.
         body = dict(id=sid, text=text, agent=session.get('agent') or '', model=session.get('model') or '',
                     account=session.get('account') or '', cwd=session.get('cwd') or '',
                     mode=session.get('mode') or 'agent', task_key=session.get('task_key') or '',

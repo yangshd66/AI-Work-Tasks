@@ -212,6 +212,7 @@ export const CHAT_COMMANDS: ChatCommand[] = [
   { name: 'plan', label: '/plan', hint: '切换到 Plan 模式', insert: '' },
   { name: 'agent', label: '/agent', hint: '切换到 Agent 模式', insert: '' },
   { name: 'clear', label: '/clear', hint: '新建会话', insert: '' },
+  { name: 'archify', label: '/archify', hint: '空格后描述要画的图', insert: '/archify ' },
   { name: 'compact', label: '/compact', hint: '让智能体压缩上下文', insert: '/compact ' }
 ]
 

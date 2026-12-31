@@ -437,6 +437,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(summary['library'])
         self.assertNotIn('requirement',summary['tasks'][0])
 
+    def test_archify_task_skill_is_opt_in_and_can_be_restored(self):
+        rules = self.call('skills')['skills']
+        skill = next(row for row in rules if row['id'] == 'archify')
+        self.assertNotIn('archify.mjs', self.call('preview', self.create())['prompt'])
+        task = self.create(selected=['archify'])
+        self.assertIn(skill['content'], self.call('preview', task)['prompt'])
+        removed = self.call('skill-delete', id='archify', version=skill['version'])
+        with self.assertRaisesRegex(ValueError, '已移除'):
+            self.call('preview', task)
+        archived = next(row for row in removed['deleted'] if row['id'] == 'archify')
+        self.call('skill-restore', id='archify', version=archived['version'])
+        self.assertIn('archify.mjs', self.call('preview', task)['prompt'])
+
     def test_shared_rules_and_preview_seal(self):
         shared = self.root / 'team'
         shared.mkdir()
@@ -1654,6 +1667,33 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('�
             accounts._PRIMED = False
             self.call('accounts-prime')
             self.call('accounts-state')
+
+    def test_archify_command_checks_before_saving_and_preserves_the_message(self):
+        from ai_work_tasks.integrations import workspace_chat as chat
+        project = tempfile.TemporaryDirectory()
+        self.addCleanup(project.cleanup)
+        skill = self.root / '.agents/skills/archify'
+        text = '/archify 画出登录流程\n包含失败分支'
+        body = dict(agent='codex', cwd=project.name, text=text)
+        with patch.object(chat, '_usable_agent', return_value={}), patch.object(chat, 'ARCHIFY_DIR', str(skill)):
+            for override, reason in [({'text': '/archify'}, '描述'), ({'agent': 'custom'}, '本地智能体'),
+                                     ({'mode': 'plan'}, 'Agent 模式'), ({'cwd': ''}, '项目工作区'),
+                                     ({}, '未找到完整')]:
+                with self.subTest(override=override), self.assertRaisesRegex(ValueError, reason):
+                    self.call('chat-send', **{**body, **override})
+            self.assertEqual(self.call('chat-brief')['count'], 0)
+            (skill / 'bin').mkdir(parents=True)
+            (skill / 'SKILL.md').touch()
+            (skill / 'bin/archify.mjs').touch()
+            with patch.object(chat.threading, 'Thread') as worker:
+                sent = self.call('chat-send', **body)['session']
+                self.addCleanup(chat._JOBS.pop, sent['id'], None)
+                prompt = worker.call_args.kwargs['args'][2]['_prompt']
+                self.assertIn('archify.mjs', prompt)
+                self.assertTrue(prompt.endswith('画出登录流程\n包含失败分支'))
+                self.assertEqual(sent['messages'][0]['text'], text)
+        for plain in ('讨论 /archify', '/archify-other', '/archify/file'):
+            self.assertEqual(chat._chat_request(self.root, {}, plain), plain)
 
     def test_chat_sessions_run_local_agent_and_resume_the_thread(self):
         """A chat session runs the signed-in local CLI, stores the reply, and resumes the thread next turn."""

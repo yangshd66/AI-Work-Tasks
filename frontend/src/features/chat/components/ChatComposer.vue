@@ -8,7 +8,7 @@ import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import AgentLogo from '../../../shared/components/AgentLogo.vue'
 import ChatModelPicker from './ChatModelPicker.vue'
 import { useChatStore } from '../store'
-import { CHAT_COMMANDS, commandOf, mentionAt, providerOf } from '../selectors'
+import { commandOf, mentionAt, providerOf } from '../selectors'
 import type { ChatImageDraft } from '../types'
 
 const props = defineProps<{ icons: Record<string, string> }>()
@@ -53,6 +53,11 @@ function onInput() {
 function onKeydown(event: KeyboardEvent) {
   // While an IME composition is in progress Enter confirms the candidate, not the message.
   if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Tab' && !event.shiftKey && command.value?.name === 'archify' && !draft.value.text.endsWith(' ')) {
+    event.preventDefault()
+    runCommand()
+    return
+  }
   if (store.mention) {
     if (event.key === 'ArrowDown') { mentionIndex.value = (mentionIndex.value + 1) % Math.max(1, fileItems.value.length); event.preventDefault(); return }
     if (event.key === 'ArrowUp') { mentionIndex.value = (mentionIndex.value - 1 + fileItems.value.length) % Math.max(1, fileItems.value.length); event.preventDefault(); return }
@@ -94,9 +99,15 @@ function runCommand() {
   if (c.name === 'plan') store.setMode('plan')
   else if (c.name === 'agent') store.setMode('agent')
   else if (c.name === 'clear') store.startNew()
-  else if (c.name === 'compact') { draft.value.text = c.insert; nextTick(() => { if (el.value) { el.value.value = c.insert; el.value.focus(); el.value.setSelectionRange(c.insert.length, c.insert.length) } }) }
+  else if (c.insert) {
+    draft.value.text = c.insert
+    nextTick(() => { el.value?.focus(); el.value?.setSelectionRange(c.insert.length, c.insert.length) })
+    return
+  }
   else return
-  if (c.name !== 'compact') { draft.value.text = ''; if (el.value) el.value.value = '' ; grow() }
+  draft.value.text = ''
+  if (el.value) el.value.value = ''
+  grow()
 }
 
 /* --- images ------------------------------------------------------------------------------------- */

@@ -124,6 +124,9 @@ describe('streamed events', () => {
 describe('composer helpers', () => {
   it('detects a slash command at the start of the input', () => {
     expect(commandOf('/plan')?.name).toBe('plan')
+    expect(commandOf('/archify')?.insert).toBe('/archify ')
+    expect(commandOf('/archify 画出登录流程')).toBeUndefined()
+    expect(commandOf('/archify-extra')).toBeUndefined()
     expect(commandOf('/plan now')).toBeUndefined()
     expect(commandOf('hello /plan')).toBeUndefined()
     expect(commandOf('/nope')).toBeUndefined()
