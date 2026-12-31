@@ -259,8 +259,11 @@ def action(root, name, body):
             raise ValueError('未知的 Skill 操作。')
         directory, shared = _directory(root)
         _check(directory, role, shared)
-        if not shared:
-            directory.mkdir(exist_ok=True, mode=0o700)
+        if not shared and not directory.is_dir():
+            # Not ``mkdir(exist_ok=True)``: a sandboxed Python (WorkBuddy's path broker) drops the
+            # ``exist_ok`` flag and raises EEXIST on an existing directory. Checking first is correct
+            # everywhere and costs nothing.
+            directory.mkdir(mode=0o700)
         with _writer(directory):
             _change(directory, role, name, body, _state(directory, role, shared))
             return _state(directory, role, shared)
