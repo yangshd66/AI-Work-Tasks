@@ -109,17 +109,60 @@ def bug_links(local, config):
     return set()
 
 
+def bug_rows(items):
+    # This projection only accepts rows from the authenticated my-bug-assignedTo list.
+    return [dict(id=positive_id(row.get('id')), title=str(row.get('title') or '')[:500],
+                 status=str(row.get('raw_status') or row.get('status') or '')[:40],
+                 deadline=str(row.get('deadline') or '')[:10])
+            for row in items if positive_id(row.get('id'))]
+
+
+def remember_bugs(local, config, rows, links=None):
+    # Refreshing a Bug list may fail independently of task sync. Never turn failure
+    # into an empty successful list or transfer a previous account's assignments.
+    actor, site = config.get('zentao_account'), config.get('zentao_url')
+    if not actor or not site or local.get('role') not in ('dev', 'qa'):
+        return
+    previous = local.get('personal_bugs') or {}
+    if previous.get('account') != actor or previous.get('site') != site:
+        previous = {}
+    at = now().isoformat(timespec='seconds')
+    snapshot = dict(previous, account=actor, site=site)
+    if rows is None:
+        health = dict(status='error', at=at, count=0, last_success=previous.get('health', {}).get('last_success', ''))
+    else:
+        if links is None:
+            # Raw assignment pages may omit product. Keep only previously verified
+            # links still present, including legacy links that lack a Bug number.
+            current = {}
+            for row in rows:
+                bug = positive_id(row.get('id'))
+                story = positive_id(row.get('story_id'))
+                if bug and story:
+                    current.setdefault(story, set()).add((bug, positive_id(row.get('product_id'))))
+            links = [link for link in previous.get('links', [])
+                     if any((not link.get('bug_id') or link['bug_id'] == bug)
+                            and (not product or product == link['product_id'])
+                            for bug, product in current.get(link['story_id'], ()))]
+        snapshot['rows'] = bug_rows(rows)
+        snapshot['links'] = links
+        health = dict(status='ok', at=at, count=len(snapshot['rows']), last_success=at)
+    local['personal_bugs'] = dict(snapshot, health=health)
+
+
 def remember(local, config, result, assigned):
     # A failed task pull must not replace the last complete list with an empty one.
     actor = config.get('zentao_account')
     if not actor or result.get('account') != actor:
         return
     if result.get('sources', {}).get('bug'):
-        links = [dict(product_id=b['product_id'], story_id=b['story_id']) for b in result['items']
+        links = [dict(bug_id=positive_id(b.get('id')), product_id=b['product_id'], story_id=b['story_id']) for b in result['items']
                  if b['kind'] == 'bug' and b.get('relationship') == 'confirmed'
                  and positive_id(b.get('product_id')) and positive_id(b.get('story_id'))]
-        local['personal_bugs'] = dict(account=actor, site=config.get('zentao_url'), links=links)
-    if not result.get('sources', {}).get('task'):
+        remember_bugs(local, config, (b for b in result['items'] if b['kind'] == 'bug'), links)
+    elif 'bug' in result.get('sources', {}):
+        remember_bugs(local, config, None)
+    if local.get('role') != 'dev' or not result.get('sources', {}).get('task'):
         return
     removed = (removed_ids(local, config) | set(index(local, config))) - set(assigned)
     fields = ('id', 'title', 'project_id', 'project_name', 'execution_id', 'product_id',

@@ -29,6 +29,7 @@ export const useTasksStore = defineStore('tasks', () => {
   const dayDate = ref('')
   const syncStore = useSyncStore()
   let openSeq = 0
+  let hoursSeq = 0
 
   function configure(t: WorkspaceTransport, s: TasksSeed) {
     transport.value = t
@@ -162,21 +163,23 @@ export const useTasksStore = defineStore('tasks', () => {
 
   /** Today's hours per task for the list badge; never blocks the list. */
   async function loadDay() {
+    const seq = ++hoursSeq
     if (!transport.value || !seed.value.zentaoReady) return
     try {
       const day = await tasksApi.dayState(transport.value)
-      if (day.date !== seed.value.today) return
+      if (seq !== hoursSeq || day.date !== seed.value.today) return
       dayDate.value = day.date
       const map: Record<string, { written: number; draft: number }> = {}
-      // Raw daily payload: ``draft.rows`` (saved drafts, hundredths of an hour) + ``logs`` (written).
-      const raw = day as unknown as { draft?: { rows?: { task_id: string; status: string; hours: number }[] }; logs?: { task_id: string; hours: number }[] }
-      const rows = raw.draft?.rows || []
-      const logs = raw.logs || []
+      // Both values are hours. A written row is the local receipt of an existing log.
+      const rows = day.draft?.rows || []
+      const logs = day.logs || []
       for (const r of rows) {
+        if (r.finished_at && !r.finished_at.startsWith(day.date)) continue
         const slot = (map[r.task_id] ||= { written: 0, draft: 0 })
-        const hours = Number(r.hours || 0) / 100
+        const hours = Number(r.hours || 0)
         if (r.status === 'draft') slot.draft += hours
-        else if (r.status === 'written') slot.written += hours
+        else if (r.status === 'written' && !logs.some(log => (r.log_id && log.id === r.log_id) ||
+          (r.mode === 'finish' && log.task_id === r.task_id && log.hours === hours && log.work === r.work))) slot.written += hours
       }
       for (const l of logs) { const slot = (map[l.task_id] ||= { written: 0, draft: 0 }); slot.written += Number(l.hours || 0) }
       dayHours.value = map

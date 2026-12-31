@@ -88,9 +88,9 @@ def assigned_work(client: WorkSource, *, reuse=False, offset=0) -> dict:
         for raw in assigned:
             row = normalize_work_item(kind, raw)
             if row is not None:
+                row['deadline'] = str(raw.get('deadline') or '')[:10]
                 if kind == 'task':
-                    row.update(finished_at=str(raw.get('finished_at') or '')[:10],
-                               deadline=str(raw.get('deadline') or '')[:10])
+                    row['finished_at'] = str(raw.get('finished_at') or '')[:10]
                 rows[row['key']] = row
     if not any(sources.values()):
         raise ZenTaoError('；'.join(warnings))

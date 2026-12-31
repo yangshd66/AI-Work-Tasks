@@ -379,15 +379,25 @@ class TaskStore:
         """Per-day and per-week totals. Hours include drafts that are saved but not
         yet written to ZenTao, so the week view reflects today's work in real time."""
         totals = {}
-        for log in week['logs'].values():
+        logs = week.get('logs', {})
+        for log in logs.values():
             day = totals.setdefault(log['date'], {'hours': 0, 'pending': 0, 'draft_hours': 0})
             day['hours'] = round(day['hours'] + log['hours'], 2)
-        for key, draft in week['days'].items():
-            day = totals.setdefault(key, {'hours': 0, 'pending': 0, 'draft_hours': 0})
+        for key, draft in week.get('days', {}).items():
             for row in draft['rows']:
-                if row['status'] != 'written':
+                stamp = (row.get('finished_at') or key)[:10]
+                day = totals.setdefault(stamp, {'hours': 0, 'pending': 0, 'draft_hours': 0})
+                if row['status'] == 'written':
+                    # Completing a task can be verified by the task itself before a log appears.
+                    if row.get('log_id') in logs or (row.get('mode') == 'finish' and any(
+                            log['date'] == stamp and log['task_id'] == row['task_id']
+                            and log['hours'] == row['hours'] and log['work'] == row['work']
+                            for log in logs.values())):
+                        continue
+                    day['hours'] = round(day['hours'] + row['hours'], 2)
+                else:
                     day['pending'] += 1
-                    day['draft_hours'] = round(day['draft_hours'] + row.get('hours', 0) / 100, 2)
+                    day['draft_hours'] = round(day['draft_hours'] + row.get('hours', 0), 2)
         logged = sum(day['hours'] for day in totals.values())
         drafted = sum(day['draft_hours'] for day in totals.values())
         return {
@@ -662,7 +672,9 @@ class TaskStore:
 
     def add_finish_fields(self, day, task, row, item, previous, generated, *, any_day=False):
         task = code_task(read_workspace(self.root), task)
-        if not has_code_source(task) or (not any_day and finish_date(task) != day) \
+        # Only the explicit finish action may choose an actual date outside the planned day.
+        manual = any_day or (previous.get('manual_finish') is True and previous.get('task_id') == task['id'])
+        if not has_code_source(task) or (not manual and finish_date(task) != day) \
                 or task.get('status') not in FINISHABLE:
             raise ValueError('完成草稿需有代码来源和暂定完成日期，且任务仍可完成。')
         link = clean(item.get('review_url'), 350, '缺少可核验的 GitLab 合并请求链接。')
@@ -678,6 +690,10 @@ class TaskStore:
             raise ValueError('请输入实际完成日期和时刻。') from error
         if monday(moment.date()) != monday(day):
             raise ValueError('请选择该任务所属周的实际完成日期。')
+        if manual:
+            if moment.date() != day or moment > now().replace(tzinfo=None):
+                raise ValueError('实际完成时间须在工作日当天，且不能晚于现在。')
+            row['manual_finish'] = True
         ai = int(item.get('ai', 80))
         if ai not in (70, 80):
             raise ValueError('AI 辅助比例请选择 70% 或 80%。')
@@ -722,10 +738,13 @@ class TaskStore:
         if key not in week['tasks']:
             raise ValueError('该任务不在本周清单中。')
         start = monday(day)
-        days = []
+        days, versions = [], {}
         for offset in range(7):
             current = start + timedelta(days=offset)
             draft = self.draft(week, current)
+            # A day shared with other tasks has its own version even if this task has no rows.
+            if draft.get('version'):
+                versions[current.isoformat()] = draft['version']
             rows = [dict(row, day=current.isoformat()) for row in draft['rows'] if row['task_id'] == key]
             logs = sorted((log for log in week['logs'].values()
                            if log['task_id'] == key and log['date'] == current.isoformat()),
@@ -736,7 +755,8 @@ class TaskStore:
         # Days before the latest written day cannot take new hours for this task (see locked_before).
         latest = max((log['date'] for log in self.history(data).values() if log['task_id'] == key), default='')
         return {'task_id': key, 'status': task.get('status', ''), 'consumed': number(task.get('consumed') or 0),
-                'remaining': number(task.get('remaining') or 0), 'days': days, 'latest_written': latest}
+                'remaining': number(task.get('remaining') or 0), 'days': days, 'versions': versions,
+                'latest_written': latest}
 
     def task_save(self, week, day, body, data=None):
         """Replace only this task's draft rows for one day; other tasks' rows stay untouched.
@@ -771,6 +791,11 @@ class TaskStore:
             raise ValueError('请先核对并确认要写入禅道的草稿。')
         start = monday(day)
         warnings = []
+        versions = body.get('versions')
+        actual = {stamp: draft['version'] for stamp, draft in week['days'].items()
+                  if any(r['task_id'] == key and r['status'] == 'draft' for r in draft['rows'])}
+        if versions is not None and versions != actual:
+            raise ValueError('本周草稿已变化，请刷新并重新核对。')
         for offset in range(7):
             current = start + timedelta(days=offset)
             draft = self.draft(week, current)
@@ -829,7 +854,8 @@ class TaskStore:
         same_day = [log for log in week['logs'].values() if log['task_id'] == key and log['date'] == day.isoformat()]
         if finishing:
             task = code_task(read_workspace(self.root), task)
-            if task.get('status') not in FINISHABLE or not has_code_source(task) or finish_date(task) != day:
+            if (task.get('status') not in FINISHABLE or not has_code_source(task)
+                    or (not row.get('manual_finish') and finish_date(task) != day)):
                 raise ZenTaoError('任务的状态、仓库关联或完结日期已变化，请刷新任务核对。')
             if number(task['consumed'] or 0) != row['base_consumed']:
                 raise ZenTaoError('禅道累计耗时已变化，请核对本次耗时并重新保存草稿。')
@@ -862,7 +888,6 @@ class TaskStore:
 
         Network IO (ZenTao + GitLab) runs outside the disk lock so the single-threaded server stays responsive.
         """
-        day_id = day.isoformat()
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         with self.lock():
             data = self.read()
@@ -887,16 +912,29 @@ class TaskStore:
             draft = self.draft(week, day)
             hours = self.finish_hours(task, day, draft['rows'], week)
             snapshot = dict(task)
+            if snapshot.get('status') not in FINISHABLE:
+                raise ValueError('该任务在禅道已完成或已取消，请刷新后核对。')
+            self.check_unwritten(week, key)
         delivery = self.delivery_for(snapshot, day)
+        instant = now()
         return {
             'task_id': key, 'name': snapshot['name'],
             'consumed': number(snapshot['consumed'] or 0),
             'remaining': number(snapshot['remaining'] or 0),
             'hours': hours,
             'delivery': delivery,
-            'finished_at': now().strftime('%Y-%m-%d %H:%M'),
+            'finished_at': instant.strftime('%Y-%m-%d %H:%M') if day == instant.date() else day.isoformat() + ' 19:00',
+            'latest_at': day.isoformat() + ' 23:59',
             'warning': '' if delivery else '未找到本人合并请求，请手动粘贴交付物链接。',
         }
+
+    @staticmethod
+    def check_unwritten(week, key):
+        for stamp, draft in sorted(week['days'].items()):
+            for row in draft['rows']:
+                if row['task_id'] == key and row['status'] in ('draft', 'sending'):
+                    action = '核对写入结果' if row['status'] == 'sending' else '处理工时草稿'
+                    raise ValueError(f'请先在 {stamp} 的工时里{action}，避免重复登记。')
 
     def finish(self, day, body):
         """Complete one task end to end: refresh, fetch delivery, save a finish draft, submit to ZenTao.
@@ -905,6 +943,16 @@ class TaskStore:
         Never call ``mutate`` here: it would re-acquire the same flock and deadlock the single-threaded server.
         """
         day_id = day.isoformat()
+        if body.get('confirmed') is not True:
+            raise ValueError('请先核对并确认完成任务。')
+        hours = whole_hours(body.get('hours'), '本次耗时', 0, 24)
+        finished_at = clean(body.get('finished_at'), 20, '请填写实际完成时间。').replace('T', ' ')
+        try:
+            moment = datetime.strptime(finished_at, '%Y-%m-%d %H:%M')
+        except ValueError as error:
+            raise ValueError('请输入实际完成日期和时刻。') from error
+        if moment.date() != day or moment > now().replace(tzinfo=None):
+            raise ValueError('实际完成时间须在工作日当天，且不能晚于现在。')
         key = task_id(clean(body.get('task_id'), 200, '请选择任务。'), self.root)
         with self.lock():
             data = self.read()
@@ -914,13 +962,7 @@ class TaskStore:
                 raise ValueError('该任务不在本周清单中。')
             if task.get('status') not in FINISHABLE:
                 raise ValueError('该任务已完成或已取消，请刷新任务后核对。')
-            pending = [row for row in self.draft(week, day)['rows']
-                       if row['task_id'] == key and row['status'] in ('draft', 'sending')]
-            if any(row.get('mode') == 'finish' for row in pending):
-                raise ValueError('该任务已有待处理的完成草稿，请先处理该草稿。')
-            blocked = [row for row in pending if row.get('mode') != 'finish']
-            if blocked:
-                raise ValueError(f'该任务还有 {len(blocked)} 条待处理的工时草稿，请先保存草稿并写入禅道，再点击完成。')
+            self.check_unwritten(week, key)
         # Refresh from ZenTao without holding the lock (sync does network IO).
         client = self.connect(self.root)
         try:
@@ -936,16 +978,9 @@ class TaskStore:
             task = self.task_for(data, day, key)
             if task.get('status') not in FINISHABLE:
                 raise ValueError('该任务在禅道已完成或已取消，请刷新后核对。')
-            draft = self.draft(week, day)
-            if any(row['task_id'] == key and row.get('mode') == 'finish' and row['status'] in ('draft', 'sending')
-                   for row in draft['rows']):
-                raise ValueError('该任务已有待处理的完成草稿，请先处理该草稿。')
-            hours = int(body.get('hours') or self.finish_hours(task, day, draft['rows'], week))
-            if not 0 <= hours <= 24:
-                raise ValueError('本次耗时须在 0 至 24 小时之间。')
-            finished_at = now().strftime('%Y-%m-%d %H:%M')
-            if monday(now().date()) != monday(day):
-                finished_at = day.isoformat() + ' 19:00'
+            self.check_unwritten(week, key)
+            if number(task['consumed'] or 0) != body.get('expected_consumed'):
+                raise ValueError('禅道累计耗时已变化，请重新打开完成任务并核对。')
         # Resolve the delivery merge request outside the lock (GitLab API call). The store snapshot
         # taken under the lock supplies the sibling tasks sharing this repo / version, so only a
         # request that names this task can complete it.
@@ -971,6 +1006,9 @@ class TaskStore:
             data = self.read()
             week = self.week(data, day)
             draft = self.draft(week, day)
+            self.check_unwritten(week, key)
+            if number(week['tasks'][key]['consumed'] or 0) != body.get('expected_consumed'):
+                raise ValueError('禅道累计耗时已变化，请重新打开完成任务并核对。')
             self.save_draft(week, day, {'version': draft['version'], 'rows': [item], 'note': draft['note']},
                             append=True, finish_any_day=True, history=self.history(data).values())
             draft = self.draft(week, day)
@@ -1002,10 +1040,8 @@ class TaskStore:
         planned = sum(number(row['hours']) for row in rows if row['status'] == 'draft'
                       and (not row.get('finished_at') or row['finished_at'].startswith(day.isoformat())))
         remaining = number(task.get('remaining') or 0)
-        gap = max(0, 8 - logged_today - planned)
-        if gap:
-            return max(1, min(24, gap, int(remaining) or 24))
-        return 1
+        gap = max(0, math.ceil(8 - logged_today - planned))
+        return min(24, gap, math.ceil(remaining))
 
     def delivery_for(self, task, day, data=None):
         """The merged request that *this* task owns, or ``None`` when it must be confirmed by hand.
@@ -1256,6 +1292,8 @@ class TaskStore:
                     self.task_save(week, day, body, data=data)
                     self.write(data)
                     return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data))
+                if not isinstance(body.get('versions'), dict):
+                    raise ValueError('请刷新工时记录并核对后重新提交。')
                 warnings = self.task_submit(data, week, day, body)
                 self.write(data)
                 return dict(self.state(day.isoformat(), data), task=self.task_week(day, {'task_id': key}, data), warnings=warnings)

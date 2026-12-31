@@ -15,6 +15,7 @@ export interface RequirementSeed {
   profiles: { id: string; name: string; parent_id: string; product_id?: string; zentao_id?: string }[]
 }
 export interface RequirementRuntime {
+  focusAssistant?: boolean
   transport: WorkspaceTransport
   pickDirectory?: (initial: string) => Promise<string>
   openWork?: (requirementId: string, remoteId: string, chat: boolean) => Promise<void>
@@ -47,6 +48,12 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   let nextRemoteRead = 0
   const sync = computed(() => snapshot.value.sync)
   let section = 'home'
+  let assistantKey = ''
+  function consumeAssistant(id: string) {
+    if (!id || id !== assistantKey) return false
+    assistantKey = ''
+    return true
+  }
 
   const requirements = computed(() => snapshot.value.requirements)
   const today = computed(() => snapshot.value.today)
@@ -116,6 +123,7 @@ export const useRequirementStore = defineStore('local-requirements', () => {
       filters.value = {}
     }
     runtime = rt
+    assistantKey = rt.focusAssistant ? key : ''
     role.value = seed.role
     actor.value = seed.actor
     profiles.value = seed.profiles
@@ -292,6 +300,6 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
     archive, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork,
-    assistTransport, assistDrafts
+    assistTransport, assistDrafts, consumeAssistant
   }
 })

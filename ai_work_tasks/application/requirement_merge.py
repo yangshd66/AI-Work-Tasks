@@ -1,4 +1,6 @@
 """Merge remote metadata without advancing local workflow or deleting unseen work."""
+from hashlib import sha256
+
 from ai_work_tasks.application.requirements import CHILDREN, query
 from ai_work_tasks.domain.requirements import new_document
 from ai_work_tasks.domain.work_index import binding_ids
@@ -63,6 +65,24 @@ def merge_team(data, scope, config, incoming, before, warnings):
         replace(data, item)
 
 
+def detect_changes(previous, story, stamp):
+    """Compare only fields actually present on two reads of this product/story."""
+    observed = dict(previous.get('observed') or {})
+    changed = []
+    fields = [('title', '标题', story.get('title')), ('status', '状态', story.get('status')),
+              ('owner', '负责人', story.get('owner'))]
+    fields.extend((key, '需求内容', value) for key, value in story.get('doc', {}).items())
+    for key, label, value in fields:
+        if not value:
+            continue  # A brief catalog row omits document sections available on details.
+        digest = sha256(str(value).encode()).hexdigest()
+        if key in observed and observed[key] != digest and label not in changed:
+            changed.append(label)
+        observed[key] = digest
+    notice = dict(time=stamp, fields=changed) if changed else previous.get('change')
+    return dict(observed=observed, change=notice)
+
+
 def merge_remote(data, scope, config, state, remote, profiles, stamp):
     """Refresh untouched imports only. Changed drafts, team workflow and remote state stay separate."""
     if isinstance(remote.get('assigned_ids'), list):
@@ -98,7 +118,8 @@ def merge_remote(data, scope, config, state, remote, profiles, stamp):
             projects.add(story['project_id'])
         stories[sid] = dict(id=sid, product_id=story['product_id'], title=story['title'],
                             project_ids=sorted(projects),
-                            status=story.get('status') or stories.get(sid, {}).get('status', ''))
+                            status=story.get('status') or stories.get(sid, {}).get('status', ''),
+                            **detect_changes(stories.get(sid, {}), story, stamp))
         if row and not row.get('remote_seed'):
             continue
         remote_project = next(iter(projects)) if len(projects) == 1 else ''

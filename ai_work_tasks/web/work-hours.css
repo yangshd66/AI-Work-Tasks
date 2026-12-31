@@ -1,0 +1,45 @@
+dialog.aw-hours { width:min(536px,94vw); max-height:90vh; padding:0; overflow:auto; border:1px solid var(--line); color:var(--ink); background:var(--card); border-radius:16px; box-shadow:0 18px 60px #0003 }
+dialog.aw-hours::backdrop { background:#12162552 }
+.aw-hours header, .aw-hours footer, .aw-hours .aw-radios, .aw-hours .aw-facts { display:flex; align-items:center; gap:12px }
+.aw-hours header { padding:18px 22px; border-bottom:1px solid var(--line); justify-content:space-between; background:var(--card) }
+.aw-hours header h2, .aw-hours header p, .aw-hours form p { margin:0 }
+.aw-hours header h2 { font-size:17px }
+.aw-hours header p { margin-top:6px; color:var(--muted); font-size:13px; overflow-wrap:anywhere }
+.aw-hours header button { font-size:20px }
+.aw-hours #finish-loading { padding:18px 22px; margin:0; overflow-wrap:anywhere }
+.aw-hours form:not([hidden]) { display:grid; gap:13px; padding:18px 22px; font-size:13px }
+.aw-hours .aw-facts { border-radius:10px; padding:12px; background:var(--canvas); justify-content:space-between; flex-wrap:wrap; color:var(--muted) }
+.aw-hours .aw-facts b { color:var(--ink); font-variant-numeric:tabular-nums }
+.aw-hours .aw-fields { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); gap:14px }
+.aw-hours label { color:inherit; display:grid; min-width:0; gap:6px }
+.aw-hours input:not([type=radio]), .aw-hours textarea { display:block; box-sizing:border-box; border:1px solid var(--line); border-radius:8px; min-width:0; width:100%; padding:8px; background:var(--canvas); color:var(--ink); font:inherit }
+.aw-hours .aw-radios label { display:flex; align-items:center; gap:4px }
+.aw-hours input[type=radio] { width:16px; height:16px; accent-color:var(--accent) }
+.aw-hours #finish-feedback { color:var(--danger,#c3453e); white-space:pre-wrap; overflow-wrap:anywhere }
+.aw-hours small { font-size:12px; color:var(--muted); line-height:1.6 }
+.aw-hours footer { border-top:1px solid var(--line); padding-top:14px; justify-content:flex-end; flex-wrap:wrap }
+@media (max-width: 510px) { .aw-hours .aw-fields { grid-template-columns:1fr } }
+
+/* Hours are shown in the task slot and in the common workbench drawer. */
+#task-week .week-row.editable { grid-template-columns:70px minmax(80px,1fr) 110px auto }
+#task-week .week-row.editable input, #day-body .day-row > :is(input,select) { width:100%; min-width:0; box-sizing:border-box }
+#day-body .day-tabs, #day-body .day-batch, #day-body .day-metrics { flex-wrap:wrap }
+#day-body .day-row:is(.draft,.add) { grid-template-columns:minmax(124px,1.1fr) 64px minmax(116px,1.4fr) 110px auto }
+#day-body .day-row:is(.written,.sending) { grid-template-columns:minmax(85px,1fr) 65px minmax(120px,1.4fr) auto }
+#day-body .day-logged .day-row.written { grid-template-columns:65px minmax(0,1fr) }
+#day-body .aw-finish-row { grid-column:1/-1; display:flex; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--muted); overflow-wrap:anywhere }
+#day-body .day-row :is(input,select), .aw-finish-row label { min-width:0 }
+#day-body .day-head { margin-bottom:14px }
+#day-body .day-row.hours-target { border-color:var(--accent); background:var(--tint) }
+#day-body .day-row :is(.day-task,.clip) { white-space:normal; overflow-wrap:anywhere }
+@media (max-width:760px) {
+  #day-body .day-row:is(.draft,.add) { grid-template-columns:65px minmax(96px,1fr) 90px auto }
+  #day-body .day-row:is(.draft,.add) > :first-child { grid-column:1/-1 }
+  #day-body .day-row.suggested { grid-template-columns:64px minmax(90px,1fr) auto }
+  #day-body .day-row.suggested .day-task { grid-column:1/-1 }
+}
+
+#day-body .aw-day-finish { border-top:1px solid var(--line); margin-top:12px; padding:12px 0 }
+#day-body .aw-day-finish summary { color:var(--accent); cursor:pointer }
+#day-body .aw-day-finish > div { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; flex-wrap:wrap; overflow-wrap:anywhere }
+#day-body .aw-day-finish small { color:var(--muted) }

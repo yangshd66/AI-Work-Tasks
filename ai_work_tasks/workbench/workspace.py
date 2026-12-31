@@ -51,6 +51,8 @@ ASSETS = {'/workspace': ('workspace.html', 'text/html'),
           '/aiw-frontend.js': ('aiw-frontend.js', 'text/javascript'),
           '/aiw-frontend-licenses.txt': ('aiw-frontend-licenses.txt', 'text/plain'),
           '/workspace.css': ('workspace.css', 'text/css'),
+          '/work-hours.js': ('work-hours.js', 'text/javascript'),
+          '/work-hours.css': ('work-hours.css', 'text/css'),
           '/components.js': ('components.js', 'text/javascript'),
           '/components.css': ('components.css', 'text/css'),
           '/theme.js': ('theme.js', 'text/javascript'),
@@ -268,34 +270,30 @@ def task_note(bug, text, resolution='fixed', build='trunk', commits=()):
     return '\n'.join(line for line in lines if line)[:6000]
 
 
+def daily_hours(data):
+    """Use the same units, receipt handling and actual dates as the daily workbench."""
+    totals = {}
+    for start, bucket in TaskStore.weeks(data or {}).items():
+        for stamp, summary in TaskStore.task_summary(bucket, start)['days'].items():
+            value = summary['hours'] + summary['draft_hours']
+            if value:
+                totals[stamp] = round(totals.get(stamp, 0) + value, 2)
+    return totals
+
+
 def usage_summary(data, today):
     """Work-hour totals for the status bar: today / this week / this month (written + drafts)."""
     day = date.fromisoformat(today)
     week_start = monday(day)
-    month_start = day.replace(day=1)
     totals = {'today': 0.0, 'week': 0.0, 'month': 0.0}
-
-    def add(stamp, hours):
-        value = float(hours or 0)
-        if not value or not stamp:
-            return
-        when = date.fromisoformat(str(stamp)[:10])
+    for stamp, value in daily_hours(data).items():
+        when = date.fromisoformat(stamp)
         if when == day:
             totals['today'] += value
         if week_start <= when <= week_start.fromordinal(week_start.toordinal() + 6):
             totals['week'] += value
         if when.year == day.year and when.month == day.month:
             totals['month'] += value
-
-    for bucket in (data or {}).values():
-        if not isinstance(bucket, dict):
-            continue
-        for log in (bucket.get('logs') or {}).values():
-            add(log.get('date'), log.get('hours'))
-        for day_key, draft in (bucket.get('days') or {}).items():
-            for row in draft.get('rows', []):
-                if row.get('status') in ('draft', 'sending') and (not row.get('finished_at') or str(row['finished_at'])[:10] == day_key):
-                    add(day_key, float(row.get('hours', 0)) / 100)
     return {key: round(value, 1) for key, value in totals.items()}
 
 
@@ -504,18 +502,7 @@ class Workspace:
                          'remaining': task.get('remaining') or 0,
                          'project': config.get('project', task.get('project', '')),
                          'deadline': task.get('deadline', '')})
-        hours = {}
-        for start, bucket in data.items():
-            if not isinstance(bucket, dict):
-                continue
-            for log in bucket.get('logs', {}).values():
-                hours[log['date']] = round(hours.get(log['date'], 0) + log['hours'], 2)
-            # Saved-but-unwritten drafts count as today's investment, same as the weekly stats page.
-            for day, draft in bucket.get('days', {}).items():
-                pending = sum(row.get('hours', 0) for row in draft['rows'] if row['status'] != 'written') / 100
-                if pending:
-                    hours[day] = round(hours.get(day, 0) + pending, 2)
-        return {'rows': rows[:200], 'hours': hours}
+        return {'rows': rows[:200], 'hours': daily_hours(data)}
 
     def admin_overview(self, product=None):
         """Company-wide workflow, following ZenTao's own hierarchy: product -> execution -> tasks.
@@ -1302,7 +1289,7 @@ class Workspace:
                 local['profiles'], result['groups'], serial)
             nodes, _ = self.profile_index(local)
             assigned = {i['id']: i for i in result['items'] if i['kind'] == 'task'}
-            if role == 'dev':
+            if role in ('dev', 'qa'):
                 developer_scope.remember(local, expected or configuration(self.root), result, assigned)
             blocked = set(skipped).intersection(i['key'] for i in result['items'] if i['relationship'] == 'confirmed')
             if blocked:
@@ -1427,8 +1414,10 @@ class Workspace:
         if not connections.settings(self.root).get('zentao_ready'):
             raise ValueError('尚未连接禅道，请先保存禅道连接。')
         background = body.get('background') is True
-        client = connections.ZenTao(self.root)
         before = configuration(self.root)
+        client = connections.ZenTao(self.root)
+        if configuration(self.root) != before:
+            raise FileExistsError('连接设置已变化，请重新同步。')
         warnings, steps = [], {}
         day = now().date()
 
@@ -1437,7 +1426,7 @@ class Workspace:
             tasks = connections.sync(self.root, day, reuse=background)
             steps['tasks'] = {'ok': True, 'message': tasks['message'], 'count': len(tasks.get('keys', []))}
             warnings.extend(tasks.get('warnings', []))
-        except ZenTaoError as error:
+        except (ZenTaoError, OSError) as error:
             steps['tasks'] = {'ok': False, 'message': str(error)}
             warnings.append(f'任务同步失败：{error}')
         if configuration(self.root) != before:
@@ -1451,7 +1440,7 @@ class Workspace:
                                  'created_products': merged['created_products'], 'created_nodes': merged['created_nodes'],
                                  'linked': merged['linked'], 'skipped': merged['skipped']}
             warnings.extend(result.get('warnings', []))
-        except (ZenTaoError, FileExistsError) as error:
+        except (ZenTaoError, OSError) as error:
             steps['projects'] = {'ok': False, 'message': str(error)}
             warnings.append(f'项目归属失败：{error}')
 
@@ -1463,14 +1452,20 @@ class Workspace:
             owned = sum(1 for r in rows if r.get('owner'))
             auto = sum(1 for r in rows if (r.get('bound') or {}).get('auto'))
             steps['bugs'] = {'ok': True, 'message': f'{len(rows)} 个 Bug，{owned} 个已识别归属，{auto} 个自动关联任务', 'count': len(rows)}
-        except ZenTaoError as error:
+        except (ZenTaoError, OSError) as error:
+            rows = None
             steps['bugs'] = {'ok': False, 'message': str(error)}
             warnings.append(f'Bug 同步失败：{error}')
 
         ok = all(step['ok'] for step in steps.values())
-        sync = self.record_sync(self.read(), ok=ok, steps=steps, background=background,
-                                counts={'tasks': steps['tasks'].get('count', 0),
-                                        'bugs': steps['bugs'].get('count', 0)})
+        with self.store.lock():
+            local = self.read()
+            if configuration(self.root) != before or local.get('role') != role:
+                raise FileExistsError('连接或角色已变化，请重新同步。')
+            developer_scope.remember_bugs(local, before, rows)
+            sync = self.record_sync(local, ok=ok, steps=steps, background=background,
+                                    counts={'tasks': steps['tasks'].get('count', 0),
+                                            'bugs': steps['bugs'].get('count', 0)})
         return {'message': '；'.join(f'{label}{step["message"]}' for label, step in
                                      zip(('任务：', '项目：', 'Bug：'), steps.values())) + ('。' if ok else '（部分失败，已保留上次数据）'),
                 'ok': ok, 'steps': steps, 'warnings': warnings, 'sync': sync}
@@ -1492,11 +1487,19 @@ class Workspace:
         if not connections.settings(self.root).get('zentao_ready'):
             raise ValueError('尚未连接禅道，请先在「连接配置」保存禅道连接。')
         if name == 'bugs-state':
+            before = configuration(self.root)
             try:
                 api = connections.ZenTao(self.root)
                 rows = api.bugs(reuse=body.get('background') is True)
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
+            with self.store.lock():
+                local = self.read()
+                if configuration(self.root) != before or local.get('role') != role:
+                    raise FileExistsError('连接或角色已变化，请重新读取 Bug。')
+                developer_scope.remember_bugs(local, before, rows)
+                if role in ('dev', 'qa'):
+                    atomic(self.path, json_text(local))
             data = self.store.read()
             rows = self.annotate_bugs(rows, local, data)
             return {'bugs': rows, 'tasks': self.bug_candidates(local, data, api, reuse=body.get('background') is True),

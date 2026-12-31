@@ -64,6 +64,7 @@ function pickRole(r: string) { roleMenu.value = false; announce({ role: r }) }
         <button v-for="item in shell.workNav.filter(x => x.group === 'work')" :key="item.key" type="button" class="nav" :class="{ active: shell.page === item.key || (shell.previewActive && item.key === 'mine' && ['requirement', 'edit', 'split'].includes(shell.page)) }"
           data-action="nav" :data-id="item.key" :aria-current="shell.page === item.key ? 'page' : undefined" :title="item.label">
           <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(item.icon)" /></svg><span>{{ item.label }}</span>
+          <b v-if="!shell.previewActive && item.key === 'home'" id="inbox-count" data-action="inbox-messages" title="查看未读协作消息"></b>
           <b v-if="!shell.previewActive && item.key === 'tasks'" id="task-count">{{ shell.openTasks || '' }}</b></button>
         <small>工作空间</small>
         <button v-for="item in shell.workNav.filter(x => x.group === 'space')" :key="item.key" type="button" class="nav" :class="{ active: shell.page === item.key }"

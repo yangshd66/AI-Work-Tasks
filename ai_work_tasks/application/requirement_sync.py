@@ -10,6 +10,12 @@ def stamp():
     return now().isoformat(timespec='microseconds')
 
 
+def record_health(state, name, status, count, at):
+    health = state.setdefault('source_health', {})
+    success = at if status == 'ok' else health.get(name, {}).get('last_success', '')
+    health[name] = dict(status=status, count=count, at=at, last_success=success)
+
+
 def require_confirm(body):
     if body.get('confirm') is not True:
         raise ValueError('请先核对并明确确认本次操作。')
@@ -89,7 +95,8 @@ class Collaboration:
             data, state, current = self.read()
             if previous != current:
                 raise FileExistsError('协作目录已变化，请刷新。')
-            state.update(team=config, online=False, warnings=[], synced_at='')
+            state.get('source_health', {}).pop('team', None)
+            state.update(team=config, online=False, warnings=[])
             self.commit(data)
         return self.sync(team_only=True)
 
@@ -98,6 +105,7 @@ class Collaboration:
         active = merge.scoped(data, self.scope, config)
         before = {r['id']: r.get('team_revision') for r in active['requirements']}
         previous = state.get('last_pull')
+        previous_remote = state.get('last_remote_pull')
         team_rows, warnings, online = [], [], False
         if config:
             try:
@@ -118,16 +126,31 @@ class Collaboration:
             current, state, latest = self.read()
             if latest != config:
                 raise FileExistsError('团队目录已切换，请重新同步。')
-            if state.get('last_pull') != previous:
-                return self.listing()
-            merge.merge_team(current, self.scope, config, team_rows, before, warnings)
+            # A fast team-only poll may finish while a slow ZenTao read is
+            # in flight. Keep that newer team result, but still merge the remote data.
             ts = stamp()
+            if state.get('last_pull') == previous:
+                merge.merge_team(current, self.scope, config, team_rows, before, warnings)
+                if config:
+                    status = 'error' if not online else 'partial' if warnings else 'ok'
+                    record_health(state, 'team', status, len(team_rows), ts)
+                state.update(last_pull=ts, online=online, team_warnings=warnings)
+            elif team_only or state.get('last_remote_pull') != previous_remote:
+                return self.listing()
             if not team_only:
-                state['remote_warnings'] = issues
-                if remote is not None:
+                state.update(remote_warnings=issues, last_remote_pull=ts)
+                if remote is None:
+                    for name in ('assigned', 'stories'):
+                        record_health(state, name, 'error', 0, ts)
+                else:
                     merge.merge_remote(current, self.scope, config, state, remote, self.profiles, ts)
-                    state['synced_at'] = ts
-            state.update(last_pull=ts, online=online, warnings=warnings + state.get('remote_warnings', []))
+                    statuses = remote.get('source_status', {'assigned': 'ok', 'stories': 'ok'})
+                    if any(status != 'error' for status in statuses.values()):
+                        state['synced_at'] = ts
+                    for name, status in statuses.items():
+                        count = len(remote['stories']) if name == 'stories' else len(remote.get('assigned_ids') or [])
+                        record_health(state, name, status, count, ts)
+            state['warnings'] = state.get('team_warnings', []) + state.get('remote_warnings', [])
             self.commit(current)
         return self.listing()
 
@@ -283,6 +306,12 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
+        if name == 'requirements-inbox-advice':
+            from ai_work_tasks.application import inbox_advice
+            return inbox_advice.action(self, body)
+        if name in ('requirements-inbox', 'requirements-inbox-read'):
+            from ai_work_tasks.application import work_inbox
+            return work_inbox.action(self, name, body)
         if name in ('requirements-experience-list', 'requirements-experience-save', 'requirements-experience-archive'):
             from ai_work_tasks.application import requirement_experience
             return requirement_experience.action(self, name, body)

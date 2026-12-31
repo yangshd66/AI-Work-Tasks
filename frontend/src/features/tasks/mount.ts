@@ -10,6 +10,7 @@ export interface TasksMount {
   app: App
   update: (seed: TasksSeed) => void
   refresh: () => Promise<void>
+  refreshHours: () => Promise<void>
   /** Select a row (``''`` = open the legacy "new task" form). The shell follows up with ``showDetail``. */
   select: (key: string) => void
   /** The shell read the detail for ``key`` (one request, shared with the legacy form). */
@@ -40,6 +41,7 @@ export function mountTasks(el: Element, icons: Record<string, string>, transport
     app,
     update: next => store.replace(next),
     refresh: () => store.refresh(),
+    refreshHours: () => store.loadDay(),
     select: key => (key ? store.open(key) : store.startCreating()),
     showDetail: (key, detail, message) => store.showDetail(key, detail, message),
     rendered: () => nextTick(),

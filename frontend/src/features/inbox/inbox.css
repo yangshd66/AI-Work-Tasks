@@ -1,0 +1,54 @@
+.work-inbox { width:100%; max-width:1720px; margin:0 auto; padding:20px 28px 0; min-width:0; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.work-inbox .wi-panel { background:var(--surface); border:1px solid var(--line); border-radius:var(--r-card); box-shadow:var(--shadow-card) }
+.work-inbox .wi-tools,.work-inbox .wi-controls,.work-inbox .wi-tabs,.work-inbox .wi-alert { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px }
+.work-inbox .wi-tools { justify-content:space-between; padding:10px 16px }
+.work-inbox .wi-tabs { gap:4px }
+.work-inbox .wi-tabs button,.work-inbox .wi-messages button[aria-pressed] { background:transparent; border:0; color:var(--muted); min-height:30px; padding:5px 10px }
+.work-inbox .wi-tabs button:hover,.work-inbox .wi-messages button[aria-pressed]:hover { background:var(--hover); color:var(--text) }
+.work-inbox .wi-tabs button[aria-pressed=true],.work-inbox .wi-messages button[aria-pressed=true] { background:var(--accent-bg); color:var(--accent); font-weight:600 }
+.work-inbox .wi-tabs span,.work-inbox .wi-controls,.work-inbox .wi-open small,.work-inbox .wi-alert,.work-inbox .wi-sources,.work-inbox .wi-empty,.work-inbox button.link { font-size:var(--fs-caption) }
+.work-inbox .wi-controls,.work-inbox .wi-open small,.work-inbox .wi-sources,.work-inbox .wi-empty,.work-inbox .wi-detail { color:var(--muted) }
+.work-inbox .wi-controls small { font-size:inherit }
+.work-inbox .wi-badge { font-size:var(--fs-caption); border-radius:1em; background:var(--accent); color:var(--accent-ink); padding:0 6px; min-width:19px; line-height:19px }
+.work-inbox button.link { min-height:28px; text-decoration:none; font-weight:500; padding:2px 4px }
+.work-inbox .wi-row,.work-inbox .wi-empty,.work-inbox .wi-sources,.work-inbox .wi-alert,.work-inbox .wi-messages { border-top:1px solid var(--line) }
+.work-inbox .wi-messages { padding:5px 16px }
+.work-inbox .wi-messages .link { margin-left:auto }
+.work-inbox .wi-row { display:flex; align-items:center }
+.work-inbox .wi-read { margin-right:16px }
+.work-inbox .wi-open { flex:1 1 auto; min-width:0; border:none; background:transparent; white-space:normal; text-align:left; font-weight:400; padding:11px 20px; display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:3px 16px }
+.work-inbox .wi-open:hover { background:var(--hover); color:inherit }
+.work-inbox .wi-title { display:flex; min-width:0; gap:8px; align-items:center }
+.work-inbox .wi-title strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--fs-body) }
+.work-inbox .wi-dot { border-radius:50%; background:var(--accent); width:7px; height:7px; flex:none }
+.work-inbox .wi-reason { font-size:var(--fs-caption); color:var(--accent); background:var(--accent-bg); padding:2px 7px; border-radius:var(--r-md); max-width:46%; flex:none }
+.work-inbox .wi-reason.urgent { color:var(--danger); background:var(--danger-surface) }
+.work-inbox .wi-detail { grid-column:1; font-size:var(--fs-sub) }
+.work-inbox .wi-date { grid-column:2; grid-row:1 / span 2 }
+.work-inbox .wi-action { grid-column:3; grid-row:1 / span 2; font-weight:500; color:var(--accent) }
+.work-inbox .wi-action span { padding-left:4px }
+.work-inbox .wi-empty { margin:0; padding:14px 20px }
+.work-inbox .wi-alert { padding:7px 20px; color:var(--warn) }
+.work-inbox .wi-alert summary { margin:0 }
+.work-inbox .wi-sources { padding:8px 20px; display:grid; gap:6px }
+.work-inbox .wi-sources > div { display:flex; flex-wrap:wrap; gap:4px 16px }
+.work-inbox .wi-sources strong { color:var(--text) }
+.work-inbox .wi-issue { color:var(--warn) }
+.work-inbox .more { margin:5px 16px 12px }
+@media (max-width:1000px) {
+  .work-inbox { padding:16px 16px 0 }
+  .work-inbox .wi-tools { padding:8px 10px }
+  .work-inbox .wi-open { padding:10px 14px; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px }
+  .work-inbox .wi-action { grid-column:2; grid-row:1 }
+  .work-inbox .wi-date { grid-column:2; grid-row:2; text-align:right }
+}
+@media (max-width:740px) {
+  .work-inbox .wi-open { grid-template-columns:minmax(0,1fr) }
+  .work-inbox .wi-action,.work-inbox .wi-date { grid-column:1; grid-row:auto; text-align:left }
+  .work-inbox .wi-title strong { white-space:normal }
+  .work-inbox .wi-controls { gap:2px 6px }
+}
+
+.work-inbox .wi-advice { display:flex; align-items:center; gap:4px 12px; flex-wrap:wrap; padding:4px 16px; border-top:1px solid var(--line); color:var(--muted); font-size:var(--fs-caption) }
+.work-inbox .wi-advice button.link { white-space:normal; text-align:left; overflow-wrap:anywhere; max-width:100% }
+.work-inbox .wi-advice span { overflow-wrap:anywhere }

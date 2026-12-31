@@ -544,151 +544,24 @@ function openDevelopment(task, opener) {
 }
 
 // ---- one-click finish ----
-let finishTask;
-let finishOpener;
-let finishEpoch = 0;
-let finishQueue = [];
-
-function finishBusy(value) {
-  byId('finish-dialog').querySelectorAll('button, input, select, textarea')
-    .forEach(item => { item.disabled = value; });
-}
-
-function finishFeedback(text = '', warning = false) {
-  const line = byId('finish-feedback');
-  line.textContent = text;
-  line.dataset.tone = warning ? 'warning' : '';
-  line.hidden = !text;
-}
-
-function localMoment(value) {
-  // 'YYYY-MM-DD HH:MM' -> 'YYYY-MM-DDTHH:MM' for datetime-local inputs.
-  return (value || '').replace(' ', 'T').slice(0, 16);
-}
-
-function finishTotals() {
-  const before = Number(byId('finish-consumed').textContent) || 0;
-  const hours = Number(byId('finish-hours').value) || 0;
-  byId('finish-total').textContent = hourFormat.format(before + hours);
-}
-
-function showFinishForm(data) {
-  byId('finish-loading').hidden = true;
-  byId('finish-form').hidden = false;
-  byId('finish-task').textContent = '#' + data.task_id + ' ' + data.name;
-  byId('finish-consumed').textContent = hourFormat.format(data.consumed);
-  byId('finish-finished-at').value = localMoment(data.finished_at);
-  byId('finish-hours').value = data.hours;
-  const select = byId('finish-delivery');
-  select.replaceChildren();
-  if (data.delivery) {
-    select.append(new Option(data.delivery.url + '  (标识 ' + data.delivery.id + ')', data.delivery.url));
-  } else {
-    select.append(new Option('未找到本人合并请求，请粘贴交付物链接', ''));
-  }
-  select.append(new Option('手动填写交付物链接…', '__manual__'));
-  select.value = data.delivery ? data.delivery.url : '';
-  byId('finish-work').value = '';
-  document.querySelector('input[name="finish-ai"][value="80"]').checked = true;
-  finishTotals();
-  finishFeedback(data.warning || '', !data.delivery);
-  finishBusy(false);
-  byId('finish-hours').focus();
-  byId('finish-hours').select();
-}
-
 async function openFinish(task, opener, queue = []) {
-  finishTask = task;
-  finishOpener = opener;
-  finishQueue = queue;
-  byId('finish-loading').hidden = false;
-  byId('finish-form').hidden = true;
-  finishFeedback();
-  byId('finish-dialog').showModal();
-  // Bump the epoch only after showModal(): the previous dialog's asynchronous
-  // 'close' event must not invalidate the request we are about to start.
-  finishBusy(true);
-  finishEpoch++;
-  const epoch = finishEpoch;
-  try {
-    const data = await request('finish-preview', {task_id: task.id, date: state.date});
-    if (epoch !== finishEpoch) return;
-    showFinishForm(data);
-  } catch (error) {
-    if (epoch !== finishEpoch) return;
-    byId('finish-dialog').close();
-    notify(error.message, true);
-  }
-}
-
-function nextFinish() {
-  // Skip tasks completed in the meantime; re-read status from the freshly rendered state.
-  let task;
-  while ((task = finishQueue.shift())) {
-    const latest = tasksInWeek().find(item => item.id === task.id);
-    if (latest && !['done', 'closed', 'cancel'].includes(latest.status)) {
-      task = latest;
-      break;
-    }
-    task = null;
-  }
-  if (!task) return;
-  openFinish(task, finishOpener, finishQueue);
-}
-
-byId('finish-close').addEventListener('click', () => {
-  if (!busy) byId('finish-dialog').close();
-});
-byId('finish-cancel').addEventListener('click', () => byId('finish-dialog').close());
-byId('finish-dialog').addEventListener('close', () => {
-  // Invalidate any in-flight preview request for the dialog that just closed.
-  // The close event fires asynchronously, so bump the epoch only when the dialog
-  // is actually still closed (a reopen for the next queued task keeps its own epoch).
-  if (!byId('finish-dialog').open) finishEpoch++;
-  finishOpener?.focus();
-});
-byId('finish-dialog').addEventListener('cancel', event => {
-  if (busy) event.preventDefault();
-});
-byId('finish-hours').addEventListener('input', finishTotals);
-byId('finish-delivery').addEventListener('change', event => {
-  if (event.target.value === '__manual__') {
-    const value = prompt('粘贴 GitLab 合并请求链接：');
-    if (value) {
-      event.target.selectedOptions[0].textContent = value;
-      event.target.selectedOptions[0].value = value;
-    } else {
-      event.target.value = '';
-    }
-  }
-});
-byId('finish-form').addEventListener('submit', async event => {
-  event.preventDefault();
-  if (busy) return;
-  finishFeedback();
-  finishBusy(true);
-  try {
-    const result = await request('finish', {
-      task_id: finishTask.id, date: state.date,
-      hours: byId('finish-hours').value,
-      finished_at: byId('finish-finished-at').value,
-      review_url: byId('finish-delivery').value,
-      ai: document.querySelector('input[name="finish-ai"]:checked')?.value || '80',
-      work: byId('finish-work').value,
-    });
+  if (busy || dirty) return notify('请先保存当前工时草稿。', true);
+  const pending = [task, ...queue];
+  for (const item of pending) {
+    const latest = tasksInWeek().find(t => t.id === item.id);
+    if (!latest || ['done', 'closed', 'cancel'].includes(latest.status)) continue;
+    const result = await AIWWorkHours.finish({ id:item.id, date:state.date, request });
+    if (!result) break;
     state = result;
     render();
-    finishBusy(false);
     const warning = (result.warnings || []).join('\n');
-    byId('finish-dialog').close();
-    notify(warning || '已完成 #' + finishTask.id + '「' + (result.finished || finishTask.name) + '」，本次 '
+    notify(warning || '已完成 #' + item.id + '「' + result.finished + '」，本次 '
       + hourFormat.format(result.hours) + ' 小时。', Boolean(warning));
-    nextFinish();
-  } catch (error) {
-    finishBusy(false);
-    finishFeedback(error.message, true);
   }
-});
+  opener?.focus();
+  if (deepLink.finish) backToWorkspace();
+}
+
 byId('finish-all').addEventListener('click', () => {
   const queue = tasksInWeek().filter(task => !['done', 'closed', 'cancel'].includes(task.status));
   if (!queue.length) return;
@@ -1000,7 +873,8 @@ function updateRemaining() {
 
 function updateDraftControls() {
   const rows = editableRows();
-  const logged = state.logs.reduce((sum, log) => sum + log.hours, 0);
+  const logged = [...state.logs, ...AIWWorkHours.unlinkedReceipts(state.draft.rows, state.logs)]
+    .reduce((sum, log) => sum + Number(log.hours || 0), 0);
   const draftHours = rows.reduce((sum, row) => sum +
     (row.finished_at && !row.finished_at.startsWith(state.date) ? 0 : Number(row.hours || 0)), 0);
   const total = Math.round((logged + draftHours) * 100) / 100;
@@ -1443,8 +1317,12 @@ byId('draft-form').addEventListener('submit', event => {
   mutate('save', {rows: editableRows(), note: state.draft.note, version: state.draft.version},
     '草稿已保存。核对后可确认写入禅道。', 'draft-feedback');
 });
-byId('submit-draft').addEventListener('click', () => mutate('submit',
-  {version: state.draft.version, confirmed: true}, '已在禅道日志中核验写入。', 'draft-feedback'));
+byId('submit-draft').addEventListener('click', () => {
+  if (dirty || busy) return;
+  const rows = state.draft.rows.filter(row => row.status === 'draft');
+  if (!rows.length || !confirm('确认写入禅道？' + state.date + ' · ' + AIWWorkHours.summary(rows))) return;
+  return mutate('submit', {version: state.draft.version, confirmed: true}, '已在禅道日志中核验写入。', 'draft-feedback');
+});
 byId('recheck').addEventListener('click', () => mutate('recheck', {version: state.draft.version},
   '已核对禅道日志。', 'draft-feedback'));
 window.addEventListener('beforeunload', event => {
@@ -1484,7 +1362,4 @@ load(params.get('date'), params.get('tab') === 'stats' ? 'stats' : 'week').then(
     byId('development-drawer').addEventListener('close', backToWorkspace, {once: true});
     openDevelopment(task, byId('finish-all'));
   }
-});
-byId('finish-dialog').addEventListener('close', () => {
-  if (deepLink.from === 'workspace' && !finishQueue.length) backToWorkspace();
 });

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRequirementStore } from '../store'
 import { carryDrafts, generate, plan, turnOf } from '../assist'
 import type { Requirement } from '../domain'
@@ -26,6 +26,10 @@ const role = computed(() => ({ product:'产品', ui:'设计', dev:'研发', qa:'
 const skillNames = computed(() => step.value?.selected.map(id => session.value?.skills.find(s => s.id === id)?.name).join(' → '))
 let ticket = 0
 onBeforeUnmount(() => { ticket++ })
+onMounted(() => {
+  // A recommendation opens the editable plan. It never generates or submits anything.
+  if (store.consumeAssistant(props.req.id)) toggle()
+})
 watch(() => props.req.updatedAt, () => {
   if (pending.value) message.value = '需求已更新，本次生成结果已丢弃，请重新读取。'
   pending.value = false

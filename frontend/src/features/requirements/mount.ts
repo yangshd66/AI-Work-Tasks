@@ -22,6 +22,7 @@ export function mountRequirements(el: Element, icons: Record<string, string>, se
   return {
     busy: () => store.busy,
     update: (profiles: RequirementSeed['profiles']) => store.updateProfiles(profiles),
+    syncNow: () => store.syncAction('sync'),
     refreshBindings: () => store.backgroundSync(true),
     unmount() {
       disposed = true

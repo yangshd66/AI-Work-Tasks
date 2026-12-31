@@ -124,7 +124,7 @@ def _product_page(client, product, pages, warnings):
     return rows
 
 
-def _catalog(client, bindings, links, cursors, warnings, background):
+def _catalog(client, bindings, links, cursors, warnings, background, health):
     """Prefer project scopes. A failed project read must not silently widen scope to its whole product."""
     products, nodes = bindings
     roots = {pid for pid, local in products.items() if local}
@@ -139,7 +139,11 @@ def _catalog(client, bindings, links, cursors, warnings, background):
         scopes.extend((pid, '') for pid in roots)
     cursor = 'background_catalog' if background else 'manual_catalog'
     for product, project in _batch(sorted(scopes), cursors, cursor, MAX_PRODUCTS, warnings, '需求目录'):
+        last_page = pages.get(product)
+        health['attempts'] += 1
         try:
+            # Keep earlier verified pages if a later one fails. No missing row
+            # on an incomplete pull is evidence that its remote record was removed.
             records = (client.iter_project_stories(project, product) if project else
                        _product_page(client, product, pages, warnings))
             for row in records:
@@ -151,12 +155,12 @@ def _catalog(client, bindings, links, cursors, warnings, background):
                 if story['id'] and story['title']:
                     yield story
         except READ_ERRORS:
+            health['failed'] += 1
             if not project:
                 # Retry a transient failure on the same page. A changed or stale
                 # pager must not leave this product stuck there permanently.
-                state = pages.get(product)
-                if state and not state.get('retry'):
-                    pages[product] = dict(state, retry=True)
+                if last_page and not last_page.get('retry'):
+                    pages[product] = dict(last_page, retry=True)
                 else:
                     pages.pop(product, None)
             label = f'项目 #{project}' if project else f'产品 #{product}'
@@ -189,7 +193,9 @@ def pull(client, profiles, data, *, reuse=True):
     cursors = dict(data.get('pull_cursors') or {})
     warnings, stories, projects, conflicts = [], {}, {}, set()
     tasks, assigned = _read_tasks(client, data, warnings, cursors, reuse)
-    for story in _catalog(client, bindings, links, cursors, warnings, reuse):
+    probe = dict(attempts=0, failed=0)
+    task_warnings = len(warnings)
+    for story in _catalog(client, bindings, links, cursors, warnings, reuse, probe):
         _collect(stories, projects, conflicts, warnings, story)
 
     # Project list rows on the company build omit spec/verify. Only supplement
@@ -198,6 +204,7 @@ def pull(client, profiles, data, *, reuse=True):
                            and t['story_id'] not in conflicts
                            and not stories.get(t['story_id'], {}).get('doc', {}).get('features'))
     for sid in _batch(list(needed), cursors, 'stories', MAX_STORY_READS, warnings, '关联需求'):
+        probe['attempts'] += 1
         try:
             row = client.story(sid)
             product = positive_id(row.get('product_id'))
@@ -210,6 +217,7 @@ def pull(client, profiles, data, *, reuse=True):
                 story['project_ids'] = sorted(explicit)
                 projects.setdefault(sid, set()).update(explicit)
         except READ_ERRORS:
+            probe['failed'] += 1
             warnings.append(f'本人任务关联的需求 #{sid} 暂时无法核对。')
 
     for task in tasks:
@@ -233,7 +241,12 @@ def pull(client, profiles, data, *, reuse=True):
         story['project_id'] = next(iter(choices)) if len(choices) == 1 else ''
         if len(choices) > 1:
             story['project_ids'] = sorted(choices)
-    return dict(stories=list(stories.values()), tasks=tasks, assigned_ids=assigned, warnings=warnings, pull_cursors=cursors)
+    status = {'assigned': 'error' if assigned is None else 'partial' if task_warnings else 'ok'}
+    if probe['attempts']:
+        status['stories'] = ('error' if not stories and probe['failed'] == probe['attempts'] else
+                             'partial' if len(warnings) > task_warnings else 'ok')
+    return dict(stories=list(stories.values()), tasks=tasks, assigned_ids=assigned, warnings=warnings,
+                pull_cursors=cursors, source_status=status)
 
 
 def _remote_binding(req, field, candidates):

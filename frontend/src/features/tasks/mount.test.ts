@@ -43,6 +43,20 @@ afterEach(() => {
 })
 
 describe('tasks mount', () => {
+  it('refreshes saved hours on the active list without counting a receipt twice', async () => {
+    const draft = { task_id: '18', hours: 3, status: 'draft' }
+    const written = { task_id: '18', hours: 2, status: 'written', log_id: 'l1' }
+    const { el, m } = mount(async () => ({ date: today, draft: { rows: [draft, written] },
+      logs: [{ id: 'l1', task_id: '18', hours: 2, work: '联调' }] }))
+    await nextTick()
+    await m.refreshHours()
+    await m.rendered()
+    expect(el.querySelector('.day-hours')?.textContent).toBe('2h+3h')
+    draft.hours = 1
+    await m.refreshHours()
+    await m.rendered()
+    expect(el.querySelector('.day-hours')?.textContent).toBe('2h+1h')
+  })
   it('groups personal tasks by key, including local and storyless tasks, and follows deep links', async () => {
     const { el, m } = mount((async () => ({})) as WorkspaceTransport)
     const active: TaskRow = { ...rows[0]!, personal_scope: 'active', week: '', project_id: '12' }

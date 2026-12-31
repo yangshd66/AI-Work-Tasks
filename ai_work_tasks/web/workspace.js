@@ -266,14 +266,63 @@ let dashboardMount = null, tasksMount = null, bugsMount = null;
 let previewMount = null;
 let deliveryMount = null, requirementMount = null, requirementKey = '';
 const usesRequirements = next => window.AIWFrontend?.usesRequirementPage?.(currentRole(), next);
-function showRequirements() {
+let inboxMount = null;
+function unmountInbox() {
+  inboxMount?.unmount();
+  inboxMount = null;
+  $('#inbox-vue')?.remove();
+}
+function mountHomeInbox() {
+  if (page !== 'home' || requirementKey || previewIsOn() || isAdmin()) return unmountInbox();
+  if (inboxMount || !window.AIWFrontend?.mountInbox) return;
+  const host = document.createElement('div');
+  host.id = 'inbox-vue';
+  $('#content').prepend(host);
+  inboxMount = window.AIWFrontend.mountInbox(host, {
+    transport:featureTransport, developer:currentRole()==='dev', open:openInboxItem, sync:syncInbox,
+    paused:() => !!(syncing || dirty || modalDirty || modal.open || previewIsOn()),
+    async assignments() {
+      const active = inboxMount;
+      if (!active || !['dev','qa'].includes(currentRole())) return;
+      await post('project-sync', {background:true});
+      if (active !== inboxMount) return;
+      const latest = await load();
+      if (active !== inboxMount) return;
+      state = latest;
+      syncShellSnapshot();
+      dashboardMount?.update(dashboardSeed());
+    },
+    unread(count) { const badge = $('#inbox-count'); if (badge) badge.textContent = count ? String(count) : ''; }
+  });
+}
+async function openInboxItem(item) {
+  if (previewIsOn() || !inboxMount || !leave()) return;
+  if (item.target === 'requirement') {
+    const route = {dev:'collaboration',product:'mine',ui:'designs',qa:'tests'}[currentRole()];
+    return navigate(route, item.key, false, item.assistant);
+  }
+  if (item.target === 'hours') return openDay(item.time || state.today, item.key.replace(/^zt-/, ''));
+  if (item.target === 'task') return navigate('tasks', item.key);
+  if (item.target === 'chat') return navigate('sessions', item.key);
+  if (item.target === 'bug') {
+    if (currentRole() === 'dev') { await navigate('bugs'); return bugsMount?.openDetail(item.key); }
+    return openBugDetail(item.key);
+  }
+}
+window.addEventListener('aiw:hours-updated', () => void inboxMount?.refresh());
+function showRequirements(focusAssistant=false) {
   const content = $('#content');
   content.innerHTML = '<div id="requirements-vue"></div>';
   requirementMount = window.AIWFrontend.mountRequirements($('#requirements-vue'), icons, {
     role: currentRole(), actor: state.connections?.zentao_account || state.connections?.zentao_user || '',
     site: state.connections?.zentao_url || '', profiles: profileRows()
   }, {
-    transport: featureTransport,
+    focusAssistant,
+    async transport(action, body) {
+      const result = await featureTransport(action, body);
+      if (action === 'requirements-sync' || action === 'requirements-team-refresh') void inboxMount?.refresh();
+      return result;
+    },
     async openWork(requirementId, remoteId, chat) {
       if (currentRole() !== 'dev' || !leave()) return;
       const version = generation;
@@ -299,10 +348,12 @@ function showRequirements() {
       requirementKey = key;
       appMount.setPage(page, key);
       syncRoute(!leavingForm);
+      mountHomeInbox();
       content.scrollTop = 0;
     },
     navigate(next) { if (leave()) void navigate(next); }
   }, page, requirementKey);
+  mountHomeInbox();
 }
 function unmountPreview() { if (previewMount) { try { previewMount.unmount(); } catch {} previewMount = null; } }
 async function previewEnter(role) {
@@ -367,6 +418,7 @@ async function startAiDevelop(taskKey, payload) {
   setTimeout(() => { try { chatMount?.prefill?.(payload.text); } catch {} }, 60);
 }
 function unmountFeaturePages() {
+  unmountInbox();
   deliveryMount?.unmount();
   deliveryMount = null;
   requirementMount?.unmount();
@@ -696,7 +748,7 @@ function markDirty(value=true) {
 }
 function leave() {
   if (requirementMount?.busy()) { notice('正在保存需求，请稍候。'); return false; }
-  return !dirty || confirm('有未保存的修改，确认放弃并离开？');
+  return !(dirty || weekDirtyDays().length) || confirm('有未保存的修改，确认放弃并离开？');
 }
 function rolePicker() {
   // The role is chosen once per data directory and then locked. Each product offers only its own
@@ -727,7 +779,7 @@ function weekBars(hours, days) {
   const values = days.map(d => hours[d] || 0);
   if (!values.some(Boolean)) {
     return `<div class="chart-empty"><strong>本周还没有工时记录</strong><span>填写每日工时后，这里会显示每天投入的小时数。</span>
-      <a class="nav" href="/daily/tasks?from=workspace">${icon('clock')}去填写工时</a></div>`;
+      <button type="button" class="nav" data-action="day-open">${icon('clock')}去填写工时</button></div>`;
   }
   const width = 620, height = 196, top = 24, bottom = 28, left = 34, right = 8;
   const peak = Math.max(...values), max = Math.max(Math.ceil(peak / 2) * 2, 4);
@@ -795,6 +847,7 @@ function showHome({scoresOnly=false}={}) {
     content.innerHTML = '<div id="dashboard-vue"></div>';
     dashboardMount = window.AIWFrontend.mountDashboard($('#dashboard-vue'), icons, featureTransport, dashboardSeed());
   } else dashboardMount.update(dashboardSeed());
+  mountHomeInbox();
   fillScoreSlot();
 }
 /* The Vue card carries the level class too (ring colour / excellent / good …), so mirror it on ``#score-card``. */
@@ -1221,7 +1274,7 @@ async function onRouteChanged(target) {
   if (target.page === page && target.key === currentRouteKey()) return;
   await navigate(target.page, target.key);
 }
-async function navigate(next, key='', creating=false) {
+async function navigate(next, key='', creating=false, focusAssistant=false) {
   // 8.0 角色预览期间壳层不切换页面：侧栏按钮由 Vue 布局直接驱动预览 store（见 dispatch 'nav'）。
   if (previewIsOn() && !creating) { appMount?.setPage(next, key); return; }
   if (next === 'delivery' && !isAdmin()) next = 'home';
@@ -1270,7 +1323,7 @@ async function navigate(next, key='', creating=false) {
     });
     return;
   }
-  if (usesRequirements(page)) return showRequirements();
+  if (usesRequirements(page)) return showRequirements(focusAssistant);
   if (isList()) return showList(key);
   if (page === 'home' || page === 'overview') {
     if (isAdmin()) {
@@ -1925,7 +1978,7 @@ async function showList(key) {
     }
     // Today's hours badge on each row: loaded after the list is painted so a slow read never blocks it.
     if (state.connections.zentao_ready) {
-      request('/api/work-tasks').then(d => { dayState = d; if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
+      request('/api/work-tasks').then(d => { if ($('#day-body')) return; dayState = d; if (tasksMount) tasksMount.update(tasksSeed()); }).catch(() => {});
     }
     return;
   }
@@ -1937,7 +1990,7 @@ async function showList(key) {
   content.innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
   refreshList();
   if (page === 'tasks' && state.connections.zentao_ready) {
-    request('/api/work-tasks').then(d => { dayState = d; if (page === 'tasks') refreshList(); }).catch(() => {});
+    request('/api/work-tasks').then(d => { if ($('#day-body')) return; dayState = d; if (page === 'tasks') refreshList(); }).catch(() => {});
   }
   const first = filtered().find(t => t.key === key) || filtered()[0];
   if (first) await openTask(first.key);
@@ -2262,13 +2315,13 @@ function renderTask(keepPosition=false) {
     <div class="task-hero-actions">${heroActions(t)}</div>`}
   </div>`;
   const form = `<div class="form-scroll" id="task-form-wrap" ${editing ? '' : 'hidden'}>${taskFormHTML(t)}</div>
-    <section class="task-week" id="task-week" ${editing ? 'hidden' : ''}>
+    <section class="task-week" id="task-week" ${editing || !t.week ? 'hidden' : ''}>
       <div class="between"><h3>工时记录 <small class="week-caption">${h(weekLabel(task.week || state.week))}</small></h3><span class="basis" id="week-hours-hint"></span></div>
       <div id="task-week-rows" class="stack small-gap">${loading('正在读取工时…', true)}</div>
       <div class="inline week-actions">
-        ${button('week-add','＋ 记一笔工时','','quiet')}
-        ${button('week-save','保存草稿','','', 'hidden')}
-        ${button('week-submit','写入禅道','check','primary','hidden')}
+        ${button('day-open','填写工时','','quiet',data(taskWorkDate()) + ' data-task="' + h(t.id) + '"')}
+        ${button('week-save','保存草稿','','', 'id="week-save" hidden')}
+        ${button('week-submit','写入禅道','check','primary','id="week-submit" hidden')}
       </div>
       <p class="warning" id="week-feedback" role="status" aria-live="polite" hidden></p>
     </section>`;
@@ -2293,10 +2346,46 @@ function renderTask(keepPosition=false) {
   if (!library || library.role !== currentRole()) readLibrary();
   loadTaskWeek();
 }
-/* Finish / develop reuse the dialogs that already live on the work-tasks page (deep link, then return). */
-function finishFromTask() {
-  if (dirty && !leave()) return;
-  location.href = '/daily/tasks?from=workspace&finish=' + encodeURIComponent(task.id);
+function taskWorkDate() {
+  const end = task?.week && shiftDay(task.week, 6);
+  return end && end < state.today ? end : state.today;
+}
+async function refreshHours(result, taskId = '', finished = false) {
+  const date = result.date;
+  if (date === state.today || $('#day-body')) dayState = result;
+  window.dispatchEvent(new CustomEvent('aiw:hours-updated', {detail: {date, taskId, finished}}));
+  try {
+    state = await load();
+    syncShellSnapshot();
+    if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
+    if (page === 'tasks') {
+      refreshList();
+      void tasksMount?.refreshHours?.();
+      if (task?.week && !dirty && !weekDirtyDays().length && !$('#task-drawer')?.open) {
+        const fresh = state.tasks.find(t => t.key === task.key);
+        if (fresh) {
+          task = {...task, status:fresh.status, consumed:fresh.consumed, remaining:fresh.remaining};
+          if (tasksMount) await tasksMount.showDetail(task.key, task);
+          else { renderTask(true); return; }
+        }
+        loadTaskWeek();
+      }
+    }
+  } catch {
+    notice('工时操作已返回，但工作台刷新失败。请刷新后核对，勿重复提交。', true);
+  }
+}
+async function openFinishById(id, date = state.today) {
+  if (dirty || weekDirtyDays().length) throw Error('请先保存任务和工时草稿。');
+  const result = await AIWWorkHours.finish({id:String(id), date,
+    request:(name, body) => request('/api/work-tasks/' + name, body)});
+  if (!result) return;
+  await refreshHours(result, String(id), true);
+  notice('已核对禅道完成状态，本次耗时 ' + hourText(result.hours) + 'h。');
+}
+async function finishFromTask() {
+  if (!task?.week) throw Error('请先关联禅道任务。');
+  await openFinishById(task.id, taskWorkDate());
 }
 /* 8.0 「开发」：浮在当前页面上的抽屉（不再跳到工时页）。支持多个智能体，绑定后不自动关闭。 */
 const devDrawer = {
@@ -2531,11 +2620,11 @@ function parkTaskForm() {
 const openTaskWeek = () => task?.week || state.week;
 function loadTaskWeek() {
   const host = $('#task-week-rows');
-  if (!host || !task?.key) return;
+  if (!host || !task?.key || !task.week) return;
   const key = task.key;
   request('/api/work-tasks/task-week', {task_id: task.id, date: openTaskWeek()})
     .then(data => {
-      if (!task || task.key !== key || !$('#task-week-rows')) return;
+      if (!task || task.key !== key || host !== $('#task-week-rows') || weekDirtyDays().length) return;
       weekState = data;
       renderTaskWeek();
     })
@@ -2560,7 +2649,9 @@ function renderTaskWeek() {
   const start = openTaskWeek(), today = state.today;
   const days = Array.from({length: 7}, (_, i) => shiftDay(start, i));
   const sum = pred => (weekState.days || []).reduce((total, d) => total + d.rows.filter(pred).reduce((s, r) => s + Number(r.hours || 0), 0), 0);
-  const written = sum(r => r.status === 'written'), draft = sum(r => r.status === 'draft');
+  const written = weekState.days.reduce((n,d) => [...d.logs, ...AIWWorkHours.unlinkedReceipts(d.rows,d.logs)]
+    .reduce((total,r) => total + Number(r.hours || 0), n), 0);
+  const draft = sum(r => r.status === 'draft');
   $('#week-hours-hint').textContent = weekState.days.length
     ? `已写入 ${hourText(written)}h${draft ? ` · 草稿 ${hourText(draft)}h` : ''} · 任务累计 ${hourText(weekState.consumed)}h`
     : '这一周没有工时记录';
@@ -2575,39 +2666,44 @@ function renderTaskWeek() {
     const pending = rows.some(r => r.status === 'sending');
     const header = `<div class="week-day-head"><span class="week-day${isToday ? ' today' : ''}">${weekDayLabel(day)}</span>${isToday ? '<small>今天</small>' : ''}${future(day) ? '<small>未到</small>' : ''}</div>`;
     const writtenRows = logs.map(log => `<div class="week-row written"><span class="hours-num">${hourText(log.hours)}h</span><span class="clip">${h(log.work)}</span><span class="week-state">已写入</span></div>`).join('');
-    const draftRows = rows.map(row => weekRowHTML(row, editable)).join('');
-    const addable = editable && !pending;
+    const finishing = rows.some(r => r.mode === 'finish' && r.status === 'draft');
+    const addable = editable && !pending && !finishing;
+    const draftRows = [...rows.filter(r => r.status !== 'written'), ...AIWWorkHours.unlinkedReceipts(rows, logs)]
+      .map(row => weekRowHTML(row, addable)).join('');
     return `<div class="week-day-block${isToday ? ' today' : ''}" data-day="${day}">${header}${writtenRows}${draftRows}
       ${addable ? `<button type="button" class="text week-add-day" data-action="week-add" ${data(day)}>＋ 记一笔</button>` : ''}
       ${writtenLater && !locked ? '<p class="hint">更晚的日期已写入工时，这一天不能再补录。</p>' : ''}
-      ${pending ? '<p class="warning">有待核对的写入结果，请在「今日工时」中核对。</p>' : ''}
+      ${pending || finishing ? button('day-open',pending ? '核对写入结果' : '核对完成草稿','clock','text',data(day)) : ''}
     </div>`;
   };
   // Current week: today first so the common case needs no scrolling. Other weeks: natural order.
   const order = days.includes(today) ? [today, ...days.filter(d => d !== today)] : days;
   host.innerHTML = order.map(block).join('');
+  for (const item of $$('.week-day-block',host)) item.dataset.saved = JSON.stringify(collectWeekRows(item.dataset.day));
   updateWeekControls();
 }
 function weekRowHTML(row, editable) {
   if (row.status !== 'draft' || !editable) {
-    const label = weekStatusText[row.status] || row.status;
+    const label = (row.mode === 'finish' ? '完成 · ' : '') + (weekStatusText[row.status] || row.status);
     return `<div class="week-row ${h(row.status)}"><span class="hours-num">${hourText(row.hours)}h</span><span class="clip">${h(row.work)}</span><span class="week-state">${label}</span></div>`;
   }
   return `<div class="week-row editable draft" data-row-id="${h(row.id)}">
     <input type="number" name="hours" min="1" max="24" step="1" value="${hourText(row.hours)}" aria-label="小时" required>
     <input type="text" name="work" maxlength="600" value="${h(row.work)}" aria-label="工作内容" placeholder="做了什么" required>
-    <span class="week-state">草稿</span>
+    ${remainingInput(row)}
     ${mini('week-remove','移除','trash',data(row.id))}
   </div>`;
 }
 function collectWeekRows(day) {
   return $$(`.week-day-block[data-day="${day}"] .week-row.editable`).map(rowEl => ({
-    id: rowEl.dataset.rowId || undefined, task_id: task.id, mode: 'log',
+    ...weekEntry(day)?.rows.find(r => r.id === rowEl.dataset.rowId),
+    id: rowEl.dataset.rowId || undefined, task_id: task?.id, mode: 'log',
+    remaining: $('[name=remaining]', rowEl).value,
     hours: $('[name=hours]', rowEl).value, work: $('[name=work]', rowEl).value,
   }));
 }
 function weekDirtyDays() {
-  return $$('.week-day-block').filter(block => block.querySelector('.week-row.editable')).map(block => block.dataset.day);
+  return $$('.week-day-block').filter(block => block.dataset.saved && block.dataset.saved !== JSON.stringify(collectWeekRows(block.dataset.day))).map(block => block.dataset.day);
 }
 function updateWeekControls() {
   const dirty = weekDirtyDays().length > 0;
@@ -2623,31 +2719,49 @@ function weekFeedback(text = '', warning = false) {
   node.textContent = text;
   node.classList.toggle('error', !!warning);
 }
+function remainingInput(row = {}) {
+  const value = row.automatic_remaining ? '' : row.remaining ?? '';
+  const hint = row.automatic_remaining ? '预计剩余 ' + row.remaining + 'h' : '预计剩余';
+  return `<input type="number" name="remaining" min="0" max="99999" step="1" value="${h(String(value))}" aria-label="预计剩余小时，留空自动计算" placeholder="${h(hint)}" title="预计剩余小时，留空自动计算">`;
+}
 async function weekSave() {
-  for (const day of weekDirtyDays()) {
-    const rows = collectWeekRows(day);
-    if (rows.some(row => !row.work.trim())) throw new Error('请填写每条工时的工作内容。');
-    if (rows.some(row => !(Number(row.hours) >= 1))) throw new Error('工时需为 1–24 的整数小时。');
-    const version = weekEntry(day)?.version || '';
-    const result = await request('/api/work-tasks/task-save', {task_id: task.id, day, version, rows});
-    weekState = result.task;
-  }
-  const fresh = await load();
-  state.tasks = fresh.tasks;
-  renderTaskWeek();
-  refreshList();
-  weekFeedback('草稿已保存。核对后可写入禅道。');
+  const changes = weekDirtyDays().map(day => ({day, rows:collectWeekRows(day),
+    version:weekEntry(day)?.version || weekState.versions?.[day] || ''}));
+  if (!changes.length) return;
+  for (const {rows} of changes) validateHours(rows);
+  const host = $('#task-week-rows');
+  host.inert = true;
+  try {
+    let result;
+    for (const change of changes) {
+      result = await request('/api/work-tasks/task-save', {task_id:task.id, date:change.day, ...change});
+      weekState = result.task;
+      const block = $(`.week-day-block[data-day="${change.day}"]`);
+      block.dataset.saved = JSON.stringify(collectWeekRows(change.day));
+    }
+    renderTaskWeek();
+    await refreshHours(result, task.id);
+    weekFeedback('草稿已保存。核对后可写入禅道。');
+  } finally { host.inert = false; }
 }
 async function weekSubmit() {
-  const result = await request('/api/work-tasks/task-submit', {task_id: task.id, date: openTaskWeek(), confirmed: true});
-  weekState = result.task;
-  const fresh = await load();
-  state.tasks = fresh.tasks;
-  task = {...task, status: result.task.status, consumed: result.task.consumed, remaining: result.task.remaining};
-  renderTaskWeek();
-  refreshList();
-  const warning = (result.warnings || []).join('\n');
-  weekFeedback(warning || '已写入禅道。', !!warning);
+  if (weekDirtyDays().length) throw Error('请先保存工时草稿。');
+  const days = weekState.days.filter(d => d.rows.some(r => r.status === 'draft'));
+  if (days.some(d => d.rows.some(r => r.status === 'sending' || (r.mode === 'finish' && r.status === 'draft'))))
+    throw Error('请先在对应日期核对完成草稿或写入结果。');
+  const rows = days.flatMap(d => d.rows.filter(r => r.status === 'draft'));
+  if (!rows.length || !confirm('确认写入禅道？任务 #' + task.id + ' · ' + AIWWorkHours.summary(rows))) return;
+  const versions = Object.fromEntries(days.map(d => [d.day,d.version]));
+  const host = $('#task-week-rows');
+  host.inert = true;
+  try {
+    const result = await request('/api/work-tasks/task-submit', {task_id:task.id, date:openTaskWeek(), versions, confirmed:true});
+    weekState = result.task;
+    renderTaskWeek();
+    await refreshHours(result, task.id);
+    const warning = (result.warnings || []).join('\n');
+    weekFeedback(warning || '已写入禅道。', !!warning);
+  } finally { host.inert = false; }
 }
 /* ---- 今日工时 · 合并自工时页 ----------------------------------------------------------
    One dialog does what the standalone 工时明细 page did for a single day: generate a draft from
@@ -2666,7 +2780,7 @@ function dayRowsOf(taskId) {
 function dayHoursOf(taskId) {
   const rows = dayRowsOf(taskId), logs = (dayState?.logs || []).filter(l => l.task_id === taskId);
   const draft = rows.filter(r => r.status === 'draft').reduce((s, r) => s + Number(r.hours || 0), 0);
-  const written = rows.filter(r => r.status === 'written').reduce((s, r) => s + Number(r.hours || 0), 0)
+  const written = AIWWorkHours.unlinkedReceipts(rows, logs).reduce((s, r) => s + Number(r.hours || 0), 0)
     + logs.reduce((s, l) => s + Number(l.hours || 0), 0);
   return {draft, written};
 }
@@ -2681,48 +2795,82 @@ async function loadDay(date = state.today) {
   dayState = await request('/api/work-tasks' + (date && date !== state.today ? '?date=' + date : ''));
   return dayState;
 }
-async function openDay(date = state.today) {
+async function openDay(date = state.today, taskId = '') {
+  if (weekDirtyDays().length) throw Error('请先保存任务下的工时草稿。');
   dayTab = 'draft';
-  // Batch actions (生成任务 / 全部完成) live in the tab row inside the dialog; the footer keeps
-  // save + close so the two rows do not repeat each other.
-  pop('今日工时', `<div id="day-body">${loading('正在读取工时…', true)}</div>`,
-    button('day-save', '保存草稿', 'check') + button('close', '关闭', '', 'quiet'), 'day', true);
-  try { await loadDay(date); } catch (error) { $('#day-body').innerHTML = `<p class="warning">${h(error.message)}</p>`; return; }
-  renderDay();
+  pop('填写工时', `<div id="day-body">${loading('正在读取工时…', true)}</div>`,
+    button('close', '关闭', '', 'quiet') + button('day-save', '保存草稿', 'check', 'primary', 'id="day-save" disabled'), 'day', true);
+  const host = $('#day-body');
+  try {
+    const snapshot = await request('/api/work-tasks?date=' + encodeURIComponent(date));
+    if (!host.isConnected) return;
+    dayState = snapshot;
+    if (daySuggestDate !== snapshot.date) daySuggestions = [];
+    renderDay(taskId);
+  } catch (error) { host.innerHTML = `<p class="warning">${h(error.message)}</p>`; }
 }
-function renderDay() {
+function updateDayControls() {
+  const save = $('#day-save'), submit = $('#day-batch-submit');
+  if (save) {
+    save.hidden = dayTab !== 'draft';
+    save.disabled = !modalDirty;
+  }
+  if (submit) {
+    submit.disabled = modalDirty || !dayState.draft.rows.some(r => r.status === 'draft')
+      || dayState.draft.rows.some(r => r.status === 'sending');
+  }
+}
+function dayDiscardSafe() {
+  if (modalDirty) throw Error('请先保存工时草稿。');
+}
+function renderDay(taskId = '') {
   const host = $('#day-body');
   if (!host || !dayState) return;
   const s = dayState, today = state.today;
   const draftRows = s.draft.rows.filter(r => r.status === 'draft');
   const pending = s.draft.rows.filter(r => r.status === 'sending');
-  const written = s.draft.rows.filter(r => r.status === 'written');
+  const written = AIWWorkHours.unlinkedReceipts(s.draft.rows, s.logs);
   const sum = rows => hourText(rows.reduce((t, r) => t + Number(r.hours || 0), 0));
   const logSum = hourText(s.logs.reduce((t, l) => t + Number(l.hours || 0), 0));
-  const total = Number(sum(written)) + Number(logSum) + Number(sum(draftRows));
+  const writtenHours = Number(sum(written)) + Number(logSum);
+  const draftHours = Number(sum(draftRows.filter(r => !r.finished_at || r.finished_at.startsWith(s.date))));
+  const total = writtenHours + draftHours;
   const tasks = new Map(s.tasks.filter(t => t.active).map(t => [t.id, t]));
   const locked = new Set(s.locked_tasks || []);
   const blockers = s.generation_blockers || [];
+  const finishable = s.tasks.filter(t => t.active && !isFinished(t) && !locked.has(t.id));
+  const finishList = finishable.map(t => {
+    const pendingTask = draftRows.some(r => r.task_id === t.id) || pending.some(r => r.task_id === t.id);
+    return `<div><span>#${h(t.id)} ${h(t.name)}</span>${pendingTask
+      ? '<small>请先处理工时草稿或核对写入结果</small>'
+      : button('day-finish', '完成任务', 'check', 'quiet', data(t.id))}</div>`;
+  }).join('');
   const rowHTML = r => {
     const task = tasks.get(r.task_id), done = r.status !== 'draft';
     const name = task?.name || (state.tasks.find(t => t.id === r.task_id)?.name) || '';
+    const finish = r.mode === 'finish';
     return `<div class="day-row ${h(r.status)}" data-row-id="${h(r.id || '')}" data-task="${h(r.task_id)}">
       <span class="day-task">#${h(r.task_id)} <span class="clip">${h(name)}</span></span>
       ${done ? `<span class="hours-num">${hourText(r.hours)}h</span><span class="clip">${h(r.work)}</span><span class="week-state">${weekStatusText[r.status] || r.status}</span>`
-        : `<input type="number" name="hours" min="1" max="24" step="1" value="${hourText(r.hours)}" aria-label="小时" required>
+        : `<input type="number" name="hours" min="${finish ? 0 : 1}" max="24" step="1" value="${hourText(r.hours)}" aria-label="小时" required>
            <input type="text" name="work" maxlength="600" value="${h(r.work)}" aria-label="工作内容" placeholder="做了什么" required>
-           ${mini('day-remove', '移除', 'trash', data(r.id))}`}
+           ${finish ? '<span class="week-state">完成 · 剩余 0h</span>' : remainingInput(r)}
+           ${mini('day-remove', '移除', 'trash', data(r.id))}
+           ${finish ? `<div class="aw-finish-row">
+             <label>实际完成时间 <input type="datetime-local" name="finished_at" value="${h(r.finished_at.replace(' ','T'))}"></label>
+             <label>AI 辅助比例 <select name="ai"><option value="70" ${r.ai == 70 ? 'selected' : ''}>70%</option><option value="80" ${r.ai == 80 ? 'selected' : ''}>80%</option></select></label>
+             <span>交付物 ${h(r.review_url)}</span></div>` : ''}`}
     </div>`;
   };
   const addRow = `<div class="day-row add"><select name="task_id" aria-label="任务"><option value="">选择任务…</option>
-      ${s.tasks.filter(t => t.active).map(t => `<option value="${h(t.id)}" ${locked.has(t.id) ? 'disabled' : ''}>#${h(t.id)} ${h(t.name)}${locked.has(t.id) ? '（更晚日期已写入，不能补录）' : ''}</option>`).join('')}</select>
+      ${s.tasks.filter(t => t.active && !isFinished(t)).map(t => `<option value="${h(t.id)}" ${locked.has(t.id) ? 'disabled' : ''}>#${h(t.id)} ${h(t.name)}${locked.has(t.id) ? '（更晚日期已写入，不能补录）' : ''}</option>`).join('')}</select>
       <input type="number" name="hours" min="1" max="24" step="1" placeholder="小时" aria-label="小时">
       <input type="text" name="work" maxlength="600" placeholder="做了什么" aria-label="工作内容">
-      ${mini('day-add', '添加', 'plus')}</div>`;
+      ${remainingInput()}${mini('day-add', '添加', 'plus')}</div>`;
   const stats = s.weeks.map(w => `<tr class="${w.start === s.start ? 'current' : ''}"><td>${h(w.label || w.start)}</td>
-      <td class="numeric">${hourText(w.total)}</td><td class="numeric">${hourText(w.written)}</td><td class="numeric">${hourText(w.draft)}</td></tr>`).join('');
+      <td class="numeric">${hourText(w.hours)}</td><td class="numeric">${hourText(w.logged_hours)}</td><td class="numeric">${hourText(w.draft_hours)}</td></tr>`).join('');
   host.innerHTML = `<div class="day-head"><label class="date-control">工作日期 <input type="date" id="day-date" value="${h(s.date)}" max="${h(today)}"></label>
-      <div class="day-metrics"><span>已写入 <strong>${logSum}</strong>h</span><span>草稿 <strong>${sum(draftRows)}</strong>h</span><span>合计 <strong>${hourText(total)}</strong>h</span>
+      <div class="day-metrics"><span>已写入 <strong>${hourText(writtenHours)}</strong>h</span><span>草稿 <strong>${hourText(draftHours)}</strong>h</span><span>合计 <strong>${hourText(total)}</strong>h</span>
         ${s.supplement ? `<span class="hint">还可补充到 ${s.supplement.ceiling}h</span>` : ''}</div></div>
     ${blockers.length ? `<p class="message warning">${blockers.map(h).join('；')}</p>` : ''}
     <div class="day-tabs"><button type="button" class="${dayTab === 'draft' ? 'current' : ''}" data-action="day-tab" data-id="draft">工时草稿</button>
@@ -2730,23 +2878,50 @@ function renderDay() {
       <button type="button" class="${dayTab === 'stats' ? 'current' : ''}" data-action="day-tab" data-id="stats">每周统计</button>
       ${dayTab === 'draft' ? `<span class="day-batch">
         ${supplementRoom(s) > 0 ? `<button type="button" class="quiet" data-action="day-supplement-open" data-tip="从尚未记工时的任务里补几小时">${icon('plus')}补充工时</button>` : ''}
-        <button type="button" class="quiet" data-action="day-generate" id="day-batch-generate" ${s.generation_blockers?.length ? 'disabled' : ''} data-tip="按当天 Git 提交一键生成全部草稿">${icon('sync')}生成任务</button>
-        <button type="button" class="primary" data-action="day-submit-all" id="day-batch-submit" ${!draftRows.length || pending.length ? 'disabled' : ''} data-tip="把当天全部草稿一次写入禅道">${icon('check')}全部完成</button>
+        <button type="button" class="quiet" data-action="day-generate" id="day-batch-generate" ${s.generation_blockers?.length ? 'disabled' : ''} data-tip="按当天 Git 提交一键生成全部草稿">${icon('sync')}生成草稿</button>
+        <button type="button" class="primary" data-action="day-submit" id="day-batch-submit" ${!draftRows.length || pending.length ? 'disabled' : ''} data-tip="把当天全部草稿一次写入禅道">${icon('check')}${draftRows.some(r => r.mode === 'finish') ? '确认写入并完成任务' : '确认写入禅道'}</button>
       </span>` : ''}</div>
     ${dayTab === 'suggest' ? daySuggestHTML(s) : ''}
     <div ${dayTab === 'draft' ? '' : 'hidden'} id="day-draft-panel">
       ${s.logs.length ? `<details class="day-logged"><summary>禅道已记录 ${s.logs.length} 条 · ${logSum}h</summary>
         ${s.logs.map(l => `<div class="day-row written"><span class="hours-num">${hourText(l.hours)}h</span><span class="clip">${h(l.work)}</span></div>`).join('')}</details>` : ''}
+      ${pending.length ? button('day-recheck', '核对写入结果','sync','quiet') : ''}
+      <p class="hint">按任务填写本次耗时、工作内容和预计剩余（小时）。预计剩余留空时自动扣减。保存草稿不会写入禅道。</p>
       ${written.map(rowHTML).join('')}${pending.map(rowHTML).join('')}${draftRows.map(rowHTML).join('')}
       ${addRow}
+      ${finishList ? `<details class="aw-day-finish"><summary>完成任务</summary>${finishList}</details>` : ''}
       ${!s.tasks.some(t => t.active) ? '<p class="empty-line">本周还没有可记工时的任务。请在「我的任务」里同步禅道任务（只有绑定了禅道的任务才能记录工时）。</p>' : ''}
     </div>
     <div ${dayTab === 'stats' ? '' : 'hidden'} id="day-stats-panel">
       <table class="day-stats"><thead><tr><th>周</th><th class="numeric">合计</th><th class="numeric">已写入</th><th class="numeric">草稿</th></tr></thead><tbody>${stats}</tbody></table>
     </div>`;
-  $('#day-batch-submit') && ($('#day-batch-submit').disabled = !draftRows.length || pending.length > 0);
-  $('#day-save') && ($('#day-save').disabled = !draftRows.length && !$('[name=task_id]', host)?.value);
-  $('#day-date')?.addEventListener('change', e => { if (e.target.value) openDay(e.target.value); });
+  modalDirty = false;
+  const pick = $('.day-row.add select[name=task_id]', host);
+  if (taskId) {
+    const target = $$('.day-row.sending,.day-row.draft', host).find(row => row.dataset.task === String(taskId));
+    const option = Array.from(pick?.options || []).find(o => o.value === String(taskId));
+    if (target) {
+      target.tabIndex = -1;
+      target.classList.add('hours-target');
+      ($('[name=hours]', target) || target).focus();
+      target.scrollIntoView({block:'center'});
+    } else if (pick && option && !option.disabled) {
+      pick.value = String(taskId);
+      $('.day-row.add [name=hours]', host)?.focus();
+    } else notice('该任务在此日期不可填报，请核对任务状态和已写入的日期。', true);
+  }
+  wireSearchSelects(host);
+  window.AIW?.mount?.(host);
+  updateDayControls();
+  $('#day-date')?.addEventListener('change', e => {
+    const next = e.target.value;
+    if (!next || next === s.date || next > today || (modalDirty && !confirm('切换日期将放弃未保存的修改，确定切换？'))) {
+      e.target.value = s.date;
+      e.target._flatpickr?.setDate(s.date, false);
+      return;
+    }
+    void openDay(next);
+  });
   if (dayTab === 'suggest' && !daySuggestLoading && daySuggestDate !== s.date) void daySuggest();
 }
 /* ---- AI 建议（7.0）：读取当天研发记录 → 建议行；每条可改小时 / 内容后加入草稿。没有记录的任务不出现。 ---- */
@@ -2779,13 +2954,16 @@ function daySuggestHTML(s) {
 async function daySuggest() {
   if (!dayState) return;
   daySuggestLoading = true;
+  const snapshot = dayState;
   if ($('#day-suggest-body')) $('#day-suggest-body').innerHTML = '<p class="hint">正在按当天研发记录整理工时建议…</p>';
   try {
     const result = await post('dev-suggest', {date: dayState.date});
+    if (snapshot !== dayState) return;
     daySuggestions = result.suggestions || [];
     daySuggestDate = dayState.date;
   } catch (error) {
-    daySuggestions = []; daySuggestDate = '';
+    if (snapshot !== dayState) return;
+    daySuggestions = []; daySuggestDate = snapshot.date;
     notice(error.message, true);
   } finally {
     daySuggestLoading = false;
@@ -2797,23 +2975,15 @@ async function daySuggestAccept(id) {
   const row = host ? $(`.day-row[data-task="${CSS.escape(String(id))}"]`, host) : null;
   const hours = row ? Number($('[name=hours]', row)?.value || 0) : 0;
   const work = row ? $('[name=work]', row)?.value : '';
-  if (!(hours >= 1)) throw new Error('工时需为 1–12 的整数小时。');
+  if (!Number.isInteger(hours) || hours < 1 || hours > 12) throw new Error('工时需为 1–12 的整数小时。');
   if (!work?.trim()) throw new Error('请填写工作内容。');
   await post('dev-accept', {date: dayState.date, task_id: id, rows: daySuggestions, work: work.trim(), hours});
   dayState = await loadDay(dayState.date);
   daySuggestions = daySuggestions.filter(r => r.task_id !== id);
+  dayTab = 'draft';
   renderDay();
-  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  await refreshHours(dayState,id);
   notice('已加入草稿，确认后才会写入禅道。');
-}
-/*「全部完成」: write every draft row of the day to ZenTao in one go (same server path as the
-   footer「确认写入禅道」, so locked-day / ceiling / version checks are unchanged). */
-async function daySubmitAll() {
-  const rows = (dayState?.draft?.rows || []).filter(r => r.status === 'draft');
-  if (!rows.length) throw new Error('没有可写入的草稿。');
-  const tasks = new Set(rows.map(r => r.task_id));
-  if (!confirm(`全部完成：把 ${dayState.date} 的 ${rows.length} 条草稿（${tasks.size} 个任务）一次写入禅道？\n\n写入后不可修改。`)) return;
-  await daySubmit();
 }
 /* ---- 补充工时（用户自选小时数；范围 1 … min(上限 − 当前合计, 任务可用容量)，与独立工时页同一套后端规则） ---- */
 function supplementRoom(s = dayState) {
@@ -2839,43 +3009,66 @@ function daySupplementDialog() {
     </div>`,
     button('close', '取消', '', 'quiet') + button('day-supplement-save', '补充', 'check', 'primary'), 'day-supplement');
 }
-function collectDayRows() {
-  const host = $('#day-body');
-  if (!host || !dayState) return null;
-  const rows = $$('.day-row', host).map(row => {
-    const id = row.dataset.rowId || undefined;
-    const task_id = row.dataset.task || $('[name=task_id]', row)?.value;
-    const hours = $('[name=hours]', row)?.value, work = $('[name=work]', row)?.value;
-    return {id, task_id, hours, work};
-  }).filter(r => r.task_id && (r.hours || r.work));
+function validateHours(rows) {
   for (const r of rows) {
-    if (!r.work?.trim()) throw new Error('请填写每条工时的工作内容。');
-    if (!(Number(r.hours) >= 1)) throw new Error('工时需为 1–24 的整数小时。');
+    if (!r.task_id) throw Error('请选择任务。');
+    const minimum = r.mode === 'finish' ? 0 : 1;
+    if (!r.work?.trim() && minimum) throw Error('请填写每条工时的工作内容。');
+    const hours = Number(r.hours);
+    if (r.hours === '' || !Number.isInteger(hours) || hours < minimum || hours > 24)
+      throw Error(`本次耗时需为 ${minimum}–24 的整数小时。`);
+    const remaining = Number(r.remaining || 0);
+    if (!Number.isInteger(remaining) || remaining < 0 || remaining > 99999)
+      throw Error('预计剩余需为非负整数，或留空自动计算。');
   }
+}
+function collectDayRows() {
+  const host = $('#day-draft-panel');
+  const rows = $$('.day-row.draft, .day-row.add', host).map(row => {
+    const id = row.dataset.rowId || undefined;
+    const previous = dayState.draft.rows.find(r => r.id === id);
+    const task_id = row.dataset.task || $('[name=task_id]', row)?.value;
+    const hours = $('[name=hours]', row).value, work = $('[name=work]', row).value;
+    const remaining = $('[name=remaining]', row)?.value ?? '';
+    if (!id && row.classList.contains('add') && !hours && !work && !remaining) return null;
+    const result = {...previous, id, task_id, hours, work, remaining};
+    if (previous?.mode === 'finish') {
+      result.finished_at = $('[name=finished_at]', row).value;
+      result.ai = $('[name=ai]', row).value;
+    }
+    return result;
+  }).filter(Boolean);
+  validateHours(rows);
   return rows;
 }
 async function daySave() {
+  if (dayTab !== 'draft' || !modalDirty) return;
   const rows = collectDayRows();
-  if (!rows) return;
-  dayState = await request('/api/work-tasks/save', {date: dayState.date, version: dayState.draft.version, rows});
+  dayState = await request('/api/work-tasks/save', {
+    date:dayState.date, version:dayState.draft.version, note:dayState.draft.note, rows});
   renderDay();
-  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  await refreshHours(dayState);
   notice('草稿已保存。核对后可写入禅道。');
 }
-async function daySubmit() {
-  if (!confirm(`确认把 ${dayState.date} 的草稿写入禅道？写入后不可修改。`)) return;
-  dayState = await request('/api/work-tasks/submit', {date: dayState.date, version: dayState.draft.version, confirmed: true});
+async function daySubmit(recheck = false) {
+  dayDiscardSafe();
+  const rows = dayState.draft.rows.filter(r => r.status === 'draft');
+  if (!recheck && (!rows.length || !confirm('确认写入禅道？' + dayState.date + ' · ' + AIWWorkHours.summary(rows)))) return;
+  dayState = await request('/api/work-tasks/' + (recheck ? 'recheck' : 'submit'),
+    {date:dayState.date, version:dayState.draft.version, confirmed:!recheck});
   renderDay();
-  const fresh = await load(); state.tasks = fresh.tasks; refreshList();
+  await refreshHours(dayState);
   const warning = (dayState.warnings || []).join('\n');
-  notice(warning || '已写入禅道。', !!warning);
+  notice(warning || (recheck ? '已核对禅道日志。' : '已写入禅道。'), !!warning);
 }
 async function dayGenerate() {
+  dayDiscardSafe();
   const b = $('#day-batch-generate');
   if (b) { b.disabled = true; b.classList.add('is-loading'); }
   try {
     dayState = await request('/api/work-tasks/generate', {date: dayState.date, version: dayState.draft.version});
     renderDay();
+    await refreshHours(dayState);
     const warning = (dayState.warnings || []).join('\n');
     notice(warning || `已生成 ${dayState.generated ?? 0} 条草稿，请核对。`, !!warning && !dayState.generated);
   } catch (error) { notice(error.message, true); }
@@ -4364,12 +4557,36 @@ function autoSyncAfterLogin() {
   })();
   return autoSyncJob;
 }
-/* ``sync-all`` 落盘后：重读本机快照并推给各 Vue 页面（它们各自持有快照，再按需重读 pipeline / Bug）。 */
-async function afterSyncAll() {
+/* 手动同步同时更新个人任务、归属、Bug、团队目录和需求，写入仍由各表单单独确认。 */
+async function syncInbox() {
+  const active = inboxMount;
+  if (!active || previewIsOn()) return;
+  if (autoSyncJob) await autoSyncJob;
+  if (active !== inboxMount) return;
+  if (syncing) throw Error('正在同步，请稍后再试。');
+  syncing = true;
+  document.dispatchEvent(new CustomEvent('aiw:syncing', {detail:{syncing}}));
+  try {
+    const result = await post('sync-all', {background:false});
+    await afterSyncAll(false);
+    if (active !== inboxMount) return;
+    if (requirementMount) await requirementMount.syncNow();
+    else await post('requirements-sync');
+    active.synced();
+    if (!result.ok || result.warnings?.length) notice('部分数据未更新，请检查同步记录。', true);
+  } finally {
+    syncing = false;
+    document.dispatchEvent(new CustomEvent('aiw:syncing', {detail:{syncing}}));
+  }
+}
+async function afterSyncAll(refreshRequirements=true) {
   state = await load();
   board = overview = null;
   syncShellSnapshot();
-  void requirementMount?.refreshBindings();
+  if (refreshRequirements) {
+    void requirementMount?.refreshBindings();
+    void inboxMount?.refresh();
+  }
   if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
   if (tasksMount) tasksMount.update(tasksSeed());
   if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }
@@ -4398,11 +4615,12 @@ async function taskAction(action,id,b) {
       const block = $(`.week-day-block[data-day="${day}"]`);
       if (!block) break;
       const add = $('.week-add-day', block);
+      if (!add) throw Error('该日不能添加工时。');
       const row = document.createElement('div');
       row.className = 'week-row editable draft';
       row.innerHTML = `<input type="number" name="hours" min="1" max="24" step="1" value="1" aria-label="小时" required>
         <input type="text" name="work" maxlength="600" aria-label="工作内容" placeholder="做了什么" required>
-        <span class="week-state">草稿</span>${mini('week-remove','移除','trash')}`;
+        ${remainingInput()}${mini('week-remove','移除','trash')}`;
       add?.before(row);
       $('[name=hours]', row).focus();
       updateWeekControls();
@@ -4414,7 +4632,7 @@ async function taskAction(action,id,b) {
       break;
     case 'week-save': await weekSave(); break;
     case 'week-submit':
-      if (confirm('把本任务的工时草稿写入禅道？写入后会逐条核对。')) await weekSubmit();
+      await weekSubmit();
       break;
     case 'finish': await finishFromTask(b); break;
     case 'develop': await developFromTask(b); break;
@@ -4719,6 +4937,13 @@ async function dispatch(b) {
       await navigate('tasks');
       break;
     }
+    case 'inbox-messages':
+      if (!previewIsOn() && leave()) {
+        if (page !== 'home') await navigate('home');
+        inboxMount?.showMessages();
+        $('#content').scrollTop = 0;
+      }
+      break;
     case 'dashboard-task': if (leave()) await navigate('tasks', id); break;
     case 'dashboard-bug': if (leave()) { await navigate('bugs'); bugsMount?.openDetail(id); } break;
     case 'dashboard-chat': if (leave()) await navigate('sessions', id); break;
@@ -4874,15 +5099,22 @@ async function dispatch(b) {
       board = overview = null;
       await navigate(isAdmin() ? 'overview' : 'home');
       break;
-    case 'day-open': await openDay(id || state.today); break;
-    case 'day-tab': dayTab = id; renderDay(); break;
+    case 'day-open': await openDay(id || state.today,b.dataset.task); break;
+    case 'day-tab': dayDiscardSafe(); dayTab = id; renderDay(); break;
     case 'day-generate': await dayGenerate(); break;
     case 'day-suggest': await daySuggest(); break;
     case 'day-suggest-accept': await daySuggestAccept(id); break;
     case 'day-save': try { await daySave(); } catch (error) { notice(error.message, true); } break;
     case 'day-submit': try { await daySubmit(); } catch (error) { notice(error.message, true); } break;
-    case 'day-submit-all': try { await daySubmitAll(); } catch (error) { notice(error.message, true); } break;
-    case 'day-supplement-open': try { daySupplementDialog(); } catch (error) { notice(error.message, true); } break;
+    case 'day-recheck': await daySubmit(true); break;
+    case 'day-finish': {
+      dayDiscardSafe();
+      const previous = dayState;
+      await openFinishById(id, previous.date);
+      if (previous !== dayState && $('#day-body')) renderDay();
+      break;
+    }
+    case 'day-supplement-open': try { dayDiscardSafe(); daySupplementDialog(); } catch (error) { notice(error.message, true); } break;
     case 'day-supplement-pick': {
       const input = $('[name=hours]', $('#dialog-body'));
       if (input) input.value = id;
@@ -4896,16 +5128,17 @@ async function dispatch(b) {
       if (!Number.isInteger(hours) || hours < 1 || hours > max) throw new Error(`请填写 1–${max} 之间的整数小时。`);
       dayState = await request('/api/work-tasks/supplement', {date: dayState.date, version: dayState.draft.version, hours});
       closeModal(true);
-      renderDay();
+      await refreshHours(dayState);
+      await openDay(dayState.date);
       notice(`已补充 ${hours} 小时，请核对草稿。`);
       break;
     }
     case 'day-remove': {
       // A saved row is removed by sending the remaining rows back; an unsaved one just vanishes.
       const row = b.closest('.day-row');
-      const saved = !!row?.dataset.rowId;
       row?.remove();
-      if (saved) { try { await daySave(); } catch (error) { notice(error.message, true); } }
+      modalDirty = true;
+      updateDayControls();
       break;
     }
     case 'day-add': {
@@ -4916,11 +5149,15 @@ async function dispatch(b) {
         <span class="day-task">#${h(task_id)} <span class="clip">${h(dayState.tasks.find(t => t.id === task_id)?.name || '')}</span></span>
         <input type="number" name="hours" min="1" max="24" step="1" value="${h($('[name=hours]', row)?.value || '')}" aria-label="小时" required>
         <input type="text" name="work" maxlength="600" value="${h($('[name=work]', row)?.value || '')}" aria-label="工作内容" placeholder="做了什么" required>
-        ${mini('day-remove', '移除', 'trash')}</div>`;
+        ${remainingInput({remaining:$('[name=remaining]',row).value})}${mini('day-remove', '移除', 'trash')}</div>`;
       row.insertAdjacentHTML('beforebegin', copy);
       $('[name=task_id]', row).value = ''; $('[name=hours]', row).value = ''; $('[name=work]', row).value = '';
       // No full re-render here: that would drop the row just inserted before it is saved.
-      $('#day-save').disabled = false;
+      $('[name=remaining]',row).value = '';
+      const search = $('.ss-input',row);
+      if (search) search.value = '';
+      modalDirty = true;
+      updateDayControls();
       break;
     }
     case 'admin-product': {
@@ -5173,6 +5410,8 @@ async function guarded(fn, b) {
     if (form) form.inert=false;
     if (b) { b.disabled=disabled; b.classList.remove('is-loading'); b.removeAttribute('aria-busy'); }
     busy=false;
+    if ($('#week-save')) updateWeekControls();
+    if ($('#day-body')) updateDayControls();
   }
 }
 async function upload(files) {
@@ -5224,6 +5463,10 @@ document.addEventListener('click',event=>{
   if (menu) { if (menu.tagName === 'SL-DROPDOWN') menu.hide(); else menu.open = false; }
   if (action==='sync' || action==='sync-links') {
     if (!state.connections.zentao_ready) return guarded(connectFirst,b);
+    if (action==='sync' && inboxMount) return guarded(async () => {
+      await syncInbox();
+      await inboxMount?.refresh();
+    }, b);
     const explicit=action==='sync-links';
     if (explicit) {
       b.disabled=true;
@@ -5306,7 +5549,11 @@ document.addEventListener('input',event=>{
   if (el.id==='files') return;
   // Typing into a searchable select is only a search; the form is dirty once a value is chosen.
   if (el.classList.contains('ss-input')) return;
-  if (el.closest('#dialog-body')) modalDirty=true;
+  if (el.closest('.week-row.editable')) updateWeekControls();
+  if (el.closest('#dialog-body') && el.id !== 'day-date' && !el.closest('#day-suggest-body')) {
+    modalDirty=true;
+    if (el.closest('#day-body')) updateDayControls();
+  }
   if (el.closest('#task-form, #settings, #workspace-form')) markDirty();
   // Typing on the first-run page clears that field's error; nothing else is touched.
   if (el.closest('#setup-form')) {
@@ -5402,7 +5649,7 @@ modal.addEventListener('cancel',e=>{
   if (!busy) closeModal();
 });
 window.addEventListener('beforeunload',e=>{
-  if (dirty || modalDirty) {
+  if (dirty || modalDirty || weekDirtyDays().length) {
     e.preventDefault();
     e.returnValue='';
   }

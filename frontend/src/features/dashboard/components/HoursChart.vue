@@ -38,7 +38,7 @@ const empty = computed(() => !props.trend.values.some(Boolean))
       </span>
     </div>
     <div v-if="empty" class="chart-empty"><strong>这一周还没有工时记录</strong><span>填写每日工时后，这里会显示每天投入的小时数。</span>
-      <a class="nav" href="/daily/tasks?from=workspace">去填写工时</a></div>
+      <button type="button" class="nav" data-action="day-open">去填写工时</button></div>
     <svg v-else class="chart" :viewBox="`0 0 ${W} ${H}`" role="img" aria-label="本周工时柱状图">
       <defs><linearGradient id="aiw-bar-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--accent)"/><stop offset="1" stop-color="color-mix(in srgb, var(--accent) 62%, var(--surface))"/></linearGradient></defs>
       <g v-for="t in geometry.ticks" :key="t.label">
