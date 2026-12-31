@@ -1,5 +1,5 @@
 """Editable, local starting points for each role. Never infer that an action was completed."""
-from ai_work_tasks.domain.requirements import LABELS, STAGE_TASKS
+from ai_work_tasks.domain.requirements import LABELS, STAGE_TASKS, latest_transfer
 
 
 def _short(text, limit=220):
@@ -25,8 +25,7 @@ def steps(item, *, catalog=False):
     failed = [c for c in cases if c['status'] == 'fail']
     bugs = [b for b in item['bugs'] if b['status'] != 'closed']
     active = [b for b in bugs if b['status'] == 'active']
-    event = next((e for e in req.get('logs', []) if e.get('to') == stage and
-                  (e.get('from') != stage or e.get('brief') or e.get('role') == 'product' and stage == 'dev')), {})
+    event = latest_transfer(req) or {}
     header = [f"{LABELS[stage]} · {_short(req.get('title'))}",
               '验收条件　' + (_short(doc.get('acceptance')) or '待补充')]
     if event.get('brief'):

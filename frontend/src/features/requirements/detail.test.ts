@@ -8,7 +8,7 @@ import { requirementContext } from './context'
 import { useRequirementStore, type RequirementSeed } from './store'
 
 let app: ReturnType<typeof createApp>
-afterEach(() => { app?.unmount(); document.body.replaceChildren() })
+afterEach(() => { app?.unmount(); document.body.replaceChildren(); vi.restoreAllMocks() })
 const roleTabs = { ui: 'UI 设计', dev: '研发任务', qa: '测试验收', product: '需求详情' }
 const requirement = { id: 'R', title: '权限校验', updated_at: 't1' }
 const empty = { tasks: [], cases: [], bugs: [] }
@@ -52,6 +52,102 @@ async function mount(role: RequirementSeed['role'], data: Record<string, unknown
   }
   return { transport, root, button, click, input, store, snapshot }
 }
+
+describe('团队交接回执', () => {
+  const sync = { enabled: true, online: true }
+  const receipt = { status: 'pending', mine: 'pending', accepted: 0, total: 2, sender: '设计甲',
+    sent_at: '2026-12-29T11:10:00', origin: 'ui', role: 'dev', accepted_at: '' }
+  const shared = { team_revision: 's1', receipt }
+
+  it('仅经本人确认后接手和撤销，使用当前版本，不触发流转且保留助手输入', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const { root, click, transport, snapshot, store, input } = await mount('dev', { sync }, shared)
+    expect(root.textContent).toContain('设计甲（UI 设计）')
+    expect(root.textContent).toContain('2026-12-29 11:10:00')
+    await click('确认接手')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('不写入禅道'))
+    expect(transport).toHaveBeenCalledTimes(1)
+    transport.mockResolvedValueOnce(guide)
+    await click('打开研发流程助手')
+    await input('.assist-body textarea', '待确认的草稿')
+    confirm.mockReturnValue(true)
+    const accepted = { ...receipt, status: 'partial', mine: 'accepted', accepted: 1, accepted_at: '2026-12-29T11:20:00' }
+    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, updated_at: 't2', receipt: accepted } })
+    const first = store.setReceipt(true)
+    expect(await store.setReceipt(true)).toBe(false)
+    expect(await first).toBe(true)
+    expect(transport).toHaveBeenLastCalledWith('requirements-receipt',
+      { id: 'R', expected_updated_at: 't1', accepted: true, confirm: true, role: 'dev' })
+    expect(root.textContent).toContain('1 / 2 人已接手')
+    expect(root.textContent).toContain('我已接手 2026-12-29 11:20:00')
+    expect(store.assistDrafts.get('R')?.revision).toBe('t2')
+    expect(root.querySelector<HTMLTextAreaElement>('.assist-body textarea')?.value).toBe('待确认的草稿')
+    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, updated_at: 't3' } })
+    await click('撤销接手')
+    expect(transport).toHaveBeenLastCalledWith('requirements-receipt',
+      { id: 'R', expected_updated_at: 't2', accepted: false, confirm: true, role: 'dev' })
+    expect(transport).toHaveBeenCalledTimes(4)
+    expect(root.textContent).toContain('待我接手')
+  })
+
+  it('版本冲突后仅按需刷新团队状态，不重复确认、不丢提测说明', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const { root, click, input, store, transport, snapshot } = await mount('dev', { sync }, shared)
+    await input('.handoff-note textarea', '回归权限校验')
+    transport.mockRejectedValueOnce(new Error('版本冲突'))
+    await click('确认接手')
+    expect(store.notice?.text).toBe('版本冲突')
+    confirm.mockReturnValueOnce(false)
+    await click('刷新回执')
+    expect(transport).toHaveBeenCalledTimes(2)
+    transport.mockResolvedValueOnce({ ...snapshot, requirements: [{ ...snapshot.requirement, updated_at: 't2',
+      receipt: { ...receipt, accepted: 1, status: 'partial' } }] })
+    await click('刷新回执')
+    expect(transport).toHaveBeenCalledTimes(3)
+    expect(transport).toHaveBeenLastCalledWith('requirements-team-refresh', expect.anything())
+    expect(root.textContent).toContain('部分接手')
+    expect(root.querySelector<HTMLTextAreaElement>('.handoff-note textarea')?.value).toBe('回归权限校验')
+  })
+
+  it('离线只读，刷新后恢复操作，旧数据和非接手人无写入口', async () => {
+    const { root, click, button, store, transport, snapshot } = await mount('dev', { sync: { ...sync, online: false } }, shared)
+    expect(button('确认接手').disabled).toBe(true)
+    expect(await store.setReceipt(true)).toBe(false)
+    transport.mockResolvedValueOnce({ ...snapshot, sync, requirements: [snapshot.requirement] })
+    await click('刷新回执')
+    expect(button('确认接手').disabled).toBe(false)
+    for (const fields of [{ receipt: { ...receipt, mine: '' } }, { receipt: { ...receipt, role: 'qa' } },
+      { receipt: null }, { receipt: undefined }, { team_revision: '' }, { archived: true }]) {
+      transport.mockResolvedValueOnce({ ...snapshot, sync, requirements: [{ ...snapshot.requirement, ...fields }] })
+      await store.syncAction('team-refresh')
+      expect(root.textContent).not.toContain('确认接手')
+      expect(await store.setReceipt(true)).toBe(false)
+    }
+    expect(transport.mock.calls.some(([action]) => action === 'requirements-receipt')).toBe(false)
+  })
+
+  it('产品接手或撤销后仍显示上游真实退回理由和说明', async () => {
+    const logs = [
+      ...['确认接手本轮交接', '撤销本轮接手'].map(note => ({ from: 'handoff', to: 'handoff', role: 'product', note })),
+      { from: 'ui', to: 'handoff', role: 'ui', time: receipt.sent_at, actor: receipt.sender,
+        note: '请补充空状态', brief: '按新增权限分情况' }
+    ]
+    const { root } = await mount('product', { sync }, { ...shared, handoff: {}, stage: 'handoff', logs, rejected: true,
+      receipt: { ...receipt, role: 'product' } })
+    expect(root.querySelector('.handoff-overview .warning')?.textContent).toContain('请补充空状态')
+    expect(root.querySelector('.assist-incoming')?.textContent).toContain('按新增权限分情况')
+  })
+
+  it('研发阶段内退回后按交接时间定位原因，不把后续编辑当成交接', async () => {
+    const logs = [
+      { role: 'product', actor: '产品甲', from: 'dev', to: 'dev', time: 't2', note: '需求内容更新为 v2' },
+      { role: 'product', actor: '产品甲', from: 'dev', to: 'dev', time: 't1', note: '请修复提交校验' }
+    ]
+    const { root } = await mount('dev', { sync }, { ...shared, handoff: {}, logs, rejected: true,
+      receipt: { ...receipt, origin: 'dev', sender: '产品甲', sent_at: 't1' } })
+    expect(root.querySelector('.handoff-overview .warning')?.textContent).toContain('请修复提交校验')
+  })
+})
 
 describe('本机需求详情', () => {
   it('按选择顺序组合技能，手动接续结果，只有确认的说明跟随阶段流转', async () => {

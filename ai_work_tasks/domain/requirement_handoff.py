@@ -1,4 +1,5 @@
 """Stage handoffs and read-only cross-role summaries for one requirement."""
+from ai_work_tasks.domain import requirement_receipts
 from ai_work_tasks.domain.requirements import Rejected, STAGE_TASKS
 
 
@@ -93,5 +94,7 @@ def project_response(result, role, actor):
         for row in result[key]:
             groups.setdefault(row['req_id'], dict(tasks=[], bugs=[]))[key].append(row)
     for req in result.get('requirements', [result.get('requirement')]):
-        req['handoff'] = summarize(req, groups.get(req['id'], dict(tasks=[], bugs=[])), role, actor)
+        children = groups.get(req['id'], dict(tasks=[], bugs=[]))
+        req['handoff'] = summarize(req, children, role, actor)
+        req['receipt'] = requirement_receipts.personal(req, children['tasks'], role, actor)
     return result

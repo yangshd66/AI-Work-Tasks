@@ -263,6 +263,21 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     if (saved) notice.value = { text: archived ? '需求已归档。' : '需求已恢复。' }
     return !!saved
   }
+  async function setReceipt(accepted: boolean) {
+    const req = requirement.value
+    if (!runtime || busy.value || loading.value || !sync.value.enabled || !sync.value.online ||
+        detail.value?.kind !== 'requirement' || !req?.teamRevision || req.archived ||
+        req.receipt?.role !== role.value || req.receipt.mine !== (accepted ? 'pending' : 'accepted')) return false
+    const action = accepted ? '确认接手' : '撤销接手'
+    if (!window.confirm(action + '「' + (req.title || req.code) + '」的本轮交接？\n仅更新团队目录中的回执，不推进需求，也不写入禅道。')) return false
+    const saved = await write('receipt', req, { role: role.value, accepted, confirm: true })
+    if (!saved) return false
+    // A receipt does not change the assistant's inputs. Keep an up-to-date draft usable.
+    const session = assistDrafts.value.get(req.id)
+    if (session?.revision === req.updatedAt) session.revision = saved.updatedAt
+    notice.value = { text: '已' + action + '。' }
+    return true
+  }
   async function act(opt: TransitionOption, note = '', deliverable = '', brief = '') {
     if (!requirement.value) return false
     const saved = await write('transition', requirement.value, { to: opt.to, note, deliverable,
@@ -299,7 +314,7 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     today, requirements, requirement, mine, pool, isMine, buckets, recentLogs, products, productName, projectName,
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
-    archive, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork,
+    archive, setReceipt, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork,
     assistTransport, assistDrafts, consumeAssistant
   }
 })

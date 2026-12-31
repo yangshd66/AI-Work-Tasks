@@ -29,6 +29,68 @@ class Rejected(ValueError):
     """A transition the rules do not allow; the message is shown to the user as-is."""
 
 
+ACCEPT_HANDOFF = '确认接手本轮交接'
+REVOKE_HANDOFF = '撤销本轮接手'
+
+
+def _scope_changed(event):
+    return (event.get('role') == 'product' and event.get('from') == event.get('to')
+            and event.get('note', '').startswith(('需求内容更新为 v', '拆分为 ')))
+
+
+def latest_transfer(req):
+    """A product rejection of work in development can keep the same stage."""
+    for event in req.get('logs', []):
+        if event.get('from') != event.get('to'):
+            return event
+        if (event.get('to') == 'dev' and event.get('role') == 'product' and req.get('rejected')
+                and event.get('note') not in ('归档', '恢复') and not _scope_changed(event)):
+            return event
+    return None
+
+
+def responses(req, sent):
+    stage = req['stage']
+    for event in req.get('logs', []):
+        if event is sent or _scope_changed(event):
+            break
+        if (event.get('from') == event.get('to') == stage and event.get('role') == OWNER[stage]
+                and event.get('note') in (ACCEPT_HANDOFF, REVOKE_HANDOFF)):
+            yield event
+
+
+def prepend_event(req, event):
+    """Long test runs must not evict the current handoff and its latest decisions."""
+    logs = [event] + (req.get('logs') or [])
+    if len(logs) <= MAX_LOGS or not req.get('team_id'):
+        return logs[:MAX_LOGS]
+    sent = latest_transfer(req)
+    if not sent:
+        return logs[:MAX_LOGS]
+    # Keep the transfer, last scope change and newest decision per recipient,
+    # then fill remaining slots with recent activity in its original order.
+    keep = {0}
+    decisions = set()
+    reset = False
+    for index, entry in enumerate(logs):
+        if entry is sent:
+            keep.add(index)
+            break
+        if reset:
+            continue
+        if _scope_changed(entry):
+            keep.add(index)
+            reset = True
+        elif entry.get('note') in (ACCEPT_HANDOFF, REVOKE_HANDOFF) and entry.get('actor') not in decisions:
+            decisions.add(entry.get('actor'))
+            keep.add(index)
+    room = MAX_LOGS - len(keep)
+    if room < 0:
+        raise Rejected('当前交接的接收人数已超过日志容量，请调整分工。')
+    keep.update([i for i in range(len(logs)) if i not in keep][:room])
+    return [logs[i] for i in sorted(keep)]
+
+
 def new_document():
     return {key: '' for key in DOC_SECTIONS}
 
@@ -146,10 +208,10 @@ def edit_after_handoff(requirement, document, *, by, time):
     previous = int(requirement.get('version') or 1)
     revision = {'version': previous, 'time': requirement.get('updated_at') or time, 'by': by,
                 'summary': f'交接后修改（v{previous} → v{version}）', 'doc': dict(doc)}
-    logs = [{'time': time, 'role': 'product', 'actor': by, 'from': stage, 'to': stage,
-             'note': f'需求内容更新为 v{version}，请下游重新确认', 'deliverable': ''}] + list(requirement.get('logs') or [])
+    log = {'time': time, 'role': 'product', 'actor': by, 'from': stage, 'to': stage,
+           'note': f'需求内容更新为 v{version}，请下游重新确认', 'deliverable': ''}
     return dict(requirement, doc=dict(document), version=version, updated_at=time,
-                revisions=[revision] + list(requirement.get('revisions') or []), logs=logs[:MAX_LOGS])
+                revisions=[revision] + list(requirement.get('revisions') or []), logs=prepend_event(requirement, log))
 
 
 def bucket_of(requirement, today):

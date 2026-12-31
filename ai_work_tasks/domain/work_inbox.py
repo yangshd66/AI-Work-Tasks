@@ -4,7 +4,8 @@ from datetime import date, timedelta
 from hashlib import sha256
 import json
 
-from ai_work_tasks.domain.requirements import LABELS, OWNER, STAGE_TASKS, missing_for_submit, transitions_for
+from ai_work_tasks.domain import requirement_receipts
+from ai_work_tasks.domain.requirements import LABELS, OWNER, STAGE_TASKS, latest_transfer, missing_for_submit, transitions_for
 
 
 MESSAGE_LIMIT = 100
@@ -91,8 +92,13 @@ def _events(req, role, actor, tasks):
     # Only surface event metadata, never raw logs, private notes, links or other
     # people's task descriptions. One current event per category avoids history floods.
     logs = req.get('logs', [])
-    transfer = next((e for e in logs if e.get('from') != e.get('to') or
-                     (e.get('role') == 'product' and e.get('to') == 'dev' and req.get('rejected'))), None)
+    transfer = latest_transfer(req)
+    receipt = req.get('receipt') or {}
+    if receipt.get('sender') == actor:
+        last = requirement_receipts.latest_response(req)
+        if last:
+            yield '接手进度', f"本轮已有 {receipt['accepted']}/{receipt['total']} 人接手，查看最新回执。", (
+                last['time'], receipt['sent_at'], receipt['accepted'])
     if transfer and transfer.get('actor') != actor:
         origin, target = transfer.get('from'), transfer.get('to')
         reason = '已退回' if req.get('rejected') else '交接更新'
@@ -165,6 +171,10 @@ def build(snapshot, role, actor, token, personal, health):
         due = min(filter(bool, deadlines), default='')
         updated = req.get('updated_at')
         risk_if_due('requirement', key, title, due)
+        receipt = req.get('receipt') or {}
+        if receipt.get('sender') == actor and receipt['status'] == 'unassigned':
+            add('risk', 'requirement', key, title, '接收人待指定', '本轮交接没有明确负责人，请核对分工。',
+                '查看交接', due=due, time=receipt['sent_at'], priority=1, event='unassigned')
         if OWNER.get(stage) != role or not req['handoff']['can_work']:
             continue
         if req.get('team_id') and not snapshot['sync']['online']:
@@ -173,6 +183,9 @@ def build(snapshot, role, actor, token, personal, health):
             add('risk', 'requirement', key, title, '创建待核对', '核对禅道任务编号后再继续，避免重复创建。', '查看详情', priority=0)
             continue
         kind, reason, detail = _next(req, role, tasks, group['cases'], group['bugs'])
+        if receipt.get('mine') == 'pending':
+            add('confirm', 'requirement', key, title, '待接手', '核对本轮交接说明和本人分工，再确认接手。',
+                '查看交接', due=due, time=receipt['sent_at'], priority=1, event=('receipt', receipt['sent_at']))
         priority = 0 if req.get('rejected') or reason in ('前置阻塞', '回归异常', '待修复') else 2
         if req.get('rejected') and kind != 'risk':
             detail = '先核对退回原因。' + detail

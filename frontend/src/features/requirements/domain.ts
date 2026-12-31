@@ -135,8 +135,25 @@ export interface Handoff {
   submittedAt: string
 }
 
+export interface HandoffReceipt {
+  status: 'pending' | 'partial' | 'accepted' | 'unassigned'
+  role: FlowLog['role']
+  origin: string
+  sender: string
+  sentAt: string
+  total: number
+  accepted: number
+  mine: '' | 'pending' | 'accepted'
+  acceptedAt: string
+}
+
+export const RECEIPT_LABEL: Record<HandoffReceipt['status'], string> = {
+  pending: '待接手', partial: '部分接手', accepted: '全部接手', unassigned: '未指定接手人'
+}
+
 export interface Requirement {
   handoff?: Handoff
+  receipt?: HandoffReceipt
   id: string
   code: string
   title: string

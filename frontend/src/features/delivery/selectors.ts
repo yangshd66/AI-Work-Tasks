@@ -2,8 +2,12 @@ import { REQ_STAGES, STAGE_LABEL } from '../requirements/domain'
 import type { DeliveryBoard, Pair, Requirement } from './api'
 
 export type Filter = 'all' | 'late' | 'soon' | 'returned' | 'open' | 'accept'
-export type Query = { product: string; project: string; keyword: string; stage: string; filter: Filter }
-export const initial = (): Query => ({ product: '', project: '', keyword: '', stage: '', filter: 'all' })
+const receipts = [
+  ['all', '不限'], ['pending', '待接手'], ['accepted', '已接手'], ['unassigned', '未明确负责人']
+] as const
+type ReceiptFilter = typeof receipts[number][0]
+export type Query = { product: string; project: string; keyword: string; stage: string; filter: Filter; receipt: ReceiptFilter }
+export const initial = (): Query => ({ product: '', project: '', keyword: '', stage: '', filter: 'all', receipt: 'all' })
 export const pairKey = (p: Pair) => JSON.stringify([p.product, p.project])
 export const productLabel = (p: Pick<Requirement, 'productName' | 'product'>) =>
   p.productName || (p.product ? '产品 #' + p.product : '未归属产品')
@@ -31,10 +35,28 @@ export function scope(rows: Requirement[], q: Query) {
       && (!q.project || pairKey(r) === q.project)
       && (!q.stage || r.stage === q.stage)
       && (!search || [trace(r), r.title, r.code, r.owner, r.productName, r.projectName,
+        r.receipt?.sender || '', ...(r.receipt?.people.map(p => p.actor) || []),
         ...r.tasks.flatMap(t => [t.title, t.owner, t.remote]), ...r.bugs.map(b => b.title)]
         .some(s => s.toLowerCase().includes(search))))
     .sort((a, b) => Number(b.overdue) - Number(a.overdue) || Number(b.rejected) - Number(a.rejected)
       || (a.due || '9999').localeCompare(b.due || '9999') || b.updated.localeCompare(a.updated))
+}
+
+function receiptGroup(r: Requirement) {
+  return r.receipt?.status === 'partial' ? 'pending' : r.receipt?.status
+}
+export function receiptCounts(rows: Requirement[]) {
+  return receipts.map(([key, label]) => ({
+    key, label, count: key === 'all' ? rows.length : rows.filter(r => receiptGroup(r) === key).length
+  }))
+}
+export function byReceipt(rows: Requirement[], filter: ReceiptFilter) {
+  if (filter === 'all') return rows
+  const items = rows.filter(r => receiptGroup(r) === filter)
+  if (filter !== 'accepted') {
+    items.sort((a,b) => (a.receipt?.sentAt || '9999').localeCompare(b.receipt?.sentAt || '9999'))
+  }
+  return items
 }
 
 export const cards: [Filter, string][] = [

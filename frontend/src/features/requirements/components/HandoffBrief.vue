@@ -6,10 +6,17 @@ import DeliverableLink from './DeliverableLink.vue'
 const props = defineProps<{ req: Requirement; tasks: SplitTask[]; cases: TestCase[]; bugs: BugRecord[] }>()
 const emit = defineEmits<{ (e: 'tab', tab: '需求详情' | 'UI 设计' | '研发任务' | '测试验收'): void }>()
 const h = computed(() => props.req.handoff)
-const upstream = computed(() => props.req.logs.find(l => l.to === props.req.stage &&
-  (l.from !== l.to || l.brief || (l.role === 'product' && l.to === 'dev'))))
+// A receipt or a scope change can be newer than the actual handoff, even on the same stage.
+const stageLogs = computed(() => {
+  const { receipt, logs, stage } = props.req
+  const events = logs.filter(l => l.to === stage &&
+    (l.from !== l.to || (l.note !== '确认接手本轮交接' && l.note !== '撤销本轮接手')))
+  const sent = receipt && events.find(l => l.time === receipt.sentAt && l.from === receipt.origin && l.actor === receipt.sender)
+  return sent ? [sent] : events
+})
+const upstream = computed(() => stageLogs.value.find(l => l.from !== l.to || l.brief || (l.role === 'product' && l.to === 'dev')))
 const returned = computed(() => props.req.rejected
-  ? props.req.logs.find(l => l.to === props.req.stage && l.note && (l.from !== l.to || l.role === 'product')) : null)
+  ? stageLogs.value.find(l => l.note && (l.from !== l.to || l.role === 'product')) : null)
 const passed = computed(() => props.cases.filter(c => c.status === 'pass').length)
 const dev = computed(() => props.tasks.filter(t => ['frontend', 'backend'].includes(t.kind)))
 const deliveries = computed(() => dev.value.flatMap(t => {

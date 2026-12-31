@@ -21,6 +21,17 @@ const board = {
   today:'2026-10-01', updated_at:'2026-10-01T10:11:12', team, projects:[node],
   requirements:[next, req], warnings:[], remote:null
 }
+const receipt = {
+  sender:'交接人甲', sent_at:'2026-09-28T12:05:50', origin:'ui', role:'dev', status:'partial',
+  people:[{ actor:'研发乙', accepted_at:'2026-09-29T10:11:12' }, { actor:'研发丙', accepted_at:'' }]
+}
+const withReceipts = { ...board, requirements:[
+  { ...req, receipt },
+  { ...next, stage:'dev', receipt:{ ...receipt, status:'pending', sent_at:'2026-09-27T10:00:00', people:[{ actor:'研发丁', accepted_at:'' }] } },
+  { ...req, id:'three', title:'已接手的需求', receipt:{ ...receipt, status:'accepted', people:receipt.people.slice(0,1) } },
+  { ...req, id:'four', title:'未指派的需求', receipt:{ ...receipt, status:'unassigned', people:[] } },
+  { ...req, id:'five', receipt:null }, { ...req, id:'six' }
+] }
 
 let app: ReturnType<typeof mountDelivery> | undefined
 afterEach(() => { app?.unmount(); app = undefined; document.body.replaceChildren(); vi.restoreAllMocks() })
@@ -51,6 +62,50 @@ async function setup(payload: unknown = board) {
 }
 
 describe('管理端只读交付看板', () => {
+  it('待接手包含部分接手，优先显示最早交接，可叠加风险与人员筛选', async () => {
+    const { root, click, change, summarize, transport } = await setup(withReceipts)
+    const visible = () => [...root.querySelectorAll('.dv-row')].map(b => b.textContent)
+    expect(visible()).toHaveLength(6)
+    await click('待接手 2')
+    expect(visible()).toEqual([expect.stringContaining('研发丁'), expect.stringContaining('部分接手 1/2')])
+    await click('已延期')
+    expect(visible()).toHaveLength(1)
+    await click('产品甲')
+    const detail = root.querySelector('[aria-label="本轮交接回执"]')!.textContent!
+    expect(detail).toContain('交接人甲（UI 设计） → 研发')
+    expect(detail).toContain('2026-09-28 12:05:50')
+    expect(detail).toMatch(/研发丙\s*待接手\s*研发乙\s*已接手 · 2026-09-29 10:11:12/)
+    await click('交付简报与 AI 汇总')
+    await click('生成 AI 汇总')
+    const facts = summarize.mock.calls[0]![0]
+    expect(JSON.parse(facts)).toMatchObject({ 需求总数:1, 延期需求:1 })
+    expect(facts).not.toMatch(/研发乙|研发丙|交接人甲|2026|receipt|回执/)
+    await click('重置')
+    await change('搜索交付记录','研发丙')
+    expect(visible()).toHaveLength(1)
+    await change('搜索交付记录','交接人甲')
+    expect(visible()).toHaveLength(4)
+    expect(transport.mock.calls).toEqual([['delivery-board', { role:'admin' }], ['delivery-workflow-plan', { role:'admin' }]])
+  })
+
+  it('已接手、未明确负责人分组互斥，刷新到旧数据或离线时不保留无效筛选', async () => {
+    const { root, click, transport } = await setup(withReceipts)
+    await click('已接手 1')
+    expect(root.querySelector('.dv-row')?.textContent).toContain('已接手的需求')
+    await click('未明确负责人 1')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+    await click('产品甲')
+    expect(root.querySelector('.dv-detail')?.textContent).toContain('请联系交接人核对分工')
+    transport.mockResolvedValueOnce(board)
+    await click('刷新看板')
+    expect(root.querySelector('[aria-label="本轮交接"]')).toBeNull()
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(2)
+    transport.mockResolvedValueOnce({ ...withReceipts, team:{ ...team, online:false } })
+    await click('刷新看板')
+    expect(root.textContent).toContain('团队目录离线')
+    expect(root.textContent).not.toMatch(/本轮交接|研发丙/)
+  })
+
   it('跨产品同号项目按风险排序，点击项目对比可收起其他项目并筛选临期需求', async () => {
     const { root, click } = await setup({ ...board, requirements:[{ ...next, due_soon:true }, req] })
     const groups = root.querySelectorAll('.dv-projects button')

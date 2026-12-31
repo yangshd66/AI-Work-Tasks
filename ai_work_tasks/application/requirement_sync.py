@@ -1,6 +1,7 @@
 """Requirements on this device, a mounted team share and a replaceable ZenTao adapter."""
 from ai_work_tasks.application import developer_scope, requirements, requirement_merge as merge, requirement_team, requirement_zentao
 from ai_work_tasks.core import workspace_connections
+from ai_work_tasks.domain import requirement_receipts
 from ai_work_tasks.domain.requirement_handoff import project_response
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 from ai_work_tasks.runtime import atomic, configuration, disk_lock, json_text, now, service_url
@@ -173,17 +174,24 @@ class Collaboration:
             revision = req.get('team_revision', '')
             if share and (revision or not config):
                 raise ValueError('请先连接团队目录，已共享的需求无需重复共享。')
-            apply(data, state, item)
+            changed = apply(data, state, item) is not False
             req = item['requirement']
-            req.pop('remote_seed', None)
-            req['updated_at'] = stamp()
+            if changed:
+                req.pop('remote_seed', None)
+                req['updated_at'] = stamp()
             if not revision and not share:
-                merge.replace(data, item)
-                self.commit(data)
+                if changed:
+                    merge.replace(data, item)
+                    self.commit(data)
                 return item
         # No remote access while holding the local requirements lock.
         peer = requirement_team.Team(config, self.base, self.profiles)
         self.check(bindings=True)
+        if not changed:
+            # A repeated decision is a no-op only if it is still current on the share.
+            if peer.revision(req['id']) != revision:
+                raise FileExistsError('团队需求已变化，请刷新后重试。')
+            return item
         new_revision, bindings = peer.push(item, revision)
         req.pop('sync_scope', None)
         req.update(bindings)
@@ -273,6 +281,31 @@ class Collaboration:
         self.change(body, edit)
         return self.listing('requirements-get', body)
 
+    def receipt(self, body):
+        require_confirm(body)
+        if type(body.get('accepted')) is not bool:
+            raise ValueError('请明确选择确认接手或撤销接手。')
+
+        def edit(data, state, item):
+            req = item['requirement']
+            mutable(req)
+            if (not state.get('online') or not req.get('team_revision')
+                    or req.get('team_id') != (state.get('team') or {}).get('team_id')):
+                raise ValueError('请先连接并刷新当前团队目录，只能对已共享的需求确认接手。')
+            if any(t.get('publish_id') for t in item['tasks']):
+                raise ValueError('有任务的创建结果待核对，请先关联禅道编号。')
+            if self.role == 'dev':
+                try:
+                    visible = self.listing('requirements-get', body)['requirement']
+                except FileNotFoundError as exc:
+                    raise ValueError('该需求不在我的工作范围内。') from exc
+                if not (visible.get('receipt') or {}).get('mine'):
+                    raise ValueError('请核对本人当前的研发分工。')
+            return requirement_receipts.record(item, self.role, self.actor, body['accepted'], stamp())
+
+        self.change(body, edit)
+        return self.listing('requirements-get', body)
+
     def work_link(self, name, body):
         from ai_work_tasks.domain.work_index import positive_id
         tid = positive_id(body.get('task_id'))
@@ -306,6 +339,8 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
+        if name == 'requirements-receipt':
+            return self.receipt(body)
         if name == 'requirements-inbox-advice':
             from ai_work_tasks.application import inbox_advice
             return inbox_advice.action(self, body)

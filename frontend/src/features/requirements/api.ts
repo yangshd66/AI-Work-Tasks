@@ -1,5 +1,6 @@
 import { workspaceRequest, type WorkspaceTransport } from '../../api/workspaceClient'
-import { DOC_SECTIONS, REQ_STAGES, type Requirement, type RequirementDoc, type SplitTask, type TestCase, type BugRecord } from './domain'
+import { DOC_SECTIONS, REQ_STAGES, type HandoffReceipt, type Requirement, type RequirementDoc, type SplitTask, type TestCase, type BugRecord } from './domain'
+import { EMPLOYEE_ROLES } from '../roles'
 
 import { decodeSync } from './sync'
 
@@ -13,6 +14,21 @@ function rows(value: unknown) {
   return value.map(object)
 }
 const text = (value: unknown) => typeof value === 'string' ? value : ''
+function receipt(value: unknown): HandoffReceipt | undefined {
+  if (value == null) return undefined
+  const row = object(value)
+  const role = EMPLOYEE_ROLES.find(r => r === row.role)
+  const { status, total, accepted, mine } = row
+  if (!role || (status !== 'pending' && status !== 'partial' && status !== 'accepted' && status !== 'unassigned') ||
+      (mine !== '' && mine !== 'pending' && mine !== 'accepted') ||
+      typeof total !== 'number' || !Number.isSafeInteger(total) || typeof accepted !== 'number' ||
+      !Number.isSafeInteger(accepted) || accepted < 0 || accepted > total) {
+    throw Error('交接回执格式有误，请同步团队目录。')
+  }
+  return { role, status, total, accepted, mine, origin: text(row.origin), sender: text(row.sender),
+    sentAt: text(row.sent_at), acceptedAt: text(row.accepted_at) }
+}
+
 function requirement(value: unknown): Requirement {
   const row = object(value)
   const stage = REQ_STAGES.find(s => s.key === row.stage)?.key
@@ -21,6 +37,7 @@ function requirement(value: unknown): Requirement {
   const doc = object(row.doc ?? {})
   const h = row.handoff ? object(row.handoff) : null
   return {
+    receipt: text(row.team_revision) ? receipt(row.receipt) : undefined,
     handoff: h ? {
       canWork: h.can_work !== false, devCount: Number(h.dev_count) || 0, devDone: Number(h.dev_done) || 0,
       activeBugs: Number(h.active_bugs) || 0, round: Number(h.test_round) || 0,
@@ -59,7 +76,7 @@ function children(data: Row) {
   if ([...tasks, ...cases, ...bugs].some(item => !item.reqId || !text(item.id))) throw new Error('需求关联记录缺少编号。')
   return { tasks, cases, bugs }
 }
-type WriteAction = 'save' | 'transition' | 'split' | 'archive' | 'task' | 'case' | 'bug' | 'case-import'
+type WriteAction = 'save' | 'transition' | 'split' | 'archive' | 'task' | 'case' | 'bug' | 'case-import' | 'receipt'
 
 export function decodeSnapshot(value: unknown) {
   const data = object(value)
@@ -80,6 +97,10 @@ export function writeRequirement(transport: WorkspaceTransport, action: WriteAct
     if ((current && current.id !== saved.id) ||
         [...detail.tasks, ...detail.cases, ...detail.bugs].some(item => item.reqId !== saved.id)) {
       throw new Error('返回的记录与当前需求不一致，请刷新后核对。')
+    }
+    if (action === 'receipt' && (saved.stage !== current?.stage || !saved.receipt ||
+        saved.receipt.sentAt !== current.receipt?.sentAt || saved.receipt.mine !== (body.accepted ? 'accepted' : 'pending'))) {
+      throw Error('本轮接手状态未核实，请刷新回执后核对。')
     }
     return { saved, ...detail }
   })

@@ -1,13 +1,21 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements/domain'
+import { RECEIPT_LABEL, REQ_STAGES, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements/domain'
+import { ROLE_META } from '../roles'
 import { bugLabels, type Requirement } from './api'
 import { completed, openBugs, productLabel, projectLabel, trace } from './selectors'
 
 const props = defineProps<{ req: Requirement; expanded: boolean }>()
 const emit = defineEmits<{ toggle: [] }>()
+const receipt = computed(() => props.req.receipt)
+const origin = computed(() => REQ_STAGES.find(s => s.key === receipt.value?.origin)?.label || receipt.value?.origin)
+const when = (time: string) => time.replace('T', ' ').slice(0, 19)
 const nextOwners = computed(() => {
   const r = props.req
+  if (r.receipt && r.receipt.status !== 'accepted') {
+    const pending = r.receipt.people.filter(p => !p.acceptedAt)
+    return pending.length ? '待接手 · ' + pending.map(p => p.actor).join('、') : ROLE_META[r.receipt.role].name
+  }
   const waiting = r.tasks.filter(t => t.status !== 'done' && (
     (r.stage === 'dev' && (t.kind === 'frontend' || t.kind === 'backend')) ||
     (r.stage === 'ui' && t.kind === 'ui') || (r.stage === 'qa' && t.kind === 'test')
@@ -22,6 +30,10 @@ const nextOwners = computed(() => {
       <span class="dv-title">
         <small>{{ productLabel(req) }} / {{ projectLabel(req) }} · {{ trace(req) }}</small>
         <strong>{{ req.title || '未命名需求' }}</strong>
+        <small v-if="receipt">
+          {{ RECEIPT_LABEL[receipt.status] }}{{ receipt.people.length > 1 ? ' ' + receipt.accepted + '/' + receipt.people.length : '' }}
+          <span v-if="receipt.sentAt"> · {{ when(receipt.sentAt).slice(0,16) }} 交接</span>
+        </small>
       </span>
       <span>
         <b class="dv-stage">{{ STAGE_LABEL[req.stage] }}</b>
@@ -45,6 +57,19 @@ const nextOwners = computed(() => {
         <span>需求负责人　{{ req.owner || '待定' }}</span>
         <small v-if="req.updated">更新于 {{ req.updated.slice(0,16).replace('T',' ') }}</small>
       </div>
+      <section v-if="receipt" class="dv-entry" aria-label="本轮交接回执">
+        <div class="dv-line">
+          <strong>本轮交接</strong>
+          <span>{{ receipt.sender || '交接人未知' }}<span v-if="origin">（{{ origin }}）</span> → {{ ROLE_META[receipt.role].name }}</span>
+          <small>{{ when(receipt.sentAt) }}</small>
+        </div>
+        <div v-for="p in receipt.people" :key="p.actor" class="dv-line">
+          <span>{{ p.actor }}</span>
+          <span v-if="p.acceptedAt">已接手 · {{ when(p.acceptedAt) }}</span>
+          <span v-else class="dv-stage">待接手</span>
+        </div>
+        <small v-if="!receipt.people.length">未明确负责人，请联系交接人核对分工。</small>
+      </section>
       <div class="dv-columns">
         <section>
           <h3>分工与交付</h3>

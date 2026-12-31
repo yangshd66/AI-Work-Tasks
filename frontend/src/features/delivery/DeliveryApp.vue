@@ -7,7 +7,7 @@ import Pagination from '../../shared/components/Pagination.vue'
 import { useConfirm } from '../../shared/composables/useConfirm'
 import { REQ_STAGES } from '../requirements/domain'
 import { connectTeam, loadBoard, type DeliveryBoard, type DeliveryRuntime } from './api'
-import { cards, catalog, initial, metrics, pairKey, productLabel, projectLabel, projectProgress, scope, selectRows } from './selectors'
+import { byReceipt, cards, catalog, initial, metrics, pairKey, productLabel, projectLabel, projectProgress, receiptCounts, scope, selectRows } from './selectors'
 import RequirementRow from './RequirementRow.vue'
 import SummaryPanel from './SummaryPanel.vue'
 
@@ -33,7 +33,10 @@ const stages: [string, string][] = [['','全部阶段'], ...REQ_STAGES.map((s): 
 const selected = computed(() => projects.value.find(p => pairKey(p) === filters.value.project))
 const readable = computed(() => selected.value?.project && data.value?.projects.some(p => pairKey(p) === filters.value.project))
 const remote = computed(() => data.value?.remote && pairKey(data.value.remote) === filters.value.project ? data.value.remote : null)
-const filtered = computed(() => scope(data.value?.requirements || [], filters.value))
+const scoped = computed(() => scope(data.value?.requirements || [], filters.value))
+const hasReceipts = computed(() => data.value?.requirements.some(r => r.receipt))
+const countsByReceipt = computed(() => receiptCounts(selectRows(scoped.value, filters.value.filter)))
+const filtered = computed(() => byReceipt(scoped.value, filters.value.receipt))
 const rows = computed(() => selectRows(filtered.value, filters.value.filter))
 const numbers = computed(() => metrics(rows.value))
 const progress = computed(() => projectProgress(rows.value))
@@ -69,6 +72,7 @@ async function refresh(action: 'load' | 'remote' | 'connect' | 'disconnect' = 'l
       showTeam.value = showBrief.value = false
     }
     if (binding || !showTeam.value) directory.value = next.team.directory
+    if (!hasReceipts.value) filters.value.receipt = 'all'
     if (filters.value.product && !productOptions.value.some(p => p[0] === filters.value.product)) filters.value.product = ''
     if (!selected.value) filters.value.project = ''
   } catch (e) {
@@ -149,6 +153,14 @@ async function pick() {
           </button>
         </div>
         <small v-if="filters.filter === 'soon'">需求或未完成的任务在今天及随后两天内到期，已延期和已发布的需求不重复计入。</small>
+        <div v-if="hasReceipts" class="dv-line" role="group" aria-label="本轮交接">
+          <strong>本轮交接</strong>
+          <button v-for="{ key, label, count } in countsByReceipt" :key="key" type="button"
+            :aria-pressed="filters.receipt === key" :class="filters.receipt === key ? 'primary' : 'quiet'"
+            @click="filters.receipt = key">{{ label }} {{ count }}</button>
+          <small v-if="filters.receipt === 'pending'">含部分接手，按交接时间从早到晚排列。</small>
+          <small v-else-if="filters.receipt === 'unassigned'">按交接时间从早到晚排列。</small>
+        </div>
         <details v-if="progress.length > 1" class="dv-box dv-projects">
           <summary>按项目对比 · {{ progress.length }} 组</summary>
           <button v-for="{ key, label, counts } in progress" :key="key" type="button" :disabled="busy" @click="filters.project = key">

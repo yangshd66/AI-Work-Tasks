@@ -232,7 +232,7 @@ def mutate(data, name, body, local, actor, stamp):
     if note:
         log = {'time': stamp, 'role': role, 'actor': actor, 'from': req['stage'], 'to': req['stage'],
                'note': note, 'deliverable': delivery}
-        req['logs'] = [log] + req.get('logs', [])[:rules.MAX_LOGS - 1]
+        req['logs'] = rules.prepend_event(req, log)
     req['updated_at'] = stamp
     data['requirements'] = [req] + [r for r in rows if r['id'] != ident]
     for key in CHILDREN:

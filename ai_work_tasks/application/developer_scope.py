@@ -1,6 +1,7 @@
 """Personal projections of local work and collaboration. Never prune shared records."""
 from datetime import date, timedelta
 
+from ai_work_tasks.domain.requirements import STAGE_TASKS
 from ai_work_tasks.domain.work_index import positive_id
 from ai_work_tasks.runtime import now
 
@@ -42,11 +43,15 @@ def personal(result, actor, state, bug_stories=()):
     all_tasks = result['tasks']
     tasks = [t for t in all_tasks if own_split(t)]
     related = {t['req_id'] for t in tasks}
+    assigned_dev = {t['req_id'] for t in tasks if t.get('kind') in STAGE_TASKS['dev'] and t.get('owner') == actor}
     rows = []
     for row in result.get('requirements', [result.get('requirement')]):
         linked = [t for t in row.get('remote_tasks', []) if belongs(t)]
         bug_link = (row.get('remote_product_id'), row.get('story_id')) in bug_stories
         if linked or row['id'] in related or row.get('owner') == actor or bug_link:
+            # A story or Bug can remain visible after ZenTao has reassigned the task.
+            if row.get('receipt') and row['id'] not in assigned_dev:
+                row = dict(row, receipt=dict(row['receipt'], mine='', accepted_at=''))
             rows.append(dict(row, remote_tasks=linked))
     if 'requirement' in result:
         if not rows:

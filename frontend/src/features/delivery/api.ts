@@ -1,5 +1,6 @@
 import { workspaceRequest, type WorkspaceTransport } from '../../api/workspaceClient'
-import { STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements/domain'
+import { RECEIPT_LABEL, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements/domain'
+import { EMPLOYEE_ROLES } from '../roles'
 
 export interface DeliveryRuntime {
   transport: WorkspaceTransport
@@ -22,6 +23,19 @@ export const bugLabels = { active: '待修复', resolved: '待回归', closed: '
 const pair = (r: Row) => ({ product: text(r.product), project: text(r.project) })
 export type Pair = ReturnType<typeof pair>
 
+function receipt(value: unknown) {
+  if (value == null) return null
+  const r = row(value)
+  const people = list(r.people, p => ({ actor: text(p.actor) || invalid(), acceptedAt: text(p.accepted_at) }))
+  // The team service returns one entry per recipient, even when they own several tasks.
+  people.sort((a, b) => Number(!!a.acceptedAt) - Number(!!b.acceptedAt))
+  return {
+    status: key(RECEIPT_LABEL, r.status), role: EMPLOYEE_ROLES.find(role => role === r.role) || invalid(),
+    origin: text(r.origin), sender: text(r.sender), sentAt: text(r.sent_at), people,
+    accepted: people.filter(p => p.acceptedAt).length
+  }
+}
+
 function requirement(r: Row) {
   const cases = row(r.cases)
   return {
@@ -29,6 +43,7 @@ function requirement(r: Row) {
     productName: text(r.product_name), projectName: text(r.project_name), story: text(r.story_id),
     owner: text(r.owner), stage: key(STAGE_LABEL, r.stage), due: text(r.due), overdue: r.overdue === true,
     rejected: r.rejected === true, soon: r.due_soon === true, round: number(r.test_round), updated: text(r.updated_at),
+    receipt: receipt(r.receipt),
     tasks: list(r.tasks, t => ({
       id: text(t.id), title: text(t.title), kind: key(TASK_KIND_LABEL, t.kind),
       owner: text(t.owner), status: key(TASK_STATUS_LABEL, t.status), end: text(t.end),

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import RoleAssistant from './RoleAssistant.vue'
 import TeamExperience from './TeamExperience.vue'
 import HandoffBrief from './HandoffBrief.vue'
+import ReceiptPanel from './ReceiptPanel.vue'
 import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import DeliverableLink from './DeliverableLink.vue'
@@ -31,6 +32,9 @@ const bugTaskId = ref('')
 const bugSeverity = ref<1 | 2 | 3 | 4>(2)
 const caseDraft = ref<TestCase | null>(null)
 const req = computed(() => store.requirements.find(r => r.id === props.reqId) || null)
+const hasDraft = computed(() => !!(submission.value || brief.value || designLink.value || designVersion.value ||
+  caseDraft.value || newBug.value || note.value || Object.values(delivery.value).some(Boolean) ||
+  (store.live && store.assistDrafts.has(props.reqId))))
 const tasks = computed(() => store.tasksOf(props.reqId))
 const blocked = computed(() => {
   if (!store.live) return ''
@@ -217,6 +221,8 @@ async function saveCase() {
     </header>
     <p v-if="blocked" class="notice" role="status">{{ blocked }}</p>
     <p v-else-if="req.archived" class="notice">此需求已归档，恢复后可继续处理。</p>
+    <ReceiptPanel v-if="store.live && req.teamRevision && req.receipt" :store="store" :receipt="req.receipt"
+      :archived="req.archived" :has-draft="hasDraft" />
     <HandoffBrief v-if="store.live" :req="req" :tasks="tasks" :cases="cases" :bugs="bugs" @tab="tab = $event" />
     <RoleAssistant v-if="canAssist" :key="req.id + ':' + req.stage" :req="req" :brief="brief"
       @brief="brief = $event" @submit-note="fillSubmission" />

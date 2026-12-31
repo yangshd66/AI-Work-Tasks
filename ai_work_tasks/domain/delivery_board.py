@@ -1,6 +1,7 @@
 """Small reporting projections. No bodies, links, history texts or credential-bearing objects."""
 from datetime import date, timedelta
 
+from ai_work_tasks.domain import requirement_receipts
 from ai_work_tasks.domain.work_index import normalize_work_item, resolve_ownership
 
 
@@ -34,7 +35,7 @@ def requirement(snapshot, today):
         _fields(row, ('id', 'code', 'title', 'story_id', 'owner', 'stage', 'updated_at')),
         product=row['remote_product_id'], product_name=row.get('remote_product_name', ''),
         project=row.get('remote_project_id', ''), project_name=row.get('remote_project_name', ''),
-        due=due, overdue=overdue, due_soon=soon,
+        due=due, overdue=overdue, due_soon=soon, receipt=requirement_receipts.describe(row, tasks),
         needs_ui=row.get('needs_ui', True), rejected=row.get('rejected', False),
         test_round=row.get('test_round', int(row['stage'] == 'qa' or bool(cases))),
         tasks=tasks, bugs=bugs, cases=dict(total=len(cases),

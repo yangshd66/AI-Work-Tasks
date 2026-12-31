@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
-import { STAGE_LABEL, type Requirement } from '../domain'
+import { RECEIPT_LABEL, STAGE_LABEL, type Requirement } from '../domain'
 
 /* Compact requirement list: number, title, product, project, priority, stage, owner, due, actions.
  * Sortable columns; clicking the row opens the detail drawer (parent decides). Used by both 我的需求
@@ -51,7 +51,12 @@ const arrow = (key: SortKey) => (sort.value.key === key ? (sort.value.dir === 1 
             <td class="title-cell"><button type="button" class="link" :title="r.title">{{ r.title || '（未命名）' }}</button><b v-if="r.rejected" class="dot" title="被退回"></b><span v-if="r.archived" class="tag">已归档</span></td>
             <td>{{ productName(r.productId) }}</td><td>{{ projectName(r.projectId) }}</td>
             <td><PriorityTag :value="r.priority" /></td>
-            <td><span class="tag" :class="r.stage">{{ STAGE_LABEL[r.stage] }}</span></td>
+            <td><span class="tag" :class="r.stage">{{ STAGE_LABEL[r.stage] }}</span>
+              <div v-if="r.teamRevision && r.receipt && !r.archived" class="muted">
+                {{ r.receipt.mine === 'pending' ? '待我接手' : r.receipt.mine === 'accepted' ? '我已接手' : RECEIPT_LABEL[r.receipt.status] }}
+                <span v-if="r.receipt.total > 1">{{ r.receipt.accepted }}/{{ r.receipt.total }}</span>
+              </div>
+            </td>
             <td>{{ r.owner || '—' }}</td>
             <td class="mono">{{ r.due || '—' }}</td>
             <td class="row-actions" @click.stop>

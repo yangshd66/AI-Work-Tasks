@@ -106,6 +106,21 @@ it('UI 角色没有质量面板，非研发默认仍按当前阶段查看', asyn
   expect(root.textContent).not.toContain('查看需求测试与 Bug')
 })
 
+it('列表按本人回执和团队进度区分待接手、已接手、未指派，查看详情不自动回执', async () => {
+  const receipt = { status: 'partial', total: 2, accepted: 1, role: 'dev', mine: 'pending' }
+  const req = { ...draft, team_revision: 's1', stage: 'dev', title: '需求甲', receipt }
+  const { root, click, transport } = await mount('dev', '', { ...data, sync: { enabled: true, online: true }, requirements: [
+    req, { ...req, id: 's', receipt: { ...receipt, mine: 'accepted' } },
+    { ...req, id: 'n', receipt: { ...receipt, status: 'unassigned', total: 0, accepted: 0, mine: '' } }
+  ] })
+  expect(root.textContent).toContain('待我接手')
+  expect(root.textContent).toContain('我已接手')
+  expect(root.textContent).toContain('未指定接手人')
+  await click('需求甲')
+  expect(root.textContent).toContain('确认接手')
+  expect(transport).toHaveBeenCalledTimes(1)
+})
+
 it('预览测试页和研发详情没有真实读取或任务跳转入口', async () => {
   const pinia = createPinia()
   const preview = usePreviewStore(pinia)
@@ -118,9 +133,14 @@ it('预览测试页和研发详情没有真实读取或任务跳转入口', asyn
   preview.switchTo('dev')
   const req = preview.requirements[0]!
   req.remoteTasks = [task]
+  req.teamRevision = 'demo'
+  req.receipt = { status: 'pending', role: 'dev', origin: 'ui', sender: 'demo', sentAt: 'demo', acceptedAt: '',
+    total: 1, accepted: 0, mine: 'pending' }
   preview.open('requirement', { kind: 'requirement', id: req.id, tab: '研发任务' })
   await nextTick()
   expect(root.textContent).toContain(req.title)
   expect(root.textContent).not.toContain('查看需求测试与 Bug')
   expect(root.textContent).not.toContain('打开会话')
+  expect(root.textContent).not.toContain('确认接手')
+  expect(root.textContent).not.toContain('刷新回执')
 })

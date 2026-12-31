@@ -320,7 +320,7 @@ function showRequirements(focusAssistant=false) {
     focusAssistant,
     async transport(action, body) {
       const result = await featureTransport(action, body);
-      if (action === 'requirements-sync' || action === 'requirements-team-refresh') void inboxMount?.refresh();
+      if (['requirements-sync', 'requirements-team-refresh', 'requirements-receipt'].includes(action)) void inboxMount?.refresh();
       return result;
     },
     async openWork(requirementId, remoteId, chat) {
