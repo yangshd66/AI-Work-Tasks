@@ -43,7 +43,12 @@ const settingsDot = computed(() => {
 })
 const path = (name: string) => props.icons[name] || ''
 const navLabel = (key: string) => (shell.previewActive ? (shell.workNav.find(p => p.key === key)?.label || key) : PAGE_NAMES[key as PageKey] || key)
-const navIcon = (key: string) => (shell.previewActive ? (shell.workNav.find(p => p.key === key)?.icon || 'home') : key === 'sessions' ? 'terminal' : key === 'profiles' ? 'folder' : key)
+/* Page key → icon name. The icon table names the Bug page ``bug`` (singular) and the chat page
+ * ``terminal``; preview roles carry their own icon on each page entry. */
+const navIcon = (key: string) => {
+  if (shell.previewActive) return shell.workNav.find(p => p.key === key)?.icon || 'home'
+  return key === 'bugs' ? 'bug' : key === 'sessions' ? 'terminal' : key === 'profiles' ? 'folder' : key
+}
 const roleMenu = ref(false)
 /* The shell owns mounting the preview on #content; the layout only announces the user's choice. */
 const announce = (detail: Record<string, unknown>) => document.dispatchEvent(new CustomEvent('aiw:preview', { detail }))

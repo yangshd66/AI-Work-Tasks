@@ -353,7 +353,7 @@ button.mini[data-action*=delete]:hover,button.mini[data-action^=remove]:hover { 
 @media (max-width:1050px) { .statusbar .sb-usage .sb-segment-name { display:none } }
 aside { display:flex; flex-direction:column; background:color-mix(in srgb, var(--bg) 72%, transparent); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); padding:16px 12px 14px; border-right:1px solid var(--border); overflow:auto }
 aside .brand { margin:0 4px 22px }
-nav,.bottom { display:grid; gap:2px }
+nav,.bottom { display:grid; gap:2px; min-width:0 }
 nav small { margin:0 10px 5px; color:var(--faint); font-size:11px; font-weight:600; letter-spacing:.06em }
 nav .nav+small { margin-top:20px }
 .nav { width:100%; justify-content:flex-start; height:34px; gap:9px; padding:6px 10px; font-size:13px; font-weight:500; color:var(--muted); border-radius:var(--r-md) }
@@ -366,6 +366,7 @@ nav .nav+small { margin-top:20px }
 .bottom { margin-top:auto; padding-top:24px }
 .who { justify-content:flex-start; text-align:left; gap:10px; padding:10px 8px 4px; margin-top:6px; background:transparent; border-color:transparent; border-top-color:var(--border); border-radius:0 }
 .who strong,.who small { display:block }
+.who > span { min-width:0; overflow-wrap:anywhere }
 .who small { font-weight:400; margin-top:1px }
 .who > .icon { margin-left:auto; color:var(--muted) }
 .who i,.tile i { display:grid; place-items:center; color:var(--tone); width:36px; height:36px; border-radius:10px; background:var(--soft) }
@@ -1652,10 +1653,10 @@ details.stories[open] summary { margin-bottom:12px }
 .settings-back:hover { background:var(--surface-muted) }
 .settings-back .icon { width:15px; height:15px }
 .settings-brand { margin:4px 0 0; padding:0 6px; font-size:22px; font-weight:700; letter-spacing:-.3px }
-.settings-search { display:flex; align-items:center; gap:8px; min-height:34px; padding:0 10px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface); box-shadow:var(--shadow); color:var(--text-muted) }
+.settings-search { display:flex; flex-direction:row; align-items:center; gap:8px; min-height:34px; padding:0 10px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface); box-shadow:var(--shadow); color:var(--text-muted) }
 .settings-search:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent) }
 .settings-search .icon { width:15px; height:15px; flex:none }
-.settings-search input { flex:1 1 auto; min-width:0; border:0; background:transparent; color:var(--text); font-size:13px; outline:none }
+.settings-search input { flex:1 1 auto; min-width:0; height:30px; padding:0; border:0; background:transparent; color:var(--text); font-size:13px; outline:none }
 .settings-search kbd { flex:none; font-size:11px; color:var(--text-muted); border:1px solid var(--border); border-radius:4px; padding:0 5px; line-height:16px }
 .settings-side .settings-nav { flex:1 1 auto; min-height:0; padding:0; gap:18px; border:0; background:transparent; overflow-y:auto }
 .settings-side .settings-nav-item[aria-current='page'] { background:color-mix(in srgb, var(--accent) 12%, var(--surface)) }
@@ -1695,7 +1696,9 @@ details.stories[open] summary { margin-bottom:12px }
 .settings-row-label { font-weight:500; font-size:var(--fs-body) }
 .settings-row-description { margin:3px 0 0; font-size:12px; line-height:1.5; color:var(--text-muted) }
 .update-notes { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text) }
-.update-pref { display:flex; align-items:center; gap:6px; margin-top:10px; font-size:var(--fs-caption) }
+/* Both are ``<label>`` elements, which the global rule above stacks vertically (flex-direction:column).
+   A horizontal row has to say so explicitly, otherwise the checkbox / icon, text and kbd pile up. */
+.update-pref { display:flex; flex-direction:row; align-items:center; gap:8px; margin-top:10px; font-size:var(--fs-caption) }
 #update-progress { width:100%; height:8px; accent-color:var(--accent) }
 .settings-row-control { flex-shrink:0; max-width:100% }
 /* Settings → 已归档任务 */
@@ -2579,22 +2582,31 @@ button.danger:hover { filter:brightness(1.08); color:var(--accent-text) }
 .who-menu { position:relative }
 .who .chev { width:14px; height:14px; margin-left:auto; color:var(--muted) }
 .who.previewing { background:var(--accent-bg); border-color:color-mix(in srgb, var(--accent) 30%, var(--border)) }
-.role-menu { position:absolute; left:8px; right:8px; bottom:calc(100% + 6px); z-index:40; display:flex; flex-direction:column; gap:4px; padding:8px; border:1px solid var(--border); border-radius:var(--r-lg); background:var(--surface); box-shadow:var(--shadow-menu) }
+.role-menu { position:absolute; left:8px; right:8px; bottom:calc(100% + 6px); z-index:40; display:flex; flex-direction:column; gap:4px; padding:8px; border:1px solid var(--border); border-radius:var(--r-lg); background:var(--surface); box-shadow:var(--shadow-menu); min-width:0; max-width:calc(100vw - 32px) }
 .role-menu small { padding:2px 6px 6px; color:var(--muted); font-size:11px }
-.role-menu button[type=menuitem], .role-menu button[role=menuitem] { display:grid; grid-template-columns:30px 1fr auto; align-items:center; gap:10px; text-align:left; padding:8px 10px; border:0; border-radius:var(--r-md); background:transparent; color:var(--text) }
+/* ``1fr`` alone keeps the column at min-content width: the tagline cannot wrap, so the button grows
+   wider than the menu, the menu wider than the sidebar, and the sidebar grows a horizontal scrollbar.
+   ``minmax(0,1fr)`` + ``min-width:0`` lets the text wrap inside the 216px rail instead. */
+.role-menu button[type=menuitem], .role-menu button[role=menuitem] { display:grid; grid-template-columns:30px minmax(0,1fr) auto; align-items:center; gap:10px; text-align:left; padding:8px 10px; border:0; border-radius:var(--r-md); background:transparent; color:var(--text); min-width:0; width:100% }
 .role-menu button[role=menuitem]:hover { background:var(--surface-muted) }
 .role-menu button[role=menuitem].current { background:var(--accent-bg) }
 .role-menu button[role=menuitem].bound { box-shadow:inset 0 0 0 1px var(--border-2) }
 .role-menu button .icon { width:18px; height:18px; color:var(--tone) }
-.role-menu button span { display:flex; flex-direction:column; line-height:1.25 }
+.role-menu button span { display:flex; flex-direction:column; line-height:1.25; min-width:0; overflow-wrap:anywhere }
 .role-menu button small { padding:0; font-size:11px; color:var(--muted) }
-.role-menu button em { font-style:normal; font-size:10px; color:var(--muted); padding:1px 6px; border:1px solid var(--border); border-radius:999px }
+.role-menu button em { font-style:normal; font-size:10px; color:var(--muted); padding:1px 6px; border:1px solid var(--border); border-radius:999px; white-space:nowrap }
 .role-menu button.danger { grid-template-columns:1fr; text-align:center; color:var(--danger); background:transparent }
 .role-menu button.danger:hover { background:var(--danger-surface) }
 .role-menu p { font-size:11px; color:var(--muted); padding:6px 6px 2px; line-height:1.4 }
 .shell.folded .who-menu { display:grid; place-items:center }
-.shell.folded .who .chev, .shell.folded .role-menu { }
-.shell.folded .role-menu { left:60px; right:auto; width:260px; bottom:0 }
+/* Folded rail is 68px wide, so the menu cannot live inside it; it pops out to the right of the rail.
+   ``aside`` clips its overflow (and ``backdrop-filter`` would trap a fixed child), so in the folded
+   state the menu is anchored to the ``.shell`` grid instead of ``.who-menu``. */
+.shell.folded .who .chev { display:none }
+/* ``.who-menu`` stops being the containing block, so the absolutely positioned menu resolves against
+   ``.shell`` (position:relative) and may extend past the 68px rail without being clipped. */
+.shell.folded .who-menu { position:static }
+.shell.folded .role-menu { left:64px; right:auto; width:260px; bottom:46px }
 /* 阶段 / 状态标签 */
 .tag.product,.tag.draft { background:color-mix(in srgb, var(--role-product) 18%, transparent); color:var(--role-product) }
 .tag.ui,.tag.review { background:color-mix(in srgb, var(--role-ui) 18%, transparent); color:var(--role-ui) }

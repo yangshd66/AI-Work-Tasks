@@ -73,6 +73,9 @@ export function filterTasks(tasks: TaskRow[], f: TaskFilters): TaskRow[] {
       if (s === 'removed') return false
       if (f.scope && s !== f.scope) return false
       if (!inView(t, f.week)) return false
+      // Finished / cancelled tabs show only the selected week's own work (same rule as the counters).
+      if (f.scope && f.scope !== 'open' && weekOf(t) !== f.week) return false
+      if (!f.scope && s !== 'open' && weekOf(t) !== f.week) return false
     }
     if (f.project && t.project !== f.project) return false
     if (needle && ![t.name, t.project, t.release, t.week ? '#' + t.id : '本机', ...(t.labels || [])].join(' ').toLowerCase().includes(needle)) return false
@@ -94,10 +97,23 @@ export function sortTasks(tasks: TaskRow[], sort: TaskSort): TaskRow[] {
   return [...tasks].sort((a, b) => Number(isFinished(a)) - Number(isFinished(b)) || String(rank[sort](a)).localeCompare(String(rank[sort](b))))
 }
 
+/** Tab counters for the selected week. 「未完成」keeps the carried-over open tasks (they are still on
+ * the plate), but「已完成 / 已取消 / 全部」count only that week's own tasks — finished work from
+ * earlier weeks is history, not this week's statistics. */
 export function scopeCounts(tasks: TaskRow[], week: string): Record<Exclude<TaskScopeFilter, '' | 'removed'> | 'all', number> {
   const inweek = tasks.filter(t => inView(t, week) && !t.archived)
-  const count = (s: TaskScope) => inweek.filter(t => scopeOf(t) === s).length
-  return { open: count('open'), done: count('done'), cancelled: count('cancelled'), all: inweek.length }
+  const ownWeek = (t: TaskRow) => weekOf(t) === week
+  const count = (s: TaskScope) => inweek.filter(t => s === 'open' ? scopeOf(t) === s : scopeOf(t) === s && ownWeek(t)).length
+  return { open: count('open'), done: count('done'), cancelled: count('cancelled'), all: inweek.filter(t => scopeOf(t) === 'open' || ownWeek(t)).length }
+}
+/** Monday of the week a task belongs to (its own week, not the view week). */
+export function weekOf(t: TaskRow): string {
+  const day = t.task_week || t.week || (t.updated || '').slice(0, 10)
+  if (!day) return ''
+  const d = new Date(day + 'T00:00:00')
+  if (Number.isNaN(d.getTime())) return ''
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
 export function emptyText(f: TaskFilters, tasks: TaskRow[], currentWeek: string): string {
