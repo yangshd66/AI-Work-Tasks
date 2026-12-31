@@ -104,6 +104,7 @@ class Collaboration:
         if not team_only:
             try:
                 client = self.client()
+                active['pull_cursors'] = state.get('pull_cursors', {})
                 remote = self.adapter.pull(client, self.profiles, active, reuse=background)
                 issues = remote['warnings']
             except (ZenTaoError, OSError, ValueError):

@@ -1,7 +1,7 @@
 """Read-only ownership grouping: explicit references only, no duplicate work."""
 import unittest
 
-from ai_work_tasks.domain.work_index import merge_work_into_profiles
+from ai_work_tasks.domain.work_index import merge_work_into_profiles, profile_bindings
 from ai_work_tasks.integrations.workspace_work_index import assigned_work
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 
@@ -41,20 +41,113 @@ class WorkIndexTests(unittest.TestCase):
     def test_multi_product_ids_unknown_and_conflict(self):
         result = assigned_work(MockZenTao())
         rows = {x['key']:x for x in result['items']}
-        self.assertEqual(result['counts'], dict(tasks=3,bugs=3,unclassified=2))
-        self.assertEqual(rows['task:18']['product_ids'], ['59','60'])
+        self.assertEqual(result['counts'], dict(tasks=3,bugs=3,unclassified=3))
+        self.assertEqual(rows['task:18']['product_ids'], [])
         self.assertEqual(rows['bug:18']['product_ids'], ['59'])
         self.assertEqual(rows['bug:18']['relationship'], 'product-only')
         self.assertEqual(rows['task:19']['product_ids'], [])
         self.assertEqual(rows['task:20']['relationship'], 'conflict')
         groups = {g['id']:g for g in result['groups']}
         self.assertNotIn('100', groups)
-        self.assertTrue(any('task:18' in c['item_keys'] for c in groups['59']['projects']))
-        self.assertTrue(any('task:18' in c['item_keys'] for c in groups['60']['projects']))
+        self.assertEqual([g['id'] for g in result['groups'] for c in g['projects']
+                          if 'task:18' in c['item_keys']], [''])
         self.assertEqual(groups['7']['projects'][0]['name'], '待确认项目')
         self.assertEqual(rows['bug:22']['closed'], True)
         self.assertEqual(len(result['items']), 6)
-        self.assertEqual(len(result['warnings']), 2)
+        self.assertEqual(len(result['warnings']), 3)
+
+    def test_personal_snapshot_classifies_22_objects_once_with_only_ambiguous_story_lookups(self):
+        class Snapshot(MockZenTao):
+            def assigned(self, *, reuse=False):
+                return [dict(id=i, project_id=i % 9 + 1, story_id=i) for i in range(1, 19)] + [
+                    dict(id=19, project_id=831, story_id=101),
+                    dict(id=20, project_id=831, story_id=101),
+                    dict(id=21, project_id=831, story_id=102)]
+
+            def bugs(self, *, reuse=False):
+                return [dict(id=19, project_id=831, product_id=59, story_id=999)]
+
+            def project_relation(self, ident):
+                if ident == '831':
+                    return super().project_relation(ident)
+                return {'id': ident, 'products': [{'id': 59, 'name': 'Product A'}] * 2}
+
+            def products(self):
+                raise AssertionError('unnecessary catalogue read')
+
+            def story(self, ident):
+                lookups.append(ident)
+                return {'id': ident, 'product_id': {'101': 59, '102': 60}[ident],
+                        'project_ids': ['12', '831']}
+
+        lookups = []
+        result = assigned_work(Snapshot())
+        self.assertCountEqual(lookups, ['101', '102'])
+        self.assertEqual(result['counts'], dict(tasks=21, bugs=1, unclassified=0))
+        self.assertEqual(result['warnings'], [])
+        grouped = [k for g in result['groups'] for c in g['projects'] for k in c['item_keys']]
+        self.assertCountEqual(grouped, [r['key'] for r in result['items']])
+        self.assertTrue(all(r['relationship'] == 'confirmed' for r in result['items']))
+        self.assertEqual([r['key'] for r in result['items'] if r['product_id'] == '60'], ['task:21'])
+
+    def test_inconsistent_or_inaccessible_story_never_creates_guessed_node(self):
+        class Partial(MockZenTao):
+            def assigned(self, *, reuse=False):
+                return [dict(id=i, project_id=831, story_id=i) for i in range(1, 6)]
+
+            def bugs(self, *, reuse=False):
+                return [dict(id=1, project_id=831, story_id=6)]
+
+            def project_relation(self, ident):
+                return {'id': ident, 'products': [{'id': 59}, {'id': 60, 'name': 'Product B'}]}
+
+            def products(self):
+                raise AssertionError('unselected products do not need labels')
+
+            def story(self, ident):
+                if ident == '1':
+                    raise ZenTaoError('sensitive server message')
+                return {
+                    '2': dict(id=22, product_id=59),
+                    '3': dict(id=3, product_id=4),
+                    '4': dict(id=4, product_id=59, project_ids=[832]),
+                    '5': dict(id=5, product_id=59, project_id=832),
+                    '6': dict(id=6, product_id=60),
+                }[ident]
+
+        result = assigned_work(Partial())
+        self.assertNotIn('sensitive', str(result))
+        self.assertEqual(result['counts']['unclassified'], 5)
+        self.assertEqual({r['key']: r['relationship'] for r in result['items']},
+                         {'task:1': 'unknown', 'bug:1': 'confirmed',
+                          **{f'task:{i}': 'conflict' for i in range(2, 6)}})
+        groups = {g['id']: g for g in result['groups']}
+        self.assertEqual(set(groups), {'', '60'})
+        self.assertEqual(next(r['product_name'] for r in result['items'] if r['kind'] == 'bug'), 'Product B')
+        self.assertEqual(groups['60']['projects'][0]['item_keys'], ['bug:1'])
+
+    def test_inaccessible_or_wrong_project_only_preserves_known_product(self):
+        class Missing(MockZenTao):
+            def assigned(self, *, reuse=False):
+                return [dict(id=1, product_id=59, project_id=999, execution_id=10),
+                        dict(id=2, product_id=59, project_id=831)]
+
+            def bugs(self, *, reuse=False):
+                return []
+
+            def project_relation(self, ident):
+                if ident == '999':
+                    raise OSError('connection reset')
+                return {'id': 832, 'products': [{'id': 59, 'name': 'Wrong project'}]}
+
+            def products(self):
+                raise ZenTaoError('no permission')
+
+        result = assigned_work(Missing())
+        self.assertTrue(all(r['relationship'] == 'product-only' for r in result['items']))
+        self.assertEqual(result['groups'][0]['name'], '产品 #59')
+        products, nodes, skipped = merge_work_into_profiles({}, result['groups'], iter(['A', 'rev']).__next__)
+        self.assertEqual((products, nodes, skipped), (['A'], [], ['task:1', 'task:2']))
 
     def test_completion_groups_do_not_confuse_cancelled_with_done(self):
         class Statuses(MockZenTao):
@@ -186,3 +279,49 @@ class MergeIntoProfilesTests(unittest.TestCase):
                          ([], [], ['task:18', 'bug:18', 'bug:21', 'task:19', 'task:20']))
         # Order is not part of the contract; what matters is that every unplaceable key is reported.
         self.assertEqual(profiles, {})
+
+    def test_shared_project_does_not_move_or_duplicate_manual_and_automatic_nodes(self):
+        for auto in (False, True):
+            with self.subTest(auto=auto):
+                profiles = {'p': dict(id='p', product_id=59),
+                            'n': dict(id='n', parent_id='p', zentao_id=831, project='Local name',
+                                      auto=auto, zentao_name='Former name', local_path='/local')}
+                groups = [dict(id=pid, projects=[dict(id=831, name='Remote name', item_keys=[key])])
+                          for pid, key in [(60, 'task:1'), (59, 'task:2')]]
+                created, nodes, skipped = merge_work_into_profiles(profiles, groups, self.serial)
+                self.assertEqual((len(created), len(nodes), skipped), (1, 1, []))
+                self.assertEqual(merge_work_into_profiles(profiles, groups[::-1], self.serial), ([], [], []))
+                _, bindings = profile_bindings(profiles)
+                self.assertEqual(bindings['59', '831']['id'], 'n')
+                self.assertEqual(bindings['60', '831']['parent_id'], created[0])
+                self.assertEqual(profiles['n']['project'], 'Local name')
+                self.assertEqual(profiles['n']['local_path'], '/local')
+                self.assertEqual(profiles['n']['zentao_name'], 'Remote name')
+
+    def test_archived_or_ambiguous_bindings_are_reserved(self):
+        for extra in (dict(id='archived', product_id=59, status='archived'),
+                      dict(id='n', parent_id='p', execution_id=831, archived=True),
+                      dict(id='duplicate', parent_id='p', zentao_id=831)):
+            with self.subTest(extra=extra):
+                profiles = {'p': dict(id='p', product_id=59),
+                            'n': dict(id='n', parent_id='p', execution_id=831)}
+                profiles[extra['id']] = extra
+                _, bindings = profile_bindings(profiles)
+                self.assertIsNone(bindings['59', '831'])
+                groups = [dict(id=59, projects=[dict(id=831, name='Remote', item_keys=['task:2'])])]
+                self.assertEqual(merge_work_into_profiles(profiles, groups, self.serial), ([], [], ['task:2']))
+
+    def test_legacy_unscoped_node_cannot_claim_a_product_binding(self):
+        profiles = {'p': dict(id='p', zentao_id=831), 'n': dict(parent_id='p', zentao_id=900)}
+        products, nodes = profile_bindings(profiles)
+        self.assertEqual(products, {})
+        self.assertEqual(nodes, {('', '831'): profiles['p'], ('', '900'): profiles['n']})
+        merge_work_into_profiles(profiles, self.GROUPS[:1], self.serial)
+        _, nodes = profile_bindings(profiles)
+        self.assertIs(nodes['', '831'], profiles['p'])
+        self.assertIsNot(nodes['59', '831'], profiles['p'])
+        self.assertIsNot(nodes['59', '900'], profiles['n'])
+        profiles['p']['archived'] = True
+        _, nodes = profile_bindings(profiles)
+        self.assertIsNone(nodes['', '831'])
+        self.assertIsNone(nodes['', '900'])

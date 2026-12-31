@@ -1,6 +1,7 @@
 """Merge remote metadata without advancing local workflow or deleting unseen work."""
 from ai_work_tasks.application.requirements import CHILDREN, query
 from ai_work_tasks.domain.requirements import new_document
+from ai_work_tasks.domain.work_index import binding_ids
 from ai_work_tasks.tasks.work_tasks import serial
 
 
@@ -23,15 +24,12 @@ def replace(data, item):
         data[k] = [r for r in data[k] if r['req_id'] != req['id']] + item[k]
 
 
-def local_ids(profiles, product, project):
+def local_ids(profiles, product, project, *, bindings=None):
     """Unambiguous bindings only. Never use a display name as a join key."""
-    products = [key for key, p in profiles.items() if not p.get('parent_id') and product
-                and str(p.get('product_id') or '') == product]
-    if len(products) != 1:
+    products, nodes = bindings or binding_ids(profiles)
+    if not products.get(product):
         return '', ''
-    nodes = [key for key, p in profiles.items() if p.get('parent_id') == products[0] and project
-             and str(p.get('zentao_id') or '') == project]
-    return products[0], nodes[0] if len(nodes) == 1 else ''
+    return products[product], nodes.get((product, project), '')
 
 
 def remove_seed(data, row):
@@ -67,6 +65,8 @@ def merge_team(data, scope, config, incoming, before, warnings):
 
 def merge_remote(data, scope, config, state, remote, profiles, stamp):
     """Refresh untouched imports only. Changed drafts, team workflow and remote state stay separate."""
+    if isinstance(remote.get('pull_cursors'), dict):
+        state['pull_cursors'] = remote['pull_cursors']
     stories = {r['id']: r for r in state.get('stories', [])}
     tasks = {t['id']: t for t in state.get('remote_tasks', [])}
     for task in remote['tasks']:
@@ -77,6 +77,7 @@ def merge_remote(data, scope, config, state, remote, profiles, stamp):
     state['remote_tasks'] = list(tasks.values())
     by_story = {r['story_id']: r for r in data['requirements']
                 if r.get('story_id') and visible(r, scope, config)}
+    bindings = binding_ids(profiles)
     for story in remote['stories']:
         sid = story['id']
         row = by_story.get(sid)
@@ -84,12 +85,22 @@ def merge_remote(data, scope, config, state, remote, profiles, stamp):
         if known and known != story['product_id']:
             remote['warnings'].append(f'需求 #{sid} 的禅道产品已变化，保留原绑定，请核对归属。')
             continue
+        # A later batch may show only one of several projects for this story.
+        # Only an explicit list from story detail can resolve prior ambiguity.
+        projects = set(story.get('project_ids', []))
+        if not projects:
+            projects.update(stories.get(sid, {}).get('project_ids', []))
+            if (row or {}).get('remote_project_id'):
+                projects.add(row['remote_project_id'])
+        if story.get('project_id'):
+            projects.add(story['project_id'])
         stories[sid] = dict(id=sid, product_id=story['product_id'], title=story['title'],
+                            project_ids=sorted(projects),
                             status=story.get('status') or stories.get(sid, {}).get('status', ''))
         if row and not row.get('remote_seed'):
             continue
-        remote_project = story.get('project_id') or (row or {}).get('remote_project_id', '')
-        product, project = local_ids(profiles, story['product_id'], remote_project)
+        remote_project = next(iter(projects)) if len(projects) == 1 else ''
+        product, project = local_ids(profiles, story['product_id'], remote_project, bindings=bindings)
         if not row:
             row = dict(id='r' + serial()[:12], code='ZT-' + sid, stage='draft', created_at=stamp,
                        updated_at=stamp, story_id=sid, sync_scope=scope, remote_seed=True, needs_ui=True,

@@ -41,15 +41,14 @@ class RequirementZenTaoTests(unittest.TestCase):
             dict(id='7', name='关联', assignee_account='engineer', story_id='55', execution_id='831', status='doing'),
             dict(id='8', name='我的指派', assignee_account='engineer', story_id='12', product_id='53'),
             dict(id='9', name='他人', assignee_account='other', story_id='21', product_id='54')])
-        pages = {
-            '/product-story-59.json': dict(productID=59, stories={
-                '55': dict(id=55, product='59', title='<p>列表</p>', assignedTo='pm', pri='1', status='active',
+        self.client.view.side_effect = [
+            dict(project=dict(id=831), stories={
+                '55': dict(id=55, project=831, product='59', title='<p>列表</p>', assignedTo='pm', pri='1', status='active',
                            verify='验收', spec='<div>功能</div>', goal='目标', doc={'rules': '规则', 'password': 'ignore'})},
                 pager=dict(pageID=1, recTotal=2, recPerPage=1)),
-            '/product-story-59-0-0-all-0-id_desc-2-1-2.json': dict(
-                product=dict(id=59), stories=[dict(id=56, title='列表')], pager=dict(pageID=2, pageTotal=2)),
-            '/product-story-53.json': dict(productStories=[dict(id=12, title='项目'), dict(id=14, title='已删', deleted=1)])}
-        self.client.view.side_effect = pages.__getitem__
+            dict(project=dict(id=831), stories=[dict(id=56, product=59, project=831, title='列表')],
+                 pager=dict(pageID=2, pageTotal=2, recTotal=2, recPerPage=1)),
+            dict(story=dict(id=12, product=53, title='项目'))]
         data = dict(requirements=[self.req], tasks=[dict(self.task, remote_id='7')])
         original = deepcopy(data)
         result = service.pull(self.client, self.profiles, data)
@@ -61,17 +60,23 @@ class RequirementZenTaoTests(unittest.TestCase):
                                              owner='pm', status='active', priority=1,
                                              url=self.client.base + '/story-view-55.html',
                                              doc=dict(features='功能', acceptance='验收', goal='目标', rules='规则')))
-        self.assertEqual(stories['56']['project_id'], '')
+        self.assertEqual(stories['56']['project_id'], '831')
         self.assertEqual([t['id'] for t in result['tasks']], ['7', '8'])
         self.assertEqual(result['tasks'][0]['status'], 'doing')
         self.assertEqual(self.client.view.call_count, 3)
+        first, second, detail = [call.args[0] for call in self.client.view.call_args_list]
+        self.assertEqual(first, '/project-story-831.json')
+        self.assertTrue(second.startswith('/project-story-831-'))
+        self.assertEqual(detail, '/story-view-12.json')
         self.client.assigned.assert_called_once_with(reuse=True)
 
     def test_page_failure_preserves_valid_pages_and_sanitizes_errors(self):
         self.client.assigned = Mock(side_effect=ZenTaoError('SECRET'))
         self.client.view.side_effect = [
-            dict(productID=59, stories=[dict(id=42, title='保留')], pager=dict(pageTotal=2, pageID=1)),
-            dict(productID=59, stories=[dict(id=45, title='误页')], pager=dict(pageTotal=2, pageID=1))]
+            dict(project=dict(id=831), stories=[dict(id=42, project=831, product=59, title='保留')],
+                 pager=dict(pageID=1, recTotal=2, recPerPage=1)),
+            dict(project=dict(id=831), stories=[dict(id=45, project=831, product=59, title='误页')],
+                 pager=dict(pageID=1, recTotal=2, recPerPage=1))]
         result = service.pull(self.client, self.profiles, {})
         self.assertEqual(len(result['warnings']), 2)
         self.assertNotIn('SECRET', str(result))
@@ -124,7 +129,8 @@ class RequirementZenTaoTests(unittest.TestCase):
         self.client.assigned = Mock(return_value=[
             dict(id=n, name='相同标题', product_id=product, story_id=55, execution_id=execution, assignee_account='engineer')
             for n, product, execution in ((1, 59, 831), (2, 59, 832), (3, 11, 833))])
-        self.client.view.side_effect = [dict(stories=[dict(id=55, title='列表')]), dict(stories=[])]
+        self.client.view.return_value = dict(project=dict(id=831),
+                                             stories=[dict(id=55, project=831, product=59, title='列表', spec='正文')])
         result = service.pull(self.client, self.profiles, {})
         self.assertEqual(result['stories'][0]['project_id'], '')
         self.assertEqual(result['tasks'][-1]['story_id'], '')
@@ -135,7 +141,8 @@ class RequirementZenTaoTests(unittest.TestCase):
         self.assertEqual(plan, dict(product='59', project='831', row=dict(
             name='列表', type='devel', pri=2, story='55', module='0', assignedTo='engineer', estimate=4,
             estStarted='2026-12-20', deadline='2026-12-29', desc='字段 <x>\n\n验收条件\n可筛选')))
-        self.client.view.side_effect = [dict(productID=59, projects=[dict(id=831)]), dict(story=dict(id=55, product=59))]
+        self.client.view.side_effect = [dict(project=dict(id=831), products=[dict(id=59)]),
+                                        dict(story=dict(id=55, product=59))]
         self.client.request.side_effect = ["<form id='dataform'><input name='name' /></form>",
                                            '{"result":"success","locate":"/task-view-42.html"}']
         service.verify_plan(self.client, plan)
@@ -164,15 +171,16 @@ class RequirementZenTaoTests(unittest.TestCase):
         plan = service.task_plan(remote, self.task, self.profiles)
         with self.assertRaises(ValueError):
             service.task_plan(remote, self.task, {**self.profiles, 's2': self.profiles['s']})
-        for execution, product in (('800', '59'), ('831', '10')):
-            self.client.view.side_effect = [dict(projects=[dict(id=execution)]), dict(story=dict(id=55, product=product))]
+        for membership, product in (('15', '59'), ('59', '10')):
+            self.client.view.side_effect = [dict(project=dict(id=831), products=[dict(id=membership)]),
+                                            dict(story=dict(id=55, product=product))]
             with self.assertRaises(ValueError):
                 service.create_task(self.client, plan)
         self.client.request.assert_not_called()
 
     def test_unknown_write_reconciles_explicit_id_and_all_relations(self):
         plan = service.task_plan(self.req, self.task, self.profiles)
-        self.client.executions = Mock(return_value=[dict(id='831')])
+        self.client.project_relation = Mock(return_value=dict(id='831', products=[dict(id='59')]))
         self.client.story = Mock(return_value=dict(id='55', product_id='59'))
         details = dict(id='42', project_id='831', product_id='59', story_id='55',
                        name='列表', status='doing', assignee_account='engineer')

@@ -17,6 +17,8 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from ai_work_tasks.domain.work_index import positive_id, profile_bindings
+
 SIDES = ('frontend', 'backend')
 SIDE_NAMES = {'frontend': '前端', 'backend': '后端'}
 # Company-wide stacks, mirrored by STACKS in workspace-projects.js: the fallback when neither the
@@ -194,16 +196,35 @@ def sides_of(project, local=None):
     return ['frontend']
 
 
+def bound_node(nodes, product, remote):
+    """A remote project can belong to several products, each with its own repositories."""
+    product, remote = positive_id(product), positive_id(remote)
+    if not remote:
+        return None
+    if product:
+        return nodes.get((product, remote))
+    matches = [node for (_, ident), node in nodes.items() if ident == remote]
+    return matches[0] if len(matches) == 1 else None
+
+
 def project_for(local, task):
     profiles = local['profiles']
     work = task.get('workspace', {})
     if work.get('profile_id'):
         return profiles.get(work['profile_id'], {})
-    upstream = task.get('project_id')
-    candidates = [p for p in profiles.values() if upstream and p.get('zentao_id') == upstream]
-    if not candidates:
-        candidates = [p for p in profiles.values() if p['project'] == task.get('project')
-                      and not (upstream and p.get('zentao_id'))]
+    if work.get('ownership_pending'):
+        return {}
+    execution = positive_id(task.get('execution_id'))
+    upstream = positive_id(task.get('business_project_id'), task.get('project_id'))
+    product = positive_id(task.get('product_id'))
+    if execution or upstream or product:
+        products, nodes = profile_bindings(profiles)
+        return (bound_node(nodes, product, execution) or bound_node(nodes, product, upstream)
+                or products.get(product) or {})
+    if 'assignee_account' in task or '/task-view-' in str(task.get('url') or ''):
+        return {}
+    candidates = [p for p in profiles.values() if p['project'] == task.get('project')
+                  and not p.get('archived') and p.get('status') != 'archived']
     if len(candidates) > 1 and work.get('release'):
         candidates = [p for p in candidates if p['release'] == work['release']]
     return candidates[0] if len(candidates) == 1 else {}

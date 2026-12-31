@@ -23,6 +23,78 @@ class ZenTaoError(RuntimeError):
     pass
 
 
+class ZenTaoAccessError(ZenTaoError):
+    """Authentication / permission responses are never a reason to try a different route."""
+
+
+class ZenTaoMissingView(ZenTaoError):
+    """Only a missing view warrants trying the route for another ZenTao version."""
+
+
+def _required_id(value):
+    ident = positive_id(value)
+    if not ident:
+        raise ZenTaoError('禅道对象编号无效。')
+    return ident
+
+
+def _pager(data, expected, default_size):
+    raw = data.get('pager', data)
+    if not isinstance(raw, dict):
+        raise ZenTaoError('禅道分页格式异常。')
+    try:
+        size = int(raw.get('recPerPage', default_size))
+        total = int(raw.get('recTotal', 0))
+        calculated = (total + size - 1) // size
+        pages = int(raw.get('pageTotal', calculated))
+        if (int(raw.get('pageID', expected)) != expected or size < 1 or total < 0 or pages < 0
+                or expected > max(1, pages) or (total and pages < calculated)):
+            raise ValueError()
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        raise ZenTaoError('禅道分页信息异常，请刷新后重试。') from None
+    return dict(pageID=expected, pageTotal=max(1, pages), recTotal=total, recPerPage=size)
+
+
+def _unique_pages(fetch):
+    """Validate and de-duplicate each page before exposing its rows. Never truncate silently."""
+    seen = set()
+    total, size, pages = 0, 0, 1
+    for page in range(1, 101):
+        rows, pager = fetch(page, total, size)
+        fresh = []
+        for row in rows:
+            if row['id'] not in seen:
+                seen.add(row['id'])
+                fresh.append(row)
+        if not fresh and (page > 1 or pager['pageTotal'] > 1 or pager['recTotal']):
+            raise ZenTaoError('禅道分页重复或缺少记录，未能完整读取。')
+        yield from fresh
+        if page >= pager['pageTotal']:
+            if page < pages or len(seen) < max(total, pager['recTotal']):
+                raise ZenTaoError('禅道列表页数或记录数不足，未能完整读取。')
+            return
+        total, size, pages = pager['recTotal'], pager['recPerPage'], pager['pageTotal']
+    raise ZenTaoError('禅道列表超过单次同步上限，未能完整读取。')
+
+
+def _catalog_rows(block, *, keyed=False):
+    if not isinstance(block, (list, dict)):
+        raise ZenTaoError('禅道列表格式异常。')
+    for key, row in (block.items() if isinstance(block, dict) else enumerate(block)):
+        if not isinstance(row, dict):
+            raise ZenTaoError('禅道明细格式异常。')
+        if keyed and isinstance(block, dict) and not row.get('id'):
+            row = dict(row, id=key)
+        yield row
+
+
+def _check_owner(data, kind, expected, *, required=False):
+    values = [data.get(kind + 'ID'), data.get(kind)]
+    ids = {positive_id(value) for value in values} - {''}
+    if (required or ids) and ids != {expected}:
+        raise ZenTaoError('禅道返回的列表与所选产品或项目不一致。')
+
+
 # ZenTao started keeping per-user metrics on this date; the custom-range endpoint rejects anything earlier.
 METRICS_SINCE = date(2025, 12, 1)
 
@@ -237,6 +309,10 @@ class ZenTao:
             with self.opener.open(request, timeout=timeout) as response:
                 return response.read().decode('utf-8', 'replace')
         except (OSError, ValueError) as error:
+            if getattr(error, 'code', None) in (401, 403):
+                raise ZenTaoAccessError('请检查当前禅道登录状态和访问权限。') from None
+            if getattr(error, 'code', None) in (404, 405):
+                raise ZenTaoMissingView('禅道未找到该页面。') from None
             raise ZenTaoError('无法连接禅道，请检查网络后重试。') from error
 
     @staticmethod
@@ -252,12 +328,26 @@ class ZenTao:
     def view(self, path):
         response = self.json(self.request(path))
         data = response.get('data')
+        if response == {'status': 'fail'}:
+            raise ZenTaoMissingView('禅道未返回页面数据。')
+        if ('locate' in response or (response.get('status') != 'success'
+                and re.search(r'权限|登录|拒绝|denied|forbidden|login', str(response), re.I))):
+            raise ZenTaoAccessError('禅道要求重新登录或没有权限查看该记录。')
         if response.get('status') != 'success' or not isinstance(data, (str, dict)):
             raise ZenTaoError('禅道未返回任务数据。')
         result = self.json(data) if isinstance(data, str) else data
-        if 'locate' in result:
-            raise ZenTaoError('禅道要求重新登录或没有权限查看该任务。')
+        if 'locate' in result or result.get('result') == 'fail':
+            raise ZenTaoAccessError('禅道要求重新登录或没有权限查看该记录。')
         return result
+
+    def _catalog_view(self, primary, *alternatives):
+        """Try the former view only when the requested route is unavailable."""
+        for index, path in enumerate((primary,) + alternatives):
+            try:
+                return self.view(path), index
+            except ZenTaoMissingView:
+                if index == len(alternatives):
+                    raise
 
     # The ID rule is shared by the domain, not owned by this HTTP adapter.
     remote_id = staticmethod(positive_id)
@@ -306,20 +396,39 @@ class ZenTao:
         return [v for v in (block or []) if isinstance(v, dict)]
 
     def products(self):
-        """Every product the account can see: id, name, status and the executions under it."""
-        data = self.view('/product-all.json')
+        """Read all statuses, pairing the ID-to-name selector with paginated product details."""
+        first, _ = self._catalog_view('/product-all-0--all.json', '/product-all.json')
+        names = {}
+
+        def fetch(page, total, size):
+            data = first if page == 1 else self.view(
+                f'/product-all-0-0-all-order_desc-{total}-{size}-{page}.json')
+            choices = data.get('products')
+            if isinstance(choices, dict):
+                for key, value in choices.items():
+                    if self.remote_id(key) and isinstance(value, str) and value.strip():
+                        names[str(key)] = value
+            if 'productStats' in data:
+                rows = _catalog_rows(data['productStats'], keyed=True)
+            elif isinstance(choices, dict) and all(isinstance(v, str) for v in choices.values()):
+                rows = (dict(id=key, name=name) for key, name in names.items())
+            else:
+                rows = _catalog_rows(choices, keyed=True)
+            return [dict(row, id=_required_id(row.get('id'))) for row in rows], _pager(data, page, 10)
+
+        details = {p['id']: p for p in _unique_pages(fetch)}
+        for key, name in names.items():
+            details.setdefault(key, dict(id=key, name=name))
         found = []
-        for row in self._rows(data.get('products') or data.get('productStats')):
-            ident = str(row.get('id') or '')
-            name = row.get('name') or ''
-            if not ident.isdigit() or not name or str(row.get('deleted')) == '1':
+        for ident, row in details.items():
+            if str(row.get('deleted')) == '1':
                 continue
-            found.append({'id': ident, 'name': plain_text(name)[:200],
-                          'status': self.PRODUCT_STATES.get(str(row.get('status')), str(row.get('status') or '')),
-                          'raw_status': str(row.get('status') or ''),
-                          'url': f'{self.base}/product-browse-{ident}.html'})
-        if not found and not (data.get('products') or data.get('productStats')):
-            raise ZenTaoError('禅道产品列表格式已变化。')
+            name = plain_text(row.get('name') or names.get(ident))[:200]
+            if not name:
+                raise ZenTaoError('禅道产品名称缺失。')
+            status = str(row.get('status') or '')
+            found.append(dict(id=ident, name=name, status=self.PRODUCT_STATES.get(status, status),
+                              raw_status=status, url=f'{self.base}/product-browse-{ident}.html'))
         found.sort(key=lambda p: (p['raw_status'] == 'closed', p['name']))
         return found
 
@@ -353,74 +462,77 @@ class ZenTao:
         return {'id': ident, 'name': plain_text(project.get('name'))[:200], 'products': list(found.values())}
 
     def executions(self, product):
-        """Executions (iterations / projects) of one product, with task and hour counters."""
-        data = self.view(f'/product-browse-{product}.json')
-        product_block = data.get('product') if isinstance(data.get('product'), dict) else {}
-        returned = str(data.get('productID') or product_block.get('id') or '')
-        if returned and returned != str(product):
-            raise ZenTaoError(f'禅道没有返回产品 #{product} 的项目列表。')
-        blocks = data.get('executions')
-        modern = blocks is not None
-        blocks = blocks or data.get('projects') or {}
-        found = []
-        for row in self._rows(blocks):
-            ident = str(row.get('id') or '')
-            if not ident.isdigit() or str(row.get('deleted')) == '1':
-                continue
-            # Counters live either on the row (projectStats style) or in a sibling stats block.
-            stats = (data.get('projectStats') or data.get('executionStats') or {})
-            stat = stats.get(ident, {}) if isinstance(stats, dict) else {}
-            found.append({
-                'id': ident, 'name': plain_text(row.get('name') or '')[:200],
-                'status': str(row.get('status') or ''), 'begin': str(row.get('begin') or '')[:10],
-                'end': str(row.get('end') or '')[:10],
-                'tasks': self._number(stat.get('taskCount') if stat else row.get('taskCount')) or 0,
-                'done': self._number(stat.get('doneTaskCount') if stat else row.get('doneTaskCount')) or 0,
-                'hours': self._number(stat.get('totalConsumed') if stat else row.get('consumed')) or 0,
-                'url': (f'{self.base}/execution-task-{ident}.html' if modern
-                        else f'{self.base}/project-task-{ident}.html'),
-                'project_style': not modern,
-            })
+        """Read projects scoped to one product; 'projects' on project-all is a global selector."""
+        product = _required_id(product)
+        path = f'/project-all-all-0-order_desc-{product}'
+        first, legacy = self._catalog_view(path + '.json', f'/product-browse-{product}.json')
+        modern = legacy and 'executions' in first
+
+        def fetch(page, total, size):
+            if legacy and page > 1:
+                raise ZenTaoError('当前禅道版本不支持此项目列表的分页。')
+            data = first if page == 1 else self.view(f'{path}-{total}-{size}-{page}.json')
+            _check_owner(data, 'product', product)
+            if not legacy and self.remote_id(data.get('productID')) != product:
+                raise ZenTaoError('无法确认禅道项目列表所属产品。')
+            field = ('executions' if modern else 'projects') if legacy else 'projectStats'
+            counters = data.get('executionStats') or data.get('projectStats') or {}
+            result = []
+            for row in _catalog_rows(data.get(field), keyed=True):
+                ident = _required_id(row.get('id'))
+                stat = counters.get(ident, {}) if legacy and isinstance(counters, dict) else {}
+                result.append(dict(
+                    id=ident, name=plain_text(row.get('name'))[:200], status=str(row.get('status') or ''),
+                    begin=str(row.get('begin') or '')[:10], end=str(row.get('end') or '')[:10],
+                    tasks=self._number(stat.get('taskCount', row.get('taskCount'))) or 0,
+                    done=self._number(stat.get('doneTaskCount', row.get('doneTaskCount'))) or 0,
+                    hours=self._number(stat.get('totalConsumed', row.get('totalConsumed', row.get('consumed')))) or 0,
+                    url=(f'{self.base}/execution-task-{ident}.html' if modern
+                         else f'{self.base}/project-task-{ident}.html'),
+                    project_style=not modern, deleted=str(row.get('deleted')) == '1'))
+            return result, _pager(data, page, 10)
+
+        found = [row for row in _unique_pages(fetch) if not row.pop('deleted')]
         found.sort(key=lambda e: (e['end'] or '9999', e['name']))
         return found
 
     def execution_tasks(self, execution, *, project_style=None):
-        """Open + closed tasks of one execution, reduced to the fields the flow view paints.
+        """Explicitly include closed tasks and retain the same filter and ordering across pages."""
+        execution = _required_id(execution)
+        project_path = f'/project-task-{execution}'
+        execution_path = f'/execution-task-{execution}'
+        paths = [project_path + '-all.json', project_path + '-0-100-1.json']
+        if project_style is None:
+            paths.insert(1, execution_path + '-0-100-1.json')
+        elif not project_style:
+            paths = [execution_path + '-0-100-1.json']
+        first, index = self._catalog_view(*paths)
+        selected = paths[index]
+        kind = 'execution' if selected.startswith(execution_path) else 'project'
 
-        ZenTao 15+ lists them under /execution-task-…; older builds under /project-task-…. The
-        first page decides which one the site serves unless ``project_style`` says so.
-        """
-        found = []
-        style = project_style
-        for page in range(1, 21):
-            path = (f'/project-task-{execution}' if style else f'/execution-task-{execution}') + f'-0-100-{page}.json'
-            try:
-                data = self.view(path)
-            except ZenTaoError:
-                if style is None and page == 1:
-                    style, path = True, f'/project-task-{execution}-0-100-{page}.json'
-                    data = self.view(path)
-                else:
-                    raise
-            style = bool(style)
-            rows = data.get('tasks')
-            if not isinstance(rows, (dict, list)):
-                # Older builds expose the list under projectTask / executionTask.
-                rows = data.get('projectTask') or data.get('executionTask') or {}
+        def fetch(page, total, size):
+            if page == 1:
+                data = first
+            elif selected.endswith('-all.json'):
+                data = self.view(f'{project_path}-all-0-status,id_desc-{total}-{size}-{page}.json')
+            else:
+                data = self.view(f'/{kind}-task-{execution}-0-{size}-{page}.json')
+            _check_owner(data, kind, execution)
+            block = data.get('tasks', data.get('projectTask', data.get('executionTask')))
             users = data.get('users') or {}
             project = data.get('project') or data.get('execution') or {'id': execution}
-            for task in self._rows(rows):
-                if str(task.get('deleted')) == '1':
-                    continue
-                found.append(self.task_fields(task, users, project))
-            pager = data.get('pager') or {}
-            try:
-                pages = int(pager.get('pageTotal') or 1)
-            except (TypeError, ValueError):
-                pages = 1
-            if page >= pages:
-                break
-        return found
+            if not isinstance(project, dict) or not isinstance(users, dict):
+                raise ZenTaoError('禅道项目任务格式异常。')
+            result = []
+            for task in _catalog_rows(block, keyed=True):
+                _check_owner(task, kind, execution)
+                _required_id(task.get('id'))
+                entry = self.task_fields(task, users, project)
+                entry['deleted'] = str(task.get('deleted')) == '1'
+                result.append(entry)
+            return result, _pager(data, page, 100)
+
+        return [row for row in _unique_pages(fetch) if not row.pop('deleted')]
 
     # Keep the same native story aliases as requirement_fields(). Site extensions
     # can supply a canonical document key directly on the story or under doc.
@@ -454,44 +566,61 @@ class ZenTao:
     def stories(self, product):
         return list(self.iter_stories(product))
 
+    def product_story_page(self, product, page=1, total=0, size=0):
+        """One product page for incremental readers; subsequent requests use the returned pager."""
+        product = _required_id(product)
+        if not all(type(n) is int and n >= 0 for n in (page, total, size)) or not page or (page > 1 and not size):
+            raise ZenTaoError('禅道需求分页参数无效。')
+        path = f'/product-browse-{product}-0-allstory-0-story'
+        legacy_path = f'/product-story-{product}'
+        if page > 1:
+            path += f'-id_desc-{total}-{size}-{page}'
+            legacy_path += f'-0-0-all-0-id_desc-{total}-{size}-{page}'
+        data, _ = self._catalog_view(path + '.json', legacy_path + '.json')
+        _check_owner(data, 'product', product)
+        pager = _pager(data, page, size or 20)
+        rows = data.get('stories')
+        if not rows and 'productStories' in data:
+            rows = data['productStories']
+        found = {}
+        for row in _catalog_rows(rows):
+            _check_owner(row, 'product', product)
+            _required_id(self.remote_id(row.get('id'), row.get('storyID')))
+            entry = self._story_fields(row, product)
+            if entry:
+                found.setdefault(entry['id'], entry)
+        if not found and (page > 1 or pager['pageTotal'] > 1 or pager['recTotal']):
+            raise ZenTaoError('禅道需求分页缺少记录。')
+        return list(found.values()), pager
+
     def iter_stories(self, product):
-        """Yield validated pages; a later failure does not discard earlier pages."""
-        product = self.remote_id(product)
-        if not product:
-            raise ZenTaoError('禅道产品编号无效。')
-        path = f'/product-story-{product}.json'
-        seen = set()
-        for page in range(1, 21):
-            data = self.view(path)
-            expected = self.remote_id(data.get('productID'), data.get('product'))
-            rows = data.get('stories')
-            if not rows and 'productStories' in data:
-                rows = data['productStories']
-            pager = data.get('pager') or data
-            if expected and expected != product:
-                raise ZenTaoError('禅道返回了其他产品的需求列表。')
-            if not isinstance(rows, (list, dict)) or not isinstance(pager, dict):
-                raise ZenTaoError('禅道需求列表格式异常。')
-            try:
-                size = int(pager.get('recPerPage') or 20)
-                total = int(pager.get('recTotal') or 0)
-                pages = int(pager.get('pageTotal') or ((total + size - 1) // size))
-                if int(pager.get('pageID', page)) != page or size < 1 or total < 0 or pages < 0:
-                    raise ValueError()
-            except (TypeError, ValueError, ZeroDivisionError):
-                raise ZenTaoError('禅道需求分页信息异常。') from None
-            before = len(seen)
-            for row in self._rows(rows):
-                entry = self._story_fields(row, product)
-                if entry and entry['id'] not in seen:
-                    seen.add(entry['id'])
-                    yield entry
-            if page > 1 and rows and len(seen) == before:
-                raise ZenTaoError('禅道需求页重复，请检查分页配置。')
-            if page >= pages:
-                return
-            path = f'/product-story-{product}-0-0-all-0-id_desc-{total}-{size}-{page + 1}.json'
-        raise ZenTaoError('该产品的禅道需求页数超过同步上限。')
+        """Yield validated product pages; a later failure does not discard earlier pages."""
+        yield from _unique_pages(lambda page, total, size: self.product_story_page(product, page, total, size))
+
+    def iter_project_stories(self, project, product):
+        """Read project associations, filtering multi-product pages only after pagination checks."""
+        project, product = _required_id(project), _required_id(product)
+        path = f'/project-story-{project}'
+
+        def fetch(page, total, size):
+            data = self.view(path + '.json' if page == 1 else
+                             f'{path}-order_desc-all-0-{total}-{size}-{page}.json')
+            _check_owner(data, 'project', project)
+            result = []
+            for row in _catalog_rows(data.get('stories')):
+                _check_owner(row, 'project', project, required=True)
+                owner = _required_id(self.remote_id(row.get('productID'), row.get('product')))
+                _check_owner(row, 'product', owner)
+                ident = _required_id(self.remote_id(row.get('storyID'), row.get('story'), row.get('id')))
+                entry = self._story_fields(dict(row, id=ident), owner)
+                if entry:
+                    entry['project_id'] = project
+                    result.append(entry)
+            return result, _pager(data, page, 50)
+
+        for entry in _unique_pages(fetch):
+            if entry['product_id'] == product:
+                yield entry
 
     def story(self, ident):
         """Verify a single story's current product before writing a task."""
@@ -506,6 +635,11 @@ class ZenTao:
         result = self._story_fields(row, product)
         if not product or not result:
             raise ZenTaoError('无法确认禅道需求当前的归属。')
+        # The top-level projects dictionary is a site-wide selector. Only story.projects
+        # represents actual membership. Keep every association, never just the first one.
+        projects = {self.remote_id(p.get('project'), p.get('id')) for p in self._rows(row.get('projects'))}
+        if projects - {''}:
+            result['project_ids'] = sorted(projects - {''}, key=int)
         return result
 
     def details(self, key):
@@ -531,36 +665,30 @@ class ZenTao:
         """Read all pages of My tasks. Check ownership even if the server ignores the filter."""
         return cached_list(self.base, self.account, 'assigned', self._assigned, reuse=reuse)
 
+    def _assigned_items(self, kind):
+        """Detect repeated raw pages before filtering other accounts and deleted assignments."""
+        def fetch(page, total, size):
+            data = self.view(f'/my-{kind}-assignedTo-id_desc-0-100-{page}.json')
+            users = data.get('users') or {}
+            if not isinstance(users, dict):
+                raise ZenTaoError('禅道指派列表的用户信息异常。')
+            rows = [dict(id=_required_id(item.get('id')), item=item, users=users)
+                    for item in _catalog_rows(data.get(kind + 's'))]
+            return rows, _pager(data, page, 100)
+
+        for row in _unique_pages(fetch):
+            item = row['item']
+            if item.get('assignedTo') == self.account and str(item.get('deleted')) != '1':
+                yield item, row['users']
+
     def _assigned(self):
-        found = {}
-        for page in range(1, 101):
-            data = self.view(f'/my-task-assignedTo-id_desc-0-100-{page}.json')
-            rows = data.get('tasks')
-            pager = data.get('pager') or data
-            if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
-                raise ZenTaoError('禅道中「指派给我」的任务格式已变化。')
-            if str(pager.get('pageID', page)) != str(page):
-                raise ZenTaoError('禅道任务分页异常，请重试。')
-            for task in rows.values() if isinstance(rows, dict) else rows:
-                if not isinstance(task, dict) or not re.fullmatch(r'[1-9]\d{0,9}', str(task.get('id'))):
-                    raise ZenTaoError('禅道返回了无效的任务。')
-                if task.get('assignedTo') != self.account or str(task.get('deleted')) == '1':
-                    continue
-                project = {'id': task.get('projectID') or task.get('project'), 'name': task.get('projectName')}
-                row = self.task_fields(task, data.get('users') or {}, project)
-                row['assigned_date'] = str(task.get('assignedDate') or task.get('openedDate') or '')[:10]
-                found[row['id']] = row
-            try:
-                if 'pageTotal' in pager:
-                    pages = int(pager['pageTotal'])
-                else:
-                    size = int(pager.get('recPerPage', 100))
-                    pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
-            except (TypeError, ValueError, ZeroDivisionError) as error:
-                raise ZenTaoError('无法读取禅道任务分页信息。') from error
-            if page >= pages:
-                return list(found.values())
-        raise ZenTaoError('禅道返回的任务页数过多，请先用链接导入。')
+        found = []
+        for task, users in self._assigned_items('task'):
+            project = {'id': task.get('projectID') or task.get('project'), 'name': task.get('projectName')}
+            row = self.task_fields(task, users, project)
+            row['assigned_date'] = str(task.get('assignedDate') or task.get('openedDate') or '')[:10]
+            found.append(row)
+        return found
 
     def worklog(self, key):
         path = f'/task-recordEstimate-{key}.json'
@@ -683,6 +811,7 @@ class ZenTao:
             'opened_at': str(bug.get('openedDate') or '')[:10],
             'product': str((product or {}).get('name') or ''),
             'product_id': self.remote_id(bug.get('productID'), bug.get('product'), (product or {}).get('id')),
+            'story_id': self.remote_id(bug.get('storyID'), bug.get('story')),
             'project_id': self.remote_id(bug.get('projectID'), bug.get('project')),
             'project': plain_text(bug.get('projectName'))[:200],
             'execution_id': self.remote_id(bug.get('executionID'), bug.get('execution')),
@@ -736,42 +865,19 @@ class ZenTao:
         The list rows do not carry product / module display names on this ZenTao build, so those
         stay empty and are filled in by ``bug_details`` when a Bug is opened.
         """
-        found = {}
-        for page in range(1, 101):
-            data = self.view(f'/my-bug-assignedTo-id_desc-0-100-{page}.json')
-            rows = data.get('bugs')
-            pager = data.get('pager') or data
-            if not isinstance(rows, (dict, list)) or not isinstance(pager, dict):
-                raise ZenTaoError('禅道中「指派给我」的 Bug 格式已变化。')
-            if str(pager.get('pageID', page)) != str(page):
-                raise ZenTaoError('禅道 Bug 分页异常，请重试。')
-            users = data.get('users') or {}
-            for bug in rows.values() if isinstance(rows, dict) else rows:
-                if not isinstance(bug, dict) or not re.fullmatch(r'[1-9]\d{0,9}', str(bug.get('id'))):
-                    raise ZenTaoError('禅道返回了无效的 Bug。')
-                if bug.get('assignedTo') != self.account or str(bug.get('deleted')) == '1':
-                    continue
-                row = self.bug_fields(bug, users, {'name': bug.get('productName') or ''})
-                row['assigned_date'] = str(bug.get('assignedDate') or bug.get('openedDate') or '')[:10]
-                row['last_edited'] = str(bug.get('lastEditedDate') or '')[:16]
-                deadline = str(bug.get('deadline') or '')
-                row['deadline'] = '' if deadline.startswith('0000') else deadline[:10]
-                row['opened_account'] = str(bug.get('openedBy') or '')
-                row['module_id'] = str(bug.get('module') or '')
-                row['type'] = str(bug.get('type') or '')
-                row['duplicate_bug'] = str(bug.get('duplicateBug') or '')
-                found[row['id']] = row
-            try:
-                if 'pageTotal' in pager:
-                    pages = int(pager['pageTotal'])
-                else:
-                    size = int(pager.get('recPerPage', 100))
-                    pages = (int(pager.get('recTotal', len(rows))) + size - 1) // size
-            except (TypeError, ValueError, ZeroDivisionError) as error:
-                raise ZenTaoError('无法读取禅道 Bug 分页信息。') from error
-            if page >= pages:
-                return list(found.values())
-        raise ZenTaoError('禅道返回的 Bug 页数过多，请稍后再试。')
+        found = []
+        for bug, users in self._assigned_items('bug'):
+            row = self.bug_fields(bug, users, {'name': bug.get('productName') or ''})
+            row['assigned_date'] = str(bug.get('assignedDate') or bug.get('openedDate') or '')[:10]
+            row['last_edited'] = str(bug.get('lastEditedDate') or '')[:16]
+            deadline = str(bug.get('deadline') or '')
+            row['deadline'] = '' if deadline.startswith('0000') else deadline[:10]
+            row['opened_account'] = str(bug.get('openedBy') or '')
+            row['module_id'] = str(bug.get('module') or '')
+            row['type'] = str(bug.get('type') or '')
+            row['duplicate_bug'] = str(bug.get('duplicateBug') or '')
+            found.append(row)
+        return found
 
     def task_comment(self, key, text):
         """Append a note to a ZenTao task's history (the note box on the task page).

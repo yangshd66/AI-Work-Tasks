@@ -338,6 +338,45 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     expect(shell.route()).toBe('#/bugs')
   })
 
+  it('8.4.1 只取当前产品的项目，忽略切换产品前发出的慢响应', async () => {
+    let finish!: (value: unknown) => void
+    const slow = new Promise(resolve => { finish = resolve })
+    const { calls, win } = mountShell(call => {
+      if (call.url.startsWith('/api/workspace?')) return baseSnapshot({
+        profiles: [{ id: 'p1', project: '产品 A', product_id: '59', status: 'active' }]
+      })
+      if (call.url.endsWith('/zentao-wizard-tree')) {
+        if (call.body?.catalog_only) return { products: [
+          { id: '59', name: '产品 A', profile_id: 'p1', lazy: true }, { id: '60', name: '产品 B', lazy: true }] }
+        if (call.body?.product === '59') return slow
+        return { executions: [{ id: '31', name: '产品 B 的项目', profile_id: 'b' }] }
+      }
+      if (call.url.endsWith('/zentao-my-open')) return { tasks: [{ id: '7', name: '任务 B' }] }
+      return { ok: true, steps: {}, warnings: [] }
+    })
+    await settle()
+    await win.__shell.wizard('')
+    await settle()
+    const tree = () => calls.filter(c => c.url.endsWith('/zentao-wizard-tree')).map(c => c.body?.product)
+    const product = win.document.querySelector<HTMLSelectElement>('[name=wizard_product]')!
+    const node = win.document.querySelector<HTMLSelectElement>('[name=wizard_node]')!
+    expect(tree()).toEqual([undefined, '59'])
+    expect(node.disabled).toBe(true)
+    product.value = '60'
+    product.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    expect(node.disabled).toBe(false)
+    node.value = '31'
+    node.dispatchEvent(new win.Event('change', { bubbles: true }))
+    await settle()
+    finish({ executions: [{ id: '31', name: '产品 A 的项目', profile_id: 'a' }] })
+    await settle()
+    expect(tree()).toEqual([undefined, '59', '60'])
+    expect(node.options[1]!.textContent).toBe('产品 B 的项目')
+    expect(win.document.querySelector<HTMLElement>('[data-action=wizard-import]')?.dataset.node).toBe('b')
+    expect(calls.find(c => c.url.endsWith('/zentao-my-open'))?.body).toMatchObject({ product: '60', execution: '31' })
+  })
+
   it('7.0 研发端：新增任务向导按 产品 → 项目/执行 → 关联或新建 走完，关联现有任务走 sync 按 ID 导入', async () => {
     // Admin-maintained binding: one product with two repositories per side, one bound execution under it.
     const profiles = [
@@ -428,7 +467,7 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     await settle()
     await settle()
     const sync = calls.find(c => c.url.endsWith('/workspace/sync'))
-    expect(sync?.body).toMatchObject({ links: '18', day: '2026-12-28' })
+    expect(sync?.body).toMatchObject({ links: '18', day: '2026-12-28', selection: { product: '59', project: '31' } })
     expect(calls.some(c => c.url.endsWith('/zentao-create'))).toBe(false)
     // The dialog is gone and the imported task is opened on the task page (``creating`` navigation
     // builds the detail pane itself, so the legacy form renders straight into #detail).
@@ -486,6 +525,7 @@ describe('legacy shell · router guard (6.0 regression)', () => {
     await settle()
     await settle()
     expect(calls.filter(c => c.url.endsWith('/zentao-create'))).toHaveLength(1)
+    expect(calls.find(c => c.url.endsWith('/zentao-create'))?.body).toMatchObject({ product: '59', project: '31' })
     expect(doc.querySelector('#detail')?.textContent).toContain('新任务')
   })
 

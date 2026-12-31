@@ -116,11 +116,15 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
                         users=dict(bob='鲍勃', alice='爱丽丝'), product=dict(name='智算平台'),
                         actions=[dict(actor='bob', action='opened', date='2026-12-20 10:00:00', comment='')])
         elif self.path.startswith('/my-task-assignedTo-'):
+            if getattr(self.server, 'multi_product_project', False):
+                task['storyID'] = 80
             data = dict(tasks=[task, dict(task, id=19, assignedTo='bob'),
                                dict(task, id=20, deadline='2020-01-01'),
                                dict(task, id=21, status='closed'),
                                dict(task, id=22, status='pause', name='已暂停的任务'),
                                *getattr(self.server, 'extra_tasks', [])], pager={'pageTotal': 1})
+        elif self.path == '/story-view-80.json':
+            data = dict(story=dict(id=80, title='需求', product=3, projects=[dict(project=1)]))
         elif self.path == '/task-view-18.json':
             data = dict(task=dict(task, linkedBug='77', executionID=831), project=dict(id=1, name='项目'),
                         product=dict(id=3, name='智算平台'), execution=dict(id=831, name='智算一体化 2.3'),
@@ -137,8 +141,9 @@ class ZenTaoFixture(BaseHTTPRequestHandler):
             ])
         # Product tree for the admin workflow: one product, two executions, a handful of tasks.
         elif self.path == '/project-view-1.json':
-            data = dict(project=dict(id=1, name='研发项目'),
-                        products={'3': dict(id=3, name='智算平台'), '9': dict(id=9, name='旧产品')})
+            data = dict(project=dict(id=1, name='研发项目'), products={'3': dict(id=3, name='智算平台')})
+            if getattr(self.server, 'multi_product_project', False):
+                data['products']['9'] = dict(id=9, name='旧产品')
         elif self.path == '/execution-view-831.json':
             # ZenTao 15+: an execution belongs to a project (tasks opened on the project carry only that id).
             data = dict(execution=dict(id=831, name='智算一体化 2.3', project=1, product='3'))
@@ -312,6 +317,8 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_work_index_uses_assigned_ids_and_explicit_project_products(self):
         fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.multi_product_project = True
+        fixture.extra_tasks = [dict(id=23, projectID=1, assignedTo='alice', status='doing', name='无需求的任务')]
         fixture.title = '实际任务名称'
         fixture.posts, fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], [], []
         url = f'http://127.0.0.1:{fixture.server_port}'
@@ -330,8 +337,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(keys, [row['key'] for row in again['items']])
         self.assertEqual(len(keys), len(set(keys)))
         items = {row['key']: row for row in result['items']}
-        self.assertEqual(items['task:18']['product_ids'], ['3', '9'])
+        self.assertEqual(items['task:18']['product_ids'], ['3'])
+        self.assertEqual(items['task:18']['relationship'], 'confirmed')
         self.assertEqual(items['task:18']['project_id'], '1')
+        self.assertEqual(items['task:23']['product_ids'], [])
+        self.assertEqual(items['task:23']['relationship'], 'unknown')
+        self.assertEqual({g['id'] for g in result['groups']}, {'3', ''})
+        self.assertCountEqual([k for g in result['groups'] for c in g['projects'] for k in c['item_keys']], keys)
         self.assertEqual(items['bug:77']['product_ids'], ['3'])
         self.assertEqual(items['bug:77']['relationship'], 'product-only')
         self.assertEqual(set(fixture.posts), {'/user-login.html'})
@@ -340,6 +352,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_project_sync_mirrors_zentao_hierarchy_and_links_tasks(self):
         """产品 → 主项目、项目 → 节点，按远端编号去重；本地配置与人工绑定不被改写。"""
         fixture = ThreadingHTTPServer(('127.0.0.1', 0), ZenTaoFixture)
+        fixture.multi_product_project = True
         fixture.title = '实际任务名称'
         fixture.posts, fixture.created, fixture.resolved, fixture.bug_efforts, fixture.task_comments = [], [], [], [], []
         url = f'http://127.0.0.1:{fixture.server_port}'
@@ -356,23 +369,19 @@ class WorkspaceTests(unittest.TestCase):
         profiles = self.ws.read()['profiles']
         by_product = {p['product_id']: p for p in profiles.values() if not p.get('parent_id')}
         by_node = {p['zentao_id']: p for p in profiles.values() if p.get('parent_id')}
-        # Product #3 was bound by the user: kept as is, not duplicated. Product #9 was created.
+        # Only product #3 is verified by the story; no assigned work confirmed product #9.
         self.assertEqual(by_product['3']['id'], mine)
         self.assertEqual(by_product['3']['project'], '我的产品')
         self.assertEqual((by_product['3']['repositories'][0]['path'], by_product['3']['stack']), ('a/ui', 'Vue'))
         self.assertNotIn('auto', by_product['3'])
-        self.assertEqual(by_product['9']['project'], '旧产品')
-        self.assertTrue(by_product['9']['auto'])
-        self.assertEqual(by_product['9']['zentao_url'], url + '/product-browse-9.html')
-        # Project #1 became one node under the user's product; its parent follows ZenTao's membership
-        # (product #3 is the one the user bound, so it hangs there rather than under the auto product).
+        self.assertNotIn('9', by_product)
         self.assertEqual(by_node['1']['project'], '研发项目')
         self.assertTrue(by_node['1']['auto'])
         self.assertEqual(by_node['1']['parent_id'], mine)
         # Syncing twice changes nothing; IDs are the dedupe key.
-        self.assertEqual((len(result['created_products']), len(result['created_nodes'])), (1, 1))
+        self.assertEqual((len(result['created_products']), len(result['created_nodes'])), (0, 1))
         self.assertEqual((again['created_products'], again['created_nodes']), ([], []))
-        self.assertEqual(len(profiles), 3)
+        self.assertEqual(len(profiles), 2)
         # The imported ZenTao task is pointed at the node for its project; the user's own task is untouched.
         self.assertEqual(synced['keys'], ['zt-18'])
         task = self.call('detail', key='zt-18')['task']
@@ -757,6 +766,8 @@ class WorkspaceTests(unittest.TestCase):
         self.call('profile-save', **dict(profiles[sid], revision=profiles[sid]['revision'], zentao_id=''))
         profiles = {p['id']: p for p in self.ws.state(summary=True)['profiles']}
         self.assertEqual(profiles[sid]['missing'], ['禅道节点'])
+        # Restore the ID for the task assertions below. A matching title is not a binding.
+        self.call('profile-save', **dict(profiles[sid], zentao_id='42'))
         # Tasks: a label, a window and a project are required; a 修 Bug task also needs the Bug.
         data = {}
         week = self.ws.store.week(data, now().date())
@@ -2598,6 +2609,7 @@ sys.exit(1)
         and the Bug list are each paged once, the project tree is filled, and the summary + time are
         persisted so every page shows the same「最后更新」."""
         fixture = self._zentao()
+        fixture.multi_product_project = True
         with serving(fixture), patch.dict(os.environ, WORK_TASK_ZENTAO_PASSWORD='mock', no_proxy='127.0.0.1'):
             result = self.call('sync-all', background=True)
             self.assertTrue(result['ok'], result['warnings'])
@@ -2607,13 +2619,12 @@ sys.exit(1)
             lists = [p for p in fixture.gets if p.startswith(('/my-task-assignedTo-', '/my-bug-assignedTo-'))]
             self.assertEqual(len([p for p in lists if 'my-task' in p]), 1, lists)
             self.assertEqual(len([p for p in lists if 'my-bug' in p]), 1, lists)
-            # Project tree: product 3 (from the Bug row) → main project; execution 831 (from the task
-            # detail) → node under it. Task zt-18 is bound to the node by its execution ID.
+            # The project lists products 3 and 9. Story 80 and the Bug both select product 3.
             local = self.ws.read()
             products = [p for p in local['profiles'].values() if not p.get('parent_id')]
-            # The project relation lists products 3 and 9; both main projects exist, product 3 is
-            # the one the Bug row names.
-            self.assertEqual(sorted(p['product_id'] for p in products), ['3', '9'])
+            self.assertEqual([p['product_id'] for p in products], ['3'])
+            self.assertEqual(fixture.gets.count('/story-view-80.json'), 1)
+            self.assertNotIn('/product-all.json', fixture.gets)
             product3 = next(p for p in products if p['product_id'] == '3')
             # The assigned-task list row carries projectID 1 (no execution), so the node is the
             # ZenTao *project* 1; the task copy is bound to it through its project ID fallback.

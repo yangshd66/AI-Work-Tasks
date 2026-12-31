@@ -140,16 +140,32 @@ Cursor、Claude Code、CodeBuddy 和 DeepSeek Harness 通过工作台续接。�
 
 1. 各设备从列表用 `requirements-team-set` 选择同一挂载目录。站点摘要区分目录，随机团队标识防止断挂后误连。产品经理用 `requirements-team-share` 逐条确认共享。团队文件只保存允许的业务字段，按禅道产品、项目或执行编号转换本机 ID，不共享本机工作区路径、配置或登录信息。缺少唯一映射时仍保留远端编号，创建任务前要核对本机绑定。
 2. `requirement_team.py` 使用同一文件系统上的排他建目录、版本比对和原子替换。要求共享盘支持这些语义。单条快照含历史最多 8 MB，冲突先刷新，损坏或不可用时保留缓存。停用只隐藏记录，归档和恢复随共享保存。权限由共享目录控制，应用角色约束操作入口。若写入机器异常退出后持续提示正在保存，管理员应先确认无人写入，再检查残留的 `.writing` 目录。
-3. 可见的正式列表打开时先读本机，每 30 秒检查团队更新，每 3 分钟同时读取禅道。编辑、详情、拆分和角色预览不轮询。手动「立即同步」执行 `requirements-sync`，仅刷新团队用 `requirements-team-refresh`。禅道适配器按本人指派和已绑定产品读取，每轮最多 20 个产品、每产品 20 页，另可补查 5 条需求和 20 项关联任务。超限或部分失败时提示并保留旧数据。未返回的记录不会被当作删除。
+3. 可见的正式列表打开时先读本机，每 30 秒检查团队更新，每 3 分钟同时读取禅道。编辑、详情、拆分和角色预览不轮询。手动「立即同步」执行 `requirements-sync`，仅刷新团队用 `requirements-team-refresh`。禅道适配器读取本人指派和已绑定项目。每轮最多处理 20 个目录范围，按需补查最多 20 条需求和 20 项关联任务。分批进度按本机账号保存在 `pull_cursors`。超限或部分失败时提示并保留旧数据。未返回的记录不会被当作删除。
 4. `requirement_merge.py` 仅更新未编辑的自动导入稿。若团队已有相同禅道需求，优先合并未改动的导入稿，保留有修改的冲突项。远端状态单独显示，不推进本地阶段。手动关联或解除用 `requirements-story-bind`。已创建或待核对的任务锁定需求关联和重新拆分。
 5. `requirement_publish.py` 仅允许产品经理逐项写回。`requirements-publish-preview` 核实归属，生成 5 分钟有效的单次预览票据。`requirements-publish-confirm` 再次校验账号、团队、版本和服务端计划，先持久化待核验标记，再提交创建。未知结果不会重发。`requirements-publish-reconcile` 按编号核对原始任务信息后关联，确实未创建时可在 5 分钟后经二次确认用 `requirements-publish-clear` 解除标记。无需修改团队文件。
+
+### 8.4.1 公司禅道读取与归属
+
+员工端沿用当前账号的页面 JSON 接口。所有列表按远端编号去重。已知总数时检查累计唯一编号数，页码异常、重复页和数据不全均提示错误。仅在页面不存在时尝试旧路径，登录过期或权限不足直接停止该查询。
+
+| 用途 | 读取入口 | 处理规则 |
+| --- | --- | --- |
+| 产品 | `product-all-0--all` | 合并 `products` 的编号与名称和分页的 `productStats` |
+| 某产品下的项目 | `project-all-all-0-order_desc-{product}` | 按产品读取 `projectStats`，排除全站 `projects` 下拉选项 |
+| 项目任务 | `project-task-{project}-all` | 保持全状态过滤和排序，包含已完成、无需求的任务 |
+| 个人工作 | `my-task-assignedTo`、`my-bug-assignedTo`、`project-view`、`story-view` | 在原始页核对编号后过滤账号和删除标记。按类型和编号去重。先用直接产品编号或项目唯一产品，多产品且缺编号时按需查需求 |
+| 需求 | `project-story-{project}`、`product-browse-{product}-0-allstory-0-story` | 项目页先核项目及完整分页，再筛选产品。仅绑定产品时由手动同步每次取一页，检查跨页重复并续读。归档、重复节点或项目读取失败均不扩大到产品范围 |
+
+`application/task_wizard.py` 先处理 `zentao-wizard-tree` 的 `catalog_only` 请求，再按所选 `product` 读取项目。客户端切换产品后丢弃旧响应，关联任务时服务端重新检查详情。未提供参数的旧客户端仍可获取完整目录。项目及任务等连续翻页的查询每次最多 100 页，超过时报告未读全。
+
+`domain/work_index.py` 使用产品编号定位主项目，使用产品编号和项目或执行编号共同定位子项目。同一远端项目在不同产品下可有独立仓库。已归档、同一范围存在重复记录或证据冲突时，停止自动绑定。项目归属每次核对最多 40 个项目，后续同步按 `project_sync_cursor` 续查。仅 `workspace.auto_profile_id` 仍与当前绑定相符的任务允许自动改挂。用户手动选择后清除此标记。旧数据不做破坏性清理。
 
 ### 禅道接口扩展
 
 | 接口变化 | 调整位置 | 必须保留的行为 |
 | --- | --- | --- |
 | 现有接口增加正文或自定义字段 | `integrations/zentao_tasks.py` 的 `ZenTao.STORY_DOCUMENT_FIELDS` 支持别名元组，如 `'goal': ('businessGoal',)`。也接受顶层或 `doc` 下的标准字段 | 只映射 `DOC_SECTIONS` 中的文本字段，去除 HTML，缺失值不清空已有正文 |
-| 更换列表、详情或批量读取接口 | 在应用创建 `Workspace(..., requirement_adapter=...)` 时注入适配器，默认实现为 `application/requirement_zentao.py`。可用 `connect(root)` 替换客户端，保留 `base` 和 `account`。`pull(client, profiles, data, reuse=...)` 返回 stories、tasks、warnings | 禅道编号统一为十进制字符串。只传标准化业务字段，不能把完整响应交给页面或共享盘。账号和站点须与当前连接一致 |
+| 更换列表、详情或批量读取接口 | 在应用创建 `Workspace(..., requirement_adapter=...)` 时注入适配器，默认实现为 `application/requirement_zentao.py`。可用 `connect(root)` 替换客户端，保留 `base` 和 `account`。`pull(client, profiles, data, reuse=...)` 返回 stories、tasks、warnings 和可选的 pull_cursors | 禅道编号统一为十进制字符串。只传标准化业务字段，不能把完整响应交给页面或共享盘。账号和站点须与当前连接一致 |
 | 更换建任务接口 | 适配器实现 `task_plan`、`verify_plan`、`create_task`、`verify_created`。只改传输时可复用现有计划和核验 | 不绕过预览、确认、归属和版本校验。若将来支持编辑需求、回写 Bug 或流程，逐项增加独立预览与确认，再开放入口 |
 
 接口适配由应用代码决定。共享文件和前端请求不能指定动态模块或远端地址。使用 `tests/test_requirement_zentao.py` 验证自定义字段及分页，`test_requirement_publish.py` 验证可替换接口、跨设备关联和未知结果恢复，`test_requirement_team*.py` 验证共享盘读写与多角色冲突。

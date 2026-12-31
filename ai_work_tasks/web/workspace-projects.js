@@ -949,7 +949,9 @@ async function projectAction(action,id,el) {
     // A node the account may see in ZenTao but has not bound here is fine: the task is created
     // upstream and its product / execution are mirrored into the local tree afterwards (by remote
     // ID, nothing is duplicated). The developer does not have to maintain the project first.
-    const remote=!node ? {id:nodeValue, name:nodeSelectName(nodeValue), product_id:product?.id || '', product_name:product?.name || ''} : null;
+    const remote=product || !node ? {id:nodeValue,
+      name:product?.executions?.find(e=>e.id===nodeValue)?.name || nodeSelectName(nodeValue),
+      product_id:product?.id || '', product_name:product?.name || ''} : null;
     // Repositories come from the admin-maintained product binding; a project without any is still
     // usable (the task simply starts without a checkout), but say so instead of guessing by name.
     const bound=node && ['frontend','backend'].some(side=>reposForSide(node,side).length);
@@ -1013,7 +1015,7 @@ async function projectAction(action,id,el) {
     if (!values.name.trim()) throw new Error('请填写任务名称。');
     if (values.estimate && !(Number(values.estimate) >= 0)) throw new Error('请检查预计工时。');
     if (values.estStarted && values.deadline && values.estStarted > values.deadline) throw new Error('截止日期不能早于开始日期。');
-    const profileId=id || openedProject;
+    const profileId=id || (el.dataset.remoteId ? '' : openedProject);
     // A node taken straight from ZenTao (not bound here): its product / execution ride along so the
     // server can mirror them into the local tree once the task exists upstream.
     const remote=el.dataset.remoteId ? {product:el.dataset.productId, product_name:el.dataset.productName,
@@ -1028,7 +1030,7 @@ async function projectAction(action,id,el) {
       // The imported task is bound to this sub project through its ZenTao project id.
       await openTask('zt-'+result.id);
       const binding=result.binding || {};
-      return notice((result.message || '已在禅道创建任务。') + (binding.created ? ` 已自动归入「${remote.product_name || '产品'}」。` : '') + (binding.profile_id && !['frontend','backend'].some(side=>reposForSide(projectById(binding.profile_id),side).length) ? ' 本机目录可稍后在任务里补充。' : ''));
+      return notice((result.message || '已在禅道创建任务。') + (binding.created ? ` 已自动归入「${remote.product_name || '产品'}」。` : '') + (binding.profile_id && !['frontend','backend'].some(side=>reposForSide(projectById(binding.profile_id),side).length) ? ' 本机目录可稍后在任务里补充。' : '') + (result.warnings||[]).join('；'));
     }
     // Local task: ZenTao-only fields are folded into the description so nothing is lost.
     const notes=[
@@ -1041,7 +1043,7 @@ async function projectAction(action,id,el) {
     // path) so the local task has a project to inherit from; no repositories are implied.
     let boundProfile=profileId;
     if (el.dataset.remoteId && !profileId) {
-      const made=await post('node-bind',{id:el.dataset.remoteId, name:el.dataset.remoteName,
+      const made=await post('node-bind',{role:currentRole(),id:el.dataset.remoteId, name:el.dataset.remoteName,
         product:el.dataset.productId, product_name:el.dataset.productName});
       boundProfile=made.profile_id || '';
       state=await load();
@@ -1119,7 +1121,8 @@ function taskWizard(profileId='') {
   // Local fallback when ZenTao is not reachable: the bound tree still lets the user create a local task.
   const localProducts=mainProjects().filter(p=>p.product_id && p.status!=='archived');
   const nodesOfLocal=p=>subProjects(p.id).filter(s=>s.zentao_id && s.status!=='archived' && s.status!=='done');
-  const version=++wizardVersion;
+  ++wizardVersion;
+  wizardRemoteProducts=[];
   const productItems=localProducts.map(p=>[p.id,p.project+(p.release?' · '+p.release:'')]);
   const chosenProduct=productProfile?.product_id ? productProfile.id : (localProducts[0]?.id || '');
   pop('新增任务',
@@ -1144,9 +1147,9 @@ function taskWizard(profileId='') {
   const remoteProduct=()=>remoteProducts.find(p=>(p.profile_id||p.id)===String(productSelect.value||''));
   /* Nodes offered for a product: remote executions when the tree arrived (the bound local node
      when there is one), else the locally bound sub projects of that product. */
-  const localProduct=product=>projectById(product?.profile_id||'') || projectById(product?.id||'');
+  const localProduct=product=>localProducts.find(p=>p.id===(product ? product.profile_id : productSelect.value));
   const nodeItems=product=>{
-    if (product?.executions?.length) return product.executions.map(e=>[e.id,e.name+(e.profile_id?'':'（未绑定）')]);
+    if (product?.executions) return product.executions.map(e=>[e.id,e.name+(e.profile_id?'':'（未绑定）')]);
     const local=localProduct(product);
     return local ? nodesOfLocal(local).map(s=>[s.zentao_id,s.project]) : [];
   };
@@ -1171,7 +1174,7 @@ function taskWizard(profileId='') {
     wizardNodeProfile=Object.fromEntries(items.map(([id])=>{
       const remote=product?.executions?.find(e=>e.id===id);
       const local=localProduct(product);
-      return [id, remote?.profile_id || (local ? (nodesOfLocal(local).find(s=>s.zentao_id===id)?.id || '') : '')];
+      return [id, remote ? remote.profile_id : (local ? (nodesOfLocal(local).find(s=>s.zentao_id===id)?.id || '') : '')];
     }));
     recompute();
   };
@@ -1184,7 +1187,8 @@ function taskWizard(profileId='') {
     if (!canZentao) { target.innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。可以切换项目 / 执行，或在下方新建任务。</p>'; return; }
     target.innerHTML='<p class="hint">正在读取禅道中指派给您的未完成任务…</p>';
     try {
-      const {tasks=[]}=await post('zentao-my-open',{execution:node,background:true});
+      const product=remoteProduct()?.id || localProduct()?.product_id;
+      const {tasks=[]}=await post('zentao-my-open',{execution:node,product,background:true});
       // A newer selection (or a reopened dialog) answered first: drop this response.
       if (stamp!==wizardVersion || !document.contains(target)) return;
       const imported=new Set(state.tasks.filter(t=>t.key?.startsWith('zt-')).map(t=>t.key.slice(3)));
@@ -1202,52 +1206,76 @@ function taskWizard(profileId='') {
       target.innerHTML=`<p class="warning">读取失败：${h(error.message)}</p>`;
     }
   };
-  productSelect.addEventListener('change',()=>{
-    // A new product invalidates the old node, the task list and any read still in flight.
-    wizardVersion++;
-    fillNodes(nodeItems(remoteProduct()));
+  const hint=body.querySelector('#wizard-tree-hint');
+  let catalogueWarning='';
+  const chooseProduct=async(selected='')=>{
+    const stamp=++wizardVersion;
+    const product=remoteProduct();
+    fillNodes([]);
+    nodeSelect.disabled=false;
+    if (product?.lazy) {
+      nodeSelect.disabled=true;
+      hint.textContent='正在读取所选产品的项目…';
+      try {
+        const result=await post('zentao-wizard-tree',{product:product.id});
+        if (stamp!==wizardVersion || !nodeSelect.isConnected) return;
+        product.executions=result.executions||[];
+        product.lazy=false;
+        product.error='';
+      } catch (error) {
+        if (stamp!==wizardVersion || !nodeSelect.isConnected) return;
+        product.error=`项目列表读取失败，仅显示本地绑定。${error.message}`;
+      }
+      nodeSelect.disabled=false;
+    }
+    hint.textContent=product?.error || catalogueWarning;
+    fillNodes(nodeItems(product),selected);
     loadExisting();
-  });
+  };
+  productSelect.addEventListener('change',()=>chooseProduct());
   nodeSelect.addEventListener('change',()=>{ recompute(); loadExisting(); });
   // Initial nodes from the local tree so the dialog is usable at once; the remote tree refines it.
-  fillNodes(nodeItems(localProduct({profile_id:chosenProduct})), seed?.parent_id ? seed.zentao_id : '');
+  fillNodes(nodeItems(), seed?.parent_id ? seed.zentao_id : '');
   if (!canZentao) { if (host()) host().innerHTML='<p class="warning">禅道尚未连接，无法读取现有任务。</p>'; return; }
   (async()=>{
     try {
-      const result=await post('zentao-wizard-tree',{});
-      if (!document.contains(body)) return;
+      const result=await post('zentao-wizard-tree',{catalog_only:true});
+      if (!nodeSelect.isConnected) return;
       remoteProducts=(result.products||[]).filter(p=>p.id);
       wizardRemoteProducts=remoteProducts;
-      const hint=body.querySelector('#wizard-tree-hint');
-      if (hint) hint.textContent=(result.warnings||[]).join('；');
+      catalogueWarning=(result.warnings||[]).join('；');
       const current=productSelect.value;
       const items=remoteProducts.map(p=>[p.profile_id||p.id,p.name+(p.profile_id?'':'（未绑定）')]);
-      const pick=items.some(([id])=>id===current)?current:(items[0]?.[0]||'');
+      const pick=items.some(([id])=>id===current)?current:'';
+      const previousNode=pick ? nodeSelect.value : '';
       productSelect.innerHTML=`<option value="">选择禅道产品…</option>`+items.map(([id,text])=>`<option value="${h(id)}" ${id===pick?'selected':''}>${h(text)}</option>`).join('');
       productSelect.value=pick;
-      fillNodes(nodeItems(remoteProduct()), seed?.parent_id ? seed.zentao_id : '');
-      loadExisting();
+      await chooseProduct(previousNode);
     } catch (error) {
-      if (!document.contains(body)) return;
-      const hint=body.querySelector('#wizard-tree-hint');
-      if (hint) hint.textContent=`禅道产品列表读取失败，产品与项目来自本地绑定：${error.message}`;
+      if (!nodeSelect.isConnected) return;
+      catalogueWarning=`禅道产品列表读取失败，产品与项目来自本地绑定：${error.message}`;
+      hint.textContent=catalogueWarning;
       loadExisting();
     }
   })();
 }
 
-/* 关联现有任务: pull one ZenTao task (by id) into this week's list through the normal sync path,
-   then open it. The node binding comes from the task's own execution id on the server side. */
+/* The server rechecks this pair against the remote task before binding the import. */
 async function importExisting(remoteId, node, el) {
   if (el) { el.disabled=true; el.textContent='正在关联…'; }
   try {
-    const result=await post('sync',{links:String(remoteId),day:state.week});
+    const product=remoteWizardProduct();
+    const project=$('#dialog-body [name=wizard_node]')?.value;
+    const selection=product && project ? {product:product.id,product_name:product.name,project,
+      execution_name:product.executions?.find(e=>e.id===project)?.name || node?.project} : undefined;
+    const result=await post('sync',{links:String(remoteId),day:state.week,selection});
     if (!(result.keys||[]).length) throw new Error((result.warnings||[])[0] || '禅道没有返回该任务。');
     closeModal(true);
     state=await load();
     if (page==='profiles') { showProfiles(); }
     await navigate('tasks','',true);
     await openTask('zt-'+remoteId);
+    if (result.warnings?.length) return notice(result.warnings.join('；'),true);
     notice(node ? `已关联「${projectLabel(node)}」的任务 #${remoteId}。` : `已关联禅道任务 #${remoteId}。`);
   } catch (error) {
     notice(error.message,true);

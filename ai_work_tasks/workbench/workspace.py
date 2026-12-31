@@ -14,7 +14,8 @@ from ai_work_tasks.tasks.work_task_evidence import local_project
 from ai_work_tasks.tasks.work_task_plan import repo_catalog
 from ai_work_tasks.core.project_settings import (PROFILE, STORY, REPO, BACKEND, SIDES, DRIFT_FIELDS, read_workspace, resolve,
                                code_task, sides_of, side_repos, normalize_repositories, profile_missing,
-                               inherited_snapshot)
+                               inherited_snapshot, bound_node)
+from ai_work_tasks.domain.work_index import positive_id, profile_bindings
 from ai_work_tasks.core.workspace_labels import LABEL_NAMES, LABEL_RULES
 from ai_work_tasks.integrations.zentao_tasks import bug_id, ZenTaoError, Rejected as BugRejected
 
@@ -515,10 +516,7 @@ class Workspace:
         today = now().date().isoformat()
         today_date = date.fromisoformat(today)
         api = ZenTao(self.root)
-        bound = {}
-        for ident, profile in local['profiles'].items():
-            if profile.get('parent_id') and profile.get('zentao_id'):
-                bound[str(profile['zentao_id'])] = ident
+        bound, bound_products = self.profile_index(local)
         products = []
         for row in api.products():
             ident = row['id']
@@ -530,10 +528,9 @@ class Workspace:
             except ZenTaoError as failure:
                 executions, error = [], str(failure)
             for execution in executions:
-                execution['bound'] = bound.get(execution['id'], '')
-            bound_here = [p for p in local['profiles'].values() if str(p.get('product_id', '')) == ident]
+                execution['bound'] = (bound_node(bound, ident, execution['id']) or {}).get('id', '')
             products.append(dict(row, executions=executions, error=error,
-                                 bound_profile=bound_here[0]['id'] if bound_here else '',
+                                 bound_profile=(bound_products.get(ident) or {}).get('id', ''),
                                  open=sum(1 for e in executions if e['status'] not in ('closed', 'done', 'suspended')),
                                  overdue=sum(1 for e in executions if e['end'] and e['end'] < today
                                              and e['status'] not in ('closed', 'done'))))
@@ -624,6 +621,9 @@ class Workspace:
             index = 0
         count = len(resolve(local, dict(task, workspace=dict(work, side=fields['side'])))['repos'])
         fields['repo_index'] = min(max(index, 0), max(count - 1, 0))
+        if 'profile_id' in body:
+            work.pop('auto_profile_id', None)
+            work.pop('ownership_pending', None)
         work.update(fields)
         current = resolve(local, task)
         current['mapping'] = task.get('mapping')
@@ -893,14 +893,15 @@ class Workspace:
         history(work, role, message)
         return {'message': message}
 
-    def check_pending_sources(self, before, after):
-        for week in self.store.read().values():
+    def check_pending_sources(self, before, after, updated=None):
+        for start, week in self.store.weeks(self.store.read()).items():
             for draft in (week.get('days') or {}).values():
                 for row in draft['rows']:
                     if row.get('mode') != 'finish' or row['status'] not in ('draft', 'sending'):
                         continue
                     task = week['tasks'][row['task_id']]
-                    old, new = resolve(before, task), resolve(after, task)
+                    current = updated[start]['tasks'][row['task_id']] if updated is not None else task
+                    old, new = resolve(before, task), resolve(after, current)
                     if (old['local_path'], old['branch']) != (new['local_path'], new['branch']):
                         self.store.check_finish_source(week, task['id'])
 
@@ -970,7 +971,7 @@ class Workspace:
             link = re.search(r'(?:project|execution)(?:-task)?-(\d+)', zt)
             if link:
                 zt = link.group(1)
-            if zt and not zt.isdigit():
+            if zt and not positive_id(zt):
                 raise ValueError('请填写禅道节点编号，或直接粘贴禅道项目链接。')
             # Hierarchy mirrors ZenTao: a product (main project, e.g. Gridview / SACP / Fabricview) owns
             # executions (sub projects, e.g. "SACP 智算一体化 2.3"). Executions carry the ZenTao binding;
@@ -979,7 +980,7 @@ class Workspace:
             product_link = re.search(r'product-(?:browse|view)-(\d+)', product_id)
             if product_link:
                 product_id = product_link.group(1)
-            if product_id and not product_id.isdigit():
+            if product_id and not positive_id(product_id):
                 raise ValueError('请填写禅道产品编号，或直接粘贴禅道产品链接。')
             parent = field(body, 'parent_id', 64)
             if parent:
@@ -997,9 +998,9 @@ class Workspace:
             for key, p in profiles.items():
                 if key == ident:
                     continue
-                if zt and p.get('zentao_id') == zt:
+                if zt and positive_id(p.get('zentao_id'), p.get('execution_id')) == zt and p.get('parent_id', '') == parent:
                     raise ValueError('该禅道节点已绑定其他项目。')
-                if product_id and not parent and p.get('product_id') == product_id and not p.get('parent_id'):
+                if product_id and not parent and positive_id(p.get('product_id')) == product_id and not p.get('parent_id'):
                     raise ValueError('该禅道产品已绑定其他产品。')
                 if (p['project'] == project and p['release'] == values['release']
                         and p.get('zentao_id', '') == zt and p.get('parent_id', '') == parent):
@@ -1160,25 +1161,18 @@ class Workspace:
 
     @staticmethod
     def profile_index(local):
-        """Remote ID → profile, split by main project (product) and node (execution / project)."""
-        nodes = {str(p.get('zentao_id') or ''): p for p in local['profiles'].values()
-                 if p.get('parent_id') and p.get('zentao_id')}
-        products = {str(p.get('product_id') or ''): p for p in local['profiles'].values()
-                    if not p.get('parent_id') and p.get('product_id')}
+        products, nodes = profile_bindings(local['profiles'])
         return nodes, products
 
     @classmethod
     def bug_owner(cls, row, nodes, products):
         """The product / node a Bug belongs to by **remote ID only** (execution → project → product).
         ``None`` when nothing local matches: an unresolved Bug is reported, never guessed."""
-        ident = str(row.get('execution_id') or '')
-        node = nodes.get(ident) if ident else None
-        if node is None:
-            ident = str(row.get('project_id') or '')
-            node = nodes.get(ident) if ident else None
-        if node is not None:
-            return {'profile_id': node['id'], 'product_id': node.get('parent_id') or '', 'by': 'execution' if row.get('execution_id') else 'project'}
-        ident = str(row.get('product_id') or '')
+        ident = positive_id(row.get('product_id'))
+        for source in ('execution', 'project'):
+            node = bound_node(nodes, ident, row.get(source + '_id'))
+            if node is not None:
+                return {'profile_id': node['id'], 'product_id': node.get('parent_id') or '', 'by': source}
         product = products.get(ident) if ident else None
         if product is not None:
             return {'profile_id': product['id'], 'product_id': product['id'], 'by': 'product'}
@@ -1274,42 +1268,67 @@ class Workspace:
 
     # ---- Unified ZenTao synchronisation --------------------------------------------------------
 
-    def merge_project_work(self, role, result):
-        """Mirror ``assigned_work`` output into the local tree (products / nodes) and bind every task
-        copy that has no ``profile_id`` yet. Runs under the store lock; ``result`` comes from a remote
-        read done *before* the lock. Returns what was created / linked / skipped."""
+    def merge_project_work(self, role, result, *, expected=None):
+        """Mirror verified relationships. Only bindings made by this sync can move automatically."""
         from ai_work_tasks.domain.work_index import merge_work_into_profiles
         with self.store.lock():
+            if expected is not None and configuration(self.root) != expected:
+                raise FileExistsError('连接设置已变化，请重新同步。')
             local = self.read()
             if local['role'] != role:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
             before_profiles = {**local, 'profiles': dict(local['profiles'])}
+            local['project_sync_cursor'] = result.get('next_offset', 0)
             data = self.store.read()
             created_products, created_nodes, skipped = merge_work_into_profiles(
                 local['profiles'], result['groups'], serial)
-            nodes, products = self.profile_index(local)
-            linked = set()
-            # Every copy of a task (local drafts and each weekly record) sees the same binding.
-            copies = [t for t in local['tasks'].values()]
-            for week, bucket in data.items():
-                if isinstance(bucket, dict) and isinstance(bucket.get('tasks'), dict):
-                    copies.extend(bucket['tasks'].values())
-            for task in copies:
-                work = task.setdefault('workspace', {})
-                if work.get('profile_id') or task.get('archived'):
-                    continue
-                node = nodes.get(str(task.get('execution_id') or '')) or nodes.get(str(task.get('project_id') or ''))
-                profile = node or products.get(str(task.get('product_id') or ''))
-                if profile:
-                    work['profile_id'] = profile['id']
-                    linked.add(str(task.get('id') or ''))
+            nodes, _ = self.profile_index(local)
+            assigned = {i['id']: i for i in result['items'] if i['kind'] == 'task'}
+            blocked = set(skipped).intersection(i['key'] for i in result['items'] if i['relationship'] == 'confirmed')
+            if blocked:
+                result.setdefault('warnings', []).append(
+                    f'{len(blocked)} 项工作的本地产品或节点已归档或重复绑定，未自动关联。')
+            linked, preserved = set(), set()
+            changed = False
+            # Only weekly ZenTao records use upstream task IDs. A local draft or Bug can
+            # happen to have the same number and is never an ownership source for a task.
+            for bucket in self.store.weeks(data).values():
+                for key, task in bucket['tasks'].items():
+                    item = assigned.get(str(key))
+                    if not item or task.get('archived') or (task.get('workspace') or {}).get('archived'):
+                        continue
+                    work = task.setdefault('workspace', {})
+                    current = work.get('profile_id')
+                    node = None
+                    if item['relationship'] == 'confirmed':
+                        node = bound_node(nodes, item['product_id'], item['execution_id'] or item['project_id'])
+                    if not node:
+                        # Do not infer a repository from the only *local* candidate when the
+                        # server lists several possible products or could not verify this one.
+                        if not current and not work.get('ownership_pending'):
+                            work['ownership_pending'] = True
+                            changed = True
+                        continue
+                    if current == node['id']:
+                        continue
+                    if current and current != work.get('auto_profile_id'):
+                        preserved.add(key)
+                        continue
+                    work.update(profile_id=node['id'], auto_profile_id=node['id'])
+                    work.pop('ownership_pending', None)
+                    linked.add(key)
+                    changed = True
+            if preserved:
+                result.setdefault('warnings', []).append(
+                    f'{len(preserved)} 项任务已有手动或历史绑定，与禅道不同，已保留原配置。请核对任务 ' +
+                    '、'.join('#' + key for key in sorted(preserved)[:10]) + '。')
             # An auto-created project carries no checkout or branch, so a pending「全部完成」
             # draft's source is normally unchanged; the same guard as every other profile edit
             # applies and runs before the weekly data is persisted.
-            self.check_pending_sources(before_profiles, local)
-            if linked:
-                self.store.write(data)
+            self.check_pending_sources(before_profiles, local, data)
             atomic(self.path, json_text(local))
+            if changed:
+                self.store.write(data)
         return {'created_products': created_products, 'created_nodes': created_nodes,
                 'linked': sorted(linked), 'skipped': skipped}
 
@@ -1325,9 +1344,9 @@ class Workspace:
         role = self.read()['role']
         if not role or body.get('role') != role:
             raise FileExistsError('当前角色发生变化，请刷新工作台。')
-        product_id = str(body.get('product') or '').strip()
-        node_id = str(body.get('id') or '').strip()
-        if not (product_id.isdigit() and node_id.isdigit()):
+        product_id = positive_id(body.get('product'))
+        node_id = positive_id(body.get('id'))
+        if not product_id or not node_id:
             raise ValueError('请先选择禅道产品与项目 / 执行。')
         product_name = field(body, 'product_name', 200) or f'产品 #{product_id}'
         node_name = field(body, 'name', 200) or f'项目 #{node_id}'
@@ -1336,8 +1355,10 @@ class Workspace:
             group = {'id': product_id, 'name': product_name, 'url': '', 'projects': [
                 {'id': node_id, 'execution_id': node_id, 'name': node_name, 'url': '', 'item_keys': []}]}
             created_products, created_nodes, _ = merge_work_into_profiles(local['profiles'], [group], serial)
-            nodes, products = self.profile_index(local)
-            node = nodes.get(node_id) or products.get(product_id)
+            nodes, _ = self.profile_index(local)
+            node = bound_node(nodes, product_id, node_id)
+            if not node:
+                raise ValueError('该产品或项目已归档或重复绑定，请先核对已有项目。')
             atomic(self.path, json_text(local))
         return {'profile_id': node['id'] if node else '', 'created': bool(created_products or created_nodes),
                 'created_products': created_products, 'created_nodes': created_nodes}
@@ -1404,8 +1425,8 @@ class Workspace:
 
         # 2. Project ownership (products / nodes) + task → node binding.
         try:
-            result = assigned_work(client, reuse=True)
-            merged = self.merge_project_work(role, result)
+            result = assigned_work(client, reuse=True, offset=self.read().get('project_sync_cursor', 0))
+            merged = self.merge_project_work(role, result, expected=before)
             steps['projects'] = {'ok': True, 'message': f'新增 {len(merged["created_products"])} 个产品、{len(merged["created_nodes"])} 个节点',
                                  'created_products': merged['created_products'], 'created_nodes': merged['created_nodes'],
                                  'linked': merged['linked'], 'skipped': merged['skipped']}
@@ -1802,12 +1823,11 @@ class Workspace:
                 raise ValueError('尚未连接禅道，请先保存禅道连接。')
             before = configuration(self.root)
             try:
-                result = assigned_work(connections.ZenTao(self.root), reuse=body.get('background') is True)
+                result = assigned_work(connections.ZenTao(self.root), reuse=body.get('background') is True,
+                                       offset=self.read().get('project_sync_cursor', 0))
             except ZenTaoError as error:
                 raise ValueError(str(error)) from error
-            if before != configuration(self.root):
-                raise FileExistsError('连接设置已变化，请重新同步。')
-            merged = self.merge_project_work(role, result)
+            merged = self.merge_project_work(role, result, expected=before)
             return {'message': f'已按禅道归属整理项目：新增 {len(merged["created_products"])} 个产品、{len(merged["created_nodes"])} 个节点'
                               + (f'，{len(merged["linked"])} 项任务已归入对应节点。' if merged['linked'] else '。'),
                     **merged, 'warnings': result['warnings'], 'counts': result['counts']}
