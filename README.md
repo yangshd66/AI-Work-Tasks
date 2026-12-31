@@ -7,6 +7,8 @@
 
 两个产品各自独立安装、独立数据目录。角色一经选定不再允许在界面里更改，只能换一个新的数据目录；命令行 `--reset-role` 可在还没有任务和项目时清空角色。
 
+**Windows 10/11 x64** 用户可直接使用[安装包或便携版](#windows-安装与更新)。已有源码可双击 [启动网页版.cmd](启动网页版.cmd)。Mac 用户请看 [macOS 安装与一键更新](#macos-安装与一键更新)。
+
 ## 首次配置
 
 选完角色后先配置禅道和 GitLab，两项都通过之前其他功能暂不可用。页面只问这两项：站点地址、登录账号、密码（GitLab 为只读 Token）。保存出错时只标红出错的那一项，其他输入原样保留，不会因为一个错误把整页重置；密码和 Token 保存在系统凭据库。
@@ -177,6 +179,22 @@ AI 辅助开发从 [AGENTS.md](AGENTS.md) 进入项目专属技能 [ai-work-dev]
 
 ## 运行与打包
 
+### Windows 安装与更新
+
+先看 [GitHub 最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 的 Assets。若该版本只有 Mac 附件，可登录 GitHub，在 [Windows 构建记录](https://github.com/yangshd66/AI-Work-Tasks/actions/workflows/windows.yml?query=branch%3A1.0%2Fwindows) 中打开最近一次成功的构建，下载并解压 **AI-Work-Windows-x64**。分支构建供试用，GitHub 会定期清理这些文件。
+
+| 使用人 | 安装包 | 便携版 |
+| --- | --- | --- |
+| 员工 | `AI-Work-Tasks-Windows-x64-Setup.exe` | `AI-Work-Tasks-Windows.zip` |
+| 管理员 | `AI-Work-Manage-Windows-x64-Setup.exe` | `AI-Work-Manage-Windows.zip` |
+
+1. **安装**。运行对应的 Setup，按向导安装到当前用户的开始菜单。便携版需要完整解压后打开里面的 EXE，请保留旁边的 `_internal` 文件夹。两种方式均已内置 Python 和前端资源，缺少 [Microsoft WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) 时按提示安装。仓库操作需要另装 Git。
+2. **核对来源**。当前 Windows 文件没有代码签名。请从本仓库获取，在 PowerShell 中运行 `Get-FileHash .\AI-Work-Tasks-Windows-x64-Setup.exe`，与同一构建内的 `Windows-SHA256SUMS.txt` 核对。其他文件替换为对应文件名。
+3. **更新**。桌面端启动时默认检查 GitHub 最新正式版，可在「设置 → 关于」关闭或手动检查。发现对应产品的新版安装包时，点击下载，保存工作并退出该产品的全部窗口，再运行安装包。便携版也可以在发布页下载新版 ZIP，解压到新文件夹。试用分支的后续构建从 Actions 手动获取。
+4. **保留数据**。两个产品分别使用 `%LOCALAPPDATA%\AI Work Tasks` 和 `%LOCALAPPDATA%\AI Work Manage`。同一产品的安装版与便携版共用数据。覆盖安装和卸载不会删除这些数据。源码网页版使用独立目录，详见 [Windows 源码启动说明](docs/windows-source.md)。
+
+### 源码运行与桌面构建
+
 用浏览器运行需要 Python 3.9 或以上，Git 功能需要安装 Git。服务仅监听 `127.0.0.1`。在仓库根目录执行以下命令。
 
 ```sh
@@ -204,6 +222,17 @@ python desktop/build.py --app manage
 macOS 定时提醒可调用 `python -m desktop.launch --confirm-daily`，或给打包后的应用可执行文件传入 `--confirm-daily`。确认后客户端在独立窗口打开当天的工时填报，按现有配置生成草稿，写入禅道仍需手动确认。取消或跨日确认会退出。直接使用 `--daily` 会跳过弹窗，配合 `--self-test` 可在临时目录验证此入口。
 
 构建结果在 `desktop/dist/`。macOS 首次构建为每个产品建立一个正式 `.app` 入口，随后构建仅发布本机更新 ZIP、版本清单和 DMG（`AI-Work-Tasks-macOS.dmg` / `AI-Work-Manage-macOS.dmg`），不会覆盖正在运行的应用或增加重复图标。`--publish-only` 仅生成更新包和 DMG，不建立额外应用入口。Windows 生成解压运行的 ZIP。
+
+**Windows 维护者**可在仓库根目录用 PowerShell 构建两个安装包、两个便携包和校验清单。准备 x64 Python 3.13、Node.js 22.12+ 和 npm，首次构建需联网。脚本在 `desktop/build/` 获取并校验便携版 Inno Setup 和简体中文向导，运行前端检查、打包、两端自测，产物位于 `desktop/dist/`。
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r desktop/requirements.txt
+.\desktop\windows\build.ps1
+```
+
+[Windows 工作流](.github/workflows/windows.yml) 在推送 `1.0/windows` 时构建试用包，在独立的 Windows 环境验证安装、重装、卸载和数据保留。后续发布包含该工作流的正式版 `vX.Y.Z` 时，工作流会将 Windows 附件追加到该 Release，保留 macOS 文件。需允许 GitHub Actions 写入 Release 附件。分支推送及手动构建只生成 Actions 产物。
 
 ### macOS 安装与一键更新
 

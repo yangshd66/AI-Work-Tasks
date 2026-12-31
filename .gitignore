@@ -1,5 +1,6 @@
 # Runtime configuration, credentials, drafts, attachments and backups are device-local.
 /.local/
+/.local-manage/
 /.env
 /.env.*
 local.json

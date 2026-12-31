@@ -9,8 +9,6 @@ import tempfile
 import threading
 import time
 
-import webview
-
 from ai_work_tasks.__main__ import TaskServer, reset_role
 from ai_work_tasks.runtime import APPS, APP_ENV, app_name, now
 from ai_work_tasks.core.project_settings import read_workspace
@@ -38,6 +36,45 @@ def data_dir(app=None):
     else:
         base = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
     return (base / APPS[app]).resolve()
+
+
+def has_webview2():
+    """Check both Evergreen install scopes before pywebview can fall back to MSHTML."""
+    import winreg
+    key = r'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    for hive, view in ((winreg.HKEY_CURRENT_USER, 0),
+                       (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY)):
+        try:
+            with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as entry:
+                version, _ = winreg.QueryValueEx(entry, 'pv')
+                # The shipped frontend targets Chrome 100 and later.
+                if int(str(version).split('.')[0]) >= 100:
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def prepare_windows(app, test):
+    import ctypes
+    if getattr(sys, 'frozen', False):
+        # Inno Setup's AppMutex must exist for the entire process, including daily windows.
+        # Windows closes this handle at exit. File locks still protect each data directory.
+        create_mutex = ctypes.WinDLL('kernel32', use_last_error=True).CreateMutexW
+        create_mutex.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+        create_mutex.restype = ctypes.c_void_p
+        if not create_mutex(None, False, 'com.aiwork.' + app):
+            raise ctypes.WinError(ctypes.get_last_error())
+    if has_webview2():
+        return True
+    message = '请安装或更新 Microsoft Edge WebView2 运行时（Evergreen），然后重新打开工作台。'
+    if test:
+        print(message, file=sys.stderr, flush=True)
+    elif ctypes.windll.user32.MessageBoxW(None, message + '\n\n现在打开微软下载页吗？',
+                                         APPS[app], 0x34) == 6:  # MB_YESNO | MB_ICONWARNING, IDYES
+        import webbrowser
+        webbrowser.open('https://developer.microsoft.com/microsoft-edge/webview2/#download-section')
+    return False
 
 
 @contextmanager
@@ -105,8 +142,12 @@ end try
 
 
 def run(root, test=False, daily=False, update_ticket=''):
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     app = app_name()
+    if sys.platform == 'win32' and not prepare_windows(app, test):
+        return 1
+    import webview
+    gui = 'edgechromium' if sys.platform == 'win32' else None
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     title = 'AI Work Manage' if app == 'manage' else 'AI Work Tasks'
     if sys.platform == 'darwin':
         os.environ['PATH'] = os.environ.get('PATH', '') + ':/usr/local/bin:/opt/homebrew/bin:' + str(Path.home() / '.local/bin')
@@ -116,7 +157,7 @@ def run(root, test=False, daily=False, update_ticket=''):
             if daily:
                 return 0
             webview.create_window(title, html='<p>工作台已在运行，请切换到已有窗口。</p>', width=430, height=170)
-            webview.start()
+            webview.start(gui=gui)
             return 0
         with TaskServer(0, root) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -272,7 +313,7 @@ def run(root, test=False, daily=False, update_ticket=''):
                 watchdog.daemon = True
                 watchdog.start()
             try:
-                webview.start(smoke if test else report_ready, private_mode=True)
+                webview.start(smoke if test else report_ready, private_mode=True, gui=gui)
             finally:
                 if watchdog:
                     watchdog.cancel()
@@ -294,8 +335,8 @@ if __name__ == '__main__':
     mode.add_argument('--daily', action='store_true', help='打开工时填报并请求生成今日草稿')
     mode.add_argument('--confirm-daily', action='store_true', help='macOS 确认后进入工时填报')
     args, _ = parser.parse_known_args()
-    # Only an explicit --app overrides the product the bundle was built as (app.env, read above).
-    if args.app:
+    # A Windows installer owns one product, its data directory and its update channel.
+    if args.app and not (sys.platform == 'win32' and getattr(sys, 'frozen', False)):
         os.environ['AI_WORK_APP'] = args.app
     if args.self_test:
         with tempfile.TemporaryDirectory(prefix='ai-work-test-') as tmp:

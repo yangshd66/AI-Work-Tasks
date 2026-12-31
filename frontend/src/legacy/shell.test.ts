@@ -186,6 +186,23 @@ describe('legacy shell · post-login sync', () => {
   })
 })
 
+describe('legacy shell · settings → 软件更新', () => {
+  it('提供 Windows 下载链接，保留 Mac 的一键更新入口', async () => {
+    const download = 'https://github.com/yangshd66/AI-Work-Tasks/releases/download/v1.0.10/AI-Work-Tasks-Windows-x64-Setup.exe'
+    for (const windows of [true, false]) {
+      const { win } = mountShell(() => baseSnapshot({ app_update: {
+        windows, enabled: true, available: true, latest: { version: '1.0.10', size: 1048576 },
+        download_url: windows ? download : undefined
+      } }))
+      await settle()
+      await win.__shell.navigate('settings', 'about')
+      expect(win.document.querySelector('[data-action="app-update-check"]')).toBeTruthy()
+      expect(!!win.document.querySelector('[data-action="app-update-install"]')).toBe(!windows)
+      expect(!!win.document.querySelector(`a[target="_blank"][href="${download}"]`)).toBe(windows)
+    }
+  })
+})
+
 describe('legacy shell · settings → 账号', () => {
   it('mounts the Vue accounts page on first visit, on re-entry and after a shell rebuild', async () => {
     const accountsPayload = { accounts: [], groups: [], standalone: [], autoSwitch: false }

@@ -4076,7 +4076,9 @@ function aboutSection() {
   const update = appUpdate || state.app_update || {};
   const current = update.current || {};
   const latest = update.latest || {};
-  const detail = b => b.build_id ? `${b.version || ''} · ${b.revision || b.build_id} · ${(b.built_at || '').slice(0,16).replace('T',' ')}` : '未标记版本';
+  const detail = b => b.build_id ? `${b.version || ''} · ${b.revision || b.build_id} · ${(b.built_at || '').slice(0,16).replace('T',' ')}` : b.version || '未标记版本';
+  const windowsLink = update.windows && external(update.download_url || update.releases_url,
+    update.download_url ? '下载 Windows 安装包' : '查看 GitHub 发布页');
   return `${settingsHeader('关于', '本机工作台的基本信息。')}
     <section class="settings-subsection"><div class="settings-card">
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">软件更新</div>
@@ -4086,10 +4088,11 @@ function aboutSection() {
         <p class="settings-row-description" role="status" id="update-status">${h(appUpdateInstalling ? '正在核对版本…' : appUpdateChecking ? '正在检查更新…' : update.message)}</p>
         ${appUpdateInstalling ? '<progress id="update-progress" aria-label="下载进度" hidden></progress>' : ''}
         ${update.last_result?.message ? `<p class="settings-row-description">上次更新：${h(update.last_result.message)}</p>` : ''}
-        ${update.enabled ? `<p class="settings-row-description">更新时会自动备份并重启，保留个人数据。请先结束正在运行的任务和会话。</p>
+        ${update.windows ? windowsLink : ''}
+        ${update.enabled ? `${update.windows ? '' : '<p class="settings-row-description">更新时会自动备份并重启，保留个人数据。请先结束正在运行的任务和会话。</p>'}
           <label class="update-pref"><input type="checkbox" id="update-automatic" ${update.automatic ? 'checked' : ''} ${appUpdateChecking || appUpdateInstalling ? 'disabled' : ''}>启动时自动检查更新</label>` : ''}</div>
         ${update.enabled ? `<div class="actions">${button('app-update-check','检查更新','sync','quiet',appUpdateChecking || appUpdateInstalling ? 'disabled' : '')}
-        ${update.available ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div>` : ''}</div>
+        ${update.available && !update.windows ? button('app-update-install','一键更新','arrow-up','primary',appUpdateChecking || appUpdateInstalling ? 'disabled' : '') : ''}</div>` : ''}</div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">产品</div>
         <p class="settings-row-description">${h(PRODUCT_NAME[state.app] || 'AI Work')} · ${state.app === 'manage' ? '管理端' : '工作台'}</p></div></div>
       <div class="settings-row"><div class="settings-row-text"><div class="settings-row-label">当前角色</div>

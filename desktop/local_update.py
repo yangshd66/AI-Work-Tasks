@@ -1,4 +1,4 @@
-"""macOS build feed and verified one-click application replacement.
+"""macOS verified application replacement and Windows manual download discovery.
 
 Two release channels feed the same verifier:
 
@@ -226,6 +226,40 @@ def _github_request(url, accept):
     })
 
 
+def windows_release(state, product):
+    """Only offer the exact product's installer. Never execute or install a GitHub response."""
+    request = _github_request(f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest',
+                              'application/vnd.github+json')
+    with urllib.request.urlopen(request, timeout=GITHUB_TIMEOUT) as response:
+        raw = response.read(512 * 1024 + 1)
+    if len(raw) > 512 * 1024:
+        raise ValueError('发布信息过大。')
+    release = json.loads(raw)
+    if not isinstance(release, dict) or release.get('draft') or release.get('prerelease'):
+        raise ValueError('没有有效的正式版信息。')
+    tag = str(release.get('tag_name', ''))
+    if not re.fullmatch(r'v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', tag):
+        raise ValueError('正式版版本号无效。')
+    version = tag[1:]
+    current = state['current']['version']
+    if tuple(map(int, version.split('.'))) <= tuple(map(int, current.split('.'))):
+        state.update(message='暂无更高版本。')
+        return
+    name = PRODUCTS[product][1] + '-Windows-x64-Setup.exe'
+    download = f'{RELEASES}/download/{tag}/{name}'
+    assets = release.get('assets')
+    if not isinstance(assets, list):
+        raise ValueError('缺少附件列表。')
+    for asset in assets:
+        if (isinstance(asset, dict) and asset.get('name') == name and asset.get('state') == 'uploaded'
+                and asset.get('browser_download_url') == download
+                and type(asset.get('size')) is int and 0 < asset['size'] <= MAX_ARCHIVE):
+            state.update(available=True, download_url=download, latest={'version': version, 'size': asset['size']},
+                         message='下载后请退出工作台，再运行安装包。个人数据会保留。')
+            return
+    state.update(message=f'{tag} 暂未提供此产品的 Windows 安装包，请稍后再检查。')
+
+
 def signed_bytes(manifest):
     return json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
                       allow_nan=False).encode('utf-8')
@@ -358,6 +392,17 @@ class LocalUpdater:
                 state[key] = data.get('automatic', True) if key == 'automatic' else data
             except (OSError, ValueError):
                 pass
+        if sys.platform == 'win32' and getattr(sys, 'frozen', False) and not self.bundle:
+            state.update(windows=True, releases_url=f'{RELEASES}/latest')
+            try:
+                current = read_json(Path(sys._MEIPASS) / 'ai-work-build.json')
+                check_info(current, self.product)
+                if not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', str(current.get('version'))):
+                    raise ValueError('本机版本信息无效。')
+                state.update(enabled=True, current=current)
+            except (OSError, ValueError):
+                state.update(message='本机版本信息无效，请从 GitHub 下载 Windows 安装包。')
+            return state
         if not self.bundle:
             state['message'] = '仅 macOS 安装版支持一键更新。'
             return state
@@ -404,8 +449,11 @@ class LocalUpdater:
         state = self.summary()
         if state['enabled']:
             try:
-                self._candidate(state)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                if state.get('windows'):
+                    windows_release(state, self.product)
+                else:
+                    self._candidate(state)
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as error:
                 state.update(failed=True, message=f'更新检查失败：{error}')
         return state
 
@@ -423,6 +471,8 @@ class LocalUpdater:
 
     def _install(self, expected_build, idle):
         view = self.summary()
+        if view.get('windows'):
+            raise ValueError('Windows 请下载并运行安装包。')
         if not view['enabled']:
             raise ValueError(view['message'])
         if not idle():

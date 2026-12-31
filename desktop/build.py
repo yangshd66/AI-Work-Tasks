@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import re
 import plistlib
@@ -54,7 +55,7 @@ def frontend_environment():
     raise SystemExit('前端构建需要 Node.js 20.19+ 或 22.12+（请在本机安装兼容版本）。')
 
 
-def build_frontend():
+def build_frontend(*, verify=True):
     front = ROOT / 'frontend'
     lock = front / 'package-lock.json'
     if not lock.is_file():
@@ -68,7 +69,8 @@ def build_frontend():
     if not stamp.is_file() or stamp.read_text(encoding='utf-8') != digest:
         subprocess.run([npm, 'ci', '--no-audit', '--no-fund'], cwd=front, env=env, check=True)
         stamp.write_text(digest, encoding='utf-8')
-    for task in ('typecheck', 'test', 'build'):
+    # The legacy-shell tests read the generated Vue bundle, even on a clean checkout.
+    for task in (('typecheck', 'build', 'test') if verify else ('build',)):
         subprocess.run([npm, 'run', task], cwd=front, env=env, check=True)
     if not (ROOT / 'ai_work_tasks/web/aiw-frontend.js').is_file():
         raise SystemExit('没有生成 Vue 前端资源。')
@@ -81,7 +83,20 @@ def notarize(artifact, profile, archive=None):
     subprocess.run(['xcrun', 'stapler', 'validate', str(artifact)], check=True)
 
 
-def build(output, product='tasks', publish_only=False, version=None, smoke=False):
+def git_value(*args):
+    if not shutil.which('git'):
+        return ''
+    result = subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True,
+                            encoding='utf-8', errors='replace')
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def windows_version():
+    tag = git_value('describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*')
+    return tag[1:] if re.fullmatch(r'v\d+\.\d+\.\d+', tag) else '0.0.0'
+
+
+def build(output, product='tasks', publish_only=False, version=None, smoke=False, iscc=None):
     spec = PRODUCTS[product]
     name = spec['app']
     mac = sys.platform == 'darwin'
@@ -91,6 +106,8 @@ def build(output, product='tasks', publish_only=False, version=None, smoke=False
         raise SystemExit('请同时配置 AI_WORK_DEVELOPER_ID 和 AI_WORK_NOTARY_PROFILE。')
     if not mac and sys.platform != 'win32':
         raise SystemExit('在 macOS 或 Windows 上本地构建。')
+    if not mac and sysconfig.get_platform() != 'win-amd64':
+        raise SystemExit('Windows 构建需要 x64 Python。')
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='ai-work-pack-') as folder:
         temp = Path(folder)
@@ -115,25 +132,26 @@ def build(output, product='tasks', publish_only=False, version=None, smoke=False
         # PWA icons live in a subfolder; PyInstaller keeps the relative path only if we pass it.
         for icon_asset in sorted((web / 'icons').glob('*.png')):
             args += ['--add-data', str(icon_asset) + os.pathsep + os.path.join('ai_work_tasks', 'web', 'icons')]
-        # Third-party libraries (Shoelace / flatpickr) are vendored under web/vendor and import each
-        # other by relative path, so the folder structure must survive inside the bundle.
+        # Hundreds of --add-data arguments exceed the Windows command-line limit.
+        # PyInstaller copies this directory recursively, preserving module-relative imports.
         vendor = web / 'vendor'
         if vendor.is_dir():
-            for lib_asset in sorted(p for p in vendor.rglob('*') if p.is_file()):
-                relative = lib_asset.relative_to(web).parent
-                args += ['--add-data', str(lib_asset) + os.pathsep + os.path.join('ai_work_tasks', 'web', *relative.parts)]
+            args += ['--add-data', str(vendor) + os.pathsep + 'ai_work_tasks/web/vendor']
         if mac:
             if identity:
                 args += ['--codesign-identity', identity]
             args += ['--osx-bundle-identifier', spec['bundle'], '--hidden-import', 'webview.platforms.cocoa']
         else:
+            version = version or windows_version()
+            version_tuple(version)
+            info = create_build_info(product, git_value('rev-parse', '--short=12', 'HEAD') or 'local',
+                                     bool(git_value('status', '--porcelain', '--untracked-files=no')), version)
+            atomic_json(temp / 'ai-work-build.json', info)
+            args += ['--add-data', str(temp / 'ai-work-build.json') + os.pathsep + '.']
             args += ['--hidden-import', 'webview.platforms.edgechromium', '--hidden-import', 'webview.platforms.winforms']
         subprocess.run([*args, str(HERE / 'launch.py')], cwd=temp, check=True)
         if mac:
             app = destination / (name + '.app')
-            def git_value(*args):
-                result = subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True)
-                return result.stdout.strip() if result.returncode == 0 else ''
             revision = git_value('rev-parse', '--short=12', 'HEAD') or 'local'
             # Untracked presentation files are not bundled and do not mark a tracked build dirty.
             dirty = bool(git_value('status', '--porcelain', '--untracked-files=no'))
@@ -188,7 +206,13 @@ def build(output, product='tasks', publish_only=False, version=None, smoke=False
             shutil.copy2(image, temporary_image)
             os.replace(temporary_image, final_image)
         else:
+            if smoke:
+                subprocess.run([str(output / name / (name + '.exe')), '--self-test'], check=True, timeout=110)
             shutil.make_archive(str(output / (spec['slug'] + '-Windows')), 'zip', output, name)
+            if iscc:
+                subprocess.run([str(iscc), '/Qp', f'/DProduct={product}', f'/DAppVersion={version}',
+                                f'/DSourceDir={output / name}', f'/O{output}',
+                                str(HERE / 'windows' / 'installer.iss')], check=True)
 
 
 if __name__ == '__main__':
@@ -201,10 +225,14 @@ if __name__ == '__main__':
                         help='macOS 打包后把更新包和清单发布到 GitHub Release（需要已登录 gh）')
     parser.add_argument('--notes', default='', help='GitHub Release 的说明文字')
     parser.add_argument('--version', help='本次构建版本，如 1.2.1')
+    parser.add_argument('--iscc', type=Path, help='Windows 另生成安装包，传入 Inno Setup 的 ISCC.exe 路径')
+    parser.add_argument('--smoke', action='store_true', help='打包后在独立临时目录运行桌面自测')
     parser.add_argument('--interactive', action='store_true', help='交互输入版本和更新说明')
     args = parser.parse_args()
     output = args.output.expanduser().resolve()
     products = ('tasks', 'manage') if args.app == 'both' else (args.app,)
+    if args.iscc and (sys.platform != 'win32' or not args.iscc.is_file()):
+        parser.error('请在 Windows 指定有效的 ISCC.exe 路径。')
     if args.publish_github:
         if sys.platform != 'darwin':
             parser.error('仅 macOS 支持发布更新。')
@@ -224,7 +252,8 @@ if __name__ == '__main__':
     build_frontend()
     for product in products:
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
-        build(output, product, args.publish_only, args.version, smoke=args.publish_github)
+        build(output, product, args.publish_only, args.version, smoke=args.publish_github or args.smoke,
+              iscc=args.iscc)
     if args.publish_github:
         url = publish_github(output, products, args.version, args.notes, revision, previous)
         print(f'发布成功！{url}', flush=True)
