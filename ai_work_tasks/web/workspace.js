@@ -36,7 +36,7 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', mine:'我的需求', pool:'需求池', designs:'我的设计任务', tests:'我的测试任务', collaboration:'需求协作', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+const pages = {home:'工作台', mine:'我的需求', pool:'需求池', designs:'我的设计任务', tests:'我的测试任务', collaboration:'需求协作', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', delivery:'交付看板', company:'公司设置', score:'能力评分', competence:'能力视图'};
 /* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
@@ -264,7 +264,7 @@ let dashboardMount = null, tasksMount = null, bugsMount = null;
    自己的页面，直到用户退出。实际绑定角色（currentRole()）不变；预览数据只在内存里。
    previewPending 记住进入前的页面 / 路由 key / 滚动位置，退出时 navigate() 回去即可恢复。 */
 let previewMount = null;
-let requirementMount = null, requirementKey = '';
+let deliveryMount = null, requirementMount = null, requirementKey = '';
 const usesRequirements = next => window.AIWFrontend?.usesRequirementPage?.(currentRole(), next);
 function showRequirements() {
   const content = $('#content');
@@ -367,6 +367,8 @@ async function startAiDevelop(taskKey, payload) {
   setTimeout(() => { try { chatMount?.prefill?.(payload.text); } catch {} }, 60);
 }
 function unmountFeaturePages() {
+  deliveryMount?.unmount();
+  deliveryMount = null;
   requirementMount?.unmount();
   requirementMount = null;
   unmountDashboard(); unmountTasks(); unmountBugs(); unmountDevPanel(); unmountReports();
@@ -1118,6 +1120,7 @@ async function shell() {
   app.innerHTML = `<div class="shell${navFolded() ? ' folded' : ''}"><aside>${brand()}
     ${isAdmin() ? `<nav>
       <small>管理视角</small>
+      ${nav('delivery','home')}
       ${nav('overview','tasks')}
       ${nav('competence','chart')}
       ${nav('profiles','folder')}
@@ -1221,6 +1224,7 @@ async function onRouteChanged(target) {
 async function navigate(next, key='', creating=false) {
   // 8.0 角色预览期间壳层不切换页面：侧栏按钮由 Vue 布局直接驱动预览 store（见 dispatch 'nav'）。
   if (previewIsOn() && !creating) { appMount?.setPage(next, key); return; }
+  if (next === 'delivery' && !isAdmin()) next = 'home';
   if (window.AIWFrontend?.isRequirementPage?.(next) && !usesRequirements(next)) {
     next = 'home'; key = '';
   }
@@ -1252,6 +1256,20 @@ async function navigate(next, key='', creating=false) {
   // Before the first-run setup is complete there is nothing to navigate to.
   if (!currentRole() || page === 'roles' || !state.setup?.ready) return;
   if (creating) return;
+  if (page === 'delivery' && isAdmin()) {
+    const content = $('#content');
+    if (!window.AIWFrontend?.mountDelivery) {
+      content.textContent = '交付看板需要新版前端资源，请更新应用或重新构建前端。';
+      return;
+    }
+    content.innerHTML = '<div id="delivery-vue"></div>';
+    deliveryMount = window.AIWFrontend.mountDelivery($('#delivery-vue'), {
+      transport: featureTransport,
+      pickDirectory: async () => (await request('/api/work-tasks/choose-directory', {start:''})).path || '',
+      summarize: async text => (await post('delivery-summary', {facts:JSON.parse(text)})).text
+    });
+    return;
+  }
   if (usesRequirements(page)) return showRequirements();
   if (isList()) return showList(key);
   if (page === 'home' || page === 'overview') {
@@ -5406,7 +5424,7 @@ async function initialize() {
     // 旧深链兼容：#defaults / #skills 已并入设置中心，跳到对应子页。
     const legacy = {defaults:'workspace', skills:'skills'}[raw];
     const destination = legacy ? 'settings' : raw;
-    const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'company' && destination !== 'competence' || isAdmin());
+    const allowed = Object.hasOwn(pages,destination) && (destination !== 'overview' && destination !== 'delivery' && destination !== 'company' && destination !== 'competence' || isAdmin());
     const linked = rest[0] && rest[0] !== 'new' ? rest[0] : '';
     const key = legacy || (destination === 'sessions' ? linked : destination === 'profiles' ? linked : (!isAdmin() ? linked : ''));
     await navigate(allowed ? destination : 'home', key);

@@ -8,7 +8,7 @@ import { ROLE_META, pagesOf, workPages, isEmployeeRole, type RolePage, type Requ
  * the status bar and the settings center read from here instead of re-parsing the DOM. */
 
 export type Role = 'product' | 'ui' | 'dev' | 'qa' | 'admin' | ''
-export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports' | 'score' | RequirementPage
+export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports' | 'score' | 'delivery' | RequirementPage
 
 export interface ShellConnections {
   zentao_ready?: boolean
@@ -38,7 +38,7 @@ export interface ShellSnapshot {
 export const ROLE_NAMES: Record<Exclude<Role, ''>, string> = { product: '产品', ui: 'UI', dev: '研发', qa: '测试', admin: '管理员' }
 export const PAGE_NAMES: Record<PageKey | 'overview' | 'competence' | 'company' | 'archive', string> = {
   home: '工作台', tasks: '我的任务', bugs: 'Bug', profiles: '项目', sessions: '会话', settings: '设置', reports: '日报周报',
-  score: '能力评分',
+  score: '能力评分', delivery: '交付看板',
   mine: '我的需求', pool: '需求池', designs: '我的设计任务', tests: '我的测试任务', collaboration: '需求协作',
   overview: '工作流', competence: '能力视图', company: '公司设置', archive: '已归档'
 }

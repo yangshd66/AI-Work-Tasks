@@ -14,6 +14,14 @@ const requirement = { id: 'R', title: '权限校验', updated_at: 't1' }
 const empty = { tasks: [], cases: [], bugs: [] }
 const task = { id: 'T', req_id: 'R', title: '权限弹窗', status: 'pending' }
 const bug = { id: 'B', req_id: 'R', title: '保存失败', status: 'active', severity: 2 }
+const guide = {
+  model: 'Codex 默认模型',
+  skills: [{ id: 'one', name: '界面', description: '界面检查' }, { id: 'two', name: '接口', description: '校验' }],
+  steps: [
+    { id: 'align', label: '核对范围', purpose: '明确改动', draft: '读取验收要求', selected: ['two'] },
+    { id: 'submit', label: '提测说明', purpose: '请核实结果', draft: '整理材料', selected: [] }
+  ]
+}
 
 async function mount(role: RequirementSeed['role'], data: Record<string, unknown> = {}, fields: Record<string, unknown> = {}) {
   const pinia = createPinia()
@@ -46,6 +54,69 @@ async function mount(role: RequirementSeed['role'], data: Record<string, unknown
 }
 
 describe('本机需求详情', () => {
+  it('按选择顺序组合技能，手动接续结果，只有确认的说明跟随阶段流转', async () => {
+    const { root, transport, click, input, snapshot } = await mount('dev', {}, { handoff: { dev_count: 1, dev_done: 1 } })
+    expect(transport).toHaveBeenCalledTimes(1)
+    transport.mockResolvedValueOnce(guide)
+    await click('打开研发流程助手')
+    expect(transport).toHaveBeenLastCalledWith('requirements-assist-plan', { id: 'R', expected_updated_at: 't1' })
+    root.querySelector<HTMLInputElement>('.assist-skills input')!.click()
+    await input('.assist-body textarea', '已核实输入')
+    transport.mockResolvedValueOnce({ text: '请核对验收环境' })
+    await click('生成本步草稿')
+    expect(transport).toHaveBeenLastCalledWith('requirements-assist-run', {
+      id: 'R', expected_updated_at: 't1', step: 'align', input: '已核实输入', selected: ['two', 'one']
+    })
+    await click('传给下一步')
+    expect(root.querySelector<HTMLTextAreaElement>('.assist-body textarea')?.value).toContain('请核对验收环境')
+    await input('.assist-body label:last-of-type textarea', '用测试账号验证权限')
+    await click('填入提测说明')
+    await click('确认用作交接说明')
+    expect(transport).toHaveBeenCalledTimes(3)
+    expect(root.querySelector('.assist-share')?.textContent).toContain('用测试账号验证权限')
+    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
+    await click('完成并提测')
+    expect(transport).toHaveBeenLastCalledWith('requirements-transition', expect.objectContaining({
+      brief: '用测试账号验证权限', confirm_brief: true, note: '用测试账号验证权限', to: 'qa'
+    }))
+    expect(root.querySelector('.role-assist')).toBeNull()
+  })
+
+  it('显示上游说明，未启用模型仍可编辑，取消附带后无草稿进入正式记录', async () => {
+    const { root, transport, button, click, input, snapshot } = await mount('dev', {}, {
+      logs: [{ role:'ui', actor:'设计', from:'ui', to:'dev', time:'t0', brief:'补充空状态' }], handoff: {}
+    })
+    expect(root.querySelector('.assist-incoming')?.textContent).toContain('补充空状态')
+    transport.mockResolvedValueOnce({ ...guide, model:'' })
+    await click('打开研发流程助手')
+    expect(button('生成本步草稿').disabled).toBe(true)
+    await input('.assist-body textarea', '内部记录')
+    await click('确认用作交接说明')
+    await click('取消附带')
+    await input('.handoff-note textarea', '验证权限')
+    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
+    await click('完成并提测')
+    expect(transport.mock.calls.at(-1)?.[1]).not.toHaveProperty('brief')
+    expect(JSON.stringify(transport.mock.calls)).not.toContain('内部记录')
+  })
+
+  it('更新需求期间迟到的模型结果不得覆盖工作草稿', async () => {
+    const { root, click, transport, snapshot, store } = await mount('dev', { tasks: [{ ...task, kind:'frontend' }] })
+    transport.mockResolvedValueOnce(guide)
+    await click('打开研发流程助手')
+    let finish!: (data: unknown) => void
+    transport.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await click('生成本步草稿')
+    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, updated_at: 't2' } })
+    await store.setTaskStatus(store.tasksOf('R')[0]!, 'doing')
+    await nextTick()
+    finish({ text: '不应写入' })
+    await nextTick()
+    await nextTick()
+    expect(root.textContent).toContain('需求有更新')
+    expect(root.querySelector<HTMLTextAreaElement>('.assist-body label:last-of-type textarea')?.value).toBe('')
+  })
+
   it('研发可查看团队设计稿，个人完成后仍需等其他研发交付', async () => {
     const design = [{ label:'布局', url:'https://design.test/a', version:'v1' },
       { label:'空状态', url:'https://design.test/b', version:'v2' }]

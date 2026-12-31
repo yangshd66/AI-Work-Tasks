@@ -45,9 +45,10 @@ def transitions_for(stage, role, needs_ui=True):
         'review': {'product': [forward('评审通过，进入交接', 'handoff')]},
         'handoff': {'product': [forward('无需设计，直接进入研发', 'dev', 'skip')] if not needs_ui
                                  else [forward('交接 UI 设计', 'ui')]},
-        'ui': {'ui': [forward('提交设计', 'dev')],
+        'ui': {'ui': [forward('提交设计', 'dev'), reject('退回产品补充', 'handoff')],
                'product': [reject('退回需求补充', 'handoff')]},
-        'dev': {'dev': [forward('提交测试', 'qa')],
+        'dev': {'dev': [forward('提交测试', 'qa'), reject('退回设计补充', 'ui') if needs_ui
+                        else reject('退回产品补充', 'handoff')],
                 'product': [reject('退回研发', 'dev')]},
         'qa': {'qa': [forward('测试通过', 'acceptance'), reject('退回研发', 'dev')]},
         'acceptance': {'product': [forward('验收通过', 'release'), reject('退回 UI', 'ui'),
@@ -86,7 +87,8 @@ def apply_transition(requirement, tasks, option, *, role, actor, time, note='', 
     rule = allowed[target]
     if rule['needs_note'] and not (note or '').strip():
         raise Rejected('请写明退回原因或待补充内容。')
-    if role == 'product' and target in ('review', 'handoff') and stage in ('draft', 'review'):
+    # Product may edit the document again after review or a downstream rejection.
+    if role == 'product' and stage in ('draft', 'review', 'handoff'):
         level = 'review' if target == 'review' else 'handoff'
         missing = missing_for_submit(requirement, level)
         if missing:
@@ -110,15 +112,14 @@ def apply_transition(requirement, tasks, option, *, role, actor, time, note='', 
     logs = [{'time': time, 'role': role, 'actor': actor, 'from': stage, 'to': target, 'note': note,
              'deliverable': deliverable}] + list(requirement.get('logs') or [])
     next_tasks = [dict(t) for t in tasks]
-    if target in ('ui', 'dev', 'qa') and rule['kind'] == 'reject':
+    if target in ('handoff', 'ui', 'dev', 'qa') and rule['kind'] == 'reject':
         # Going back reopens the matching child tasks so the fix / regression is tracked there.
-        kinds = {'ui': ('ui',), 'dev': ('frontend', 'backend'), 'qa': ('test',)}[target]
+        kinds = {'handoff': TASK_KINDS, 'ui': ('ui', 'frontend', 'backend'),
+                 'dev': ('frontend', 'backend'), 'qa': ('test',)}[target]
         for task in next_tasks:
             if task.get('kind') in kinds and task.get('status') == 'done':
                 task['status'] = 'reopened'
-            if (target == 'ui' and task['kind'] in STAGE_TASKS['dev'] and task['status'] == 'done'):
-                task['status'] = 'reopened'
-            if target in ('ui', 'dev') and task.get('kind') == 'test' and task.get('status') != 'pending':
+            if target in ('handoff', 'ui', 'dev') and task.get('kind') == 'test' and task.get('status') != 'pending':
                 task['status'] = 'reopened'
     if target == 'acceptance':
         for task in next_tasks:

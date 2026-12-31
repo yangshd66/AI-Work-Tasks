@@ -1,0 +1,90 @@
+import { REQ_STAGES, STAGE_LABEL } from '../requirements/domain'
+import type { DeliveryBoard, Pair, Requirement } from './api'
+
+export type Filter = 'all' | 'late' | 'soon' | 'returned' | 'open' | 'accept'
+export type Query = { product: string; project: string; keyword: string; stage: string; filter: Filter }
+export const initial = (): Query => ({ product: '', project: '', keyword: '', stage: '', filter: 'all' })
+export const pairKey = (p: Pair) => JSON.stringify([p.product, p.project])
+export const productLabel = (p: Pick<Requirement, 'productName' | 'product'>) =>
+  p.productName || (p.product ? '产品 #' + p.product : '未归属产品')
+export const projectLabel = (p: Pick<Requirement, 'projectName' | 'project'>) =>
+  p.projectName || (p.project ? '项目 #' + p.project : '未绑定项目')
+export const trace = (r: Requirement) => r.story ? '禅道 #' + r.story : r.code || r.id
+export const completed = (r: Requirement) => r.tasks.filter(t => t.status === 'done').length
+export const openBugs = (r: Requirement) => r.bugs.filter(b => b.status !== 'closed').length
+export function catalog(b: DeliveryBoard) {
+  const index = new Map<string, DeliveryBoard['projects'][number]>()
+  for (const p of [...b.projects, ...b.requirements]) {
+    const id = pairKey(p)
+    if (!index.has(id)) index.set(id, p)
+  }
+  return Array.from(index.values())
+}
+
+const matches: Record<Filter, (r: Requirement) => boolean> = {
+  all: () => true, late: r => r.overdue, returned: r => r.rejected, open: r => openBugs(r) > 0,
+  accept: r => r.stage === 'acceptance', soon: r => r.soon
+}
+export function scope(rows: Requirement[], q: Query) {
+  const search = q.keyword.trim().toLowerCase()
+  return rows.filter(r => (!q.product || r.product === q.product)
+      && (!q.project || pairKey(r) === q.project)
+      && (!q.stage || r.stage === q.stage)
+      && (!search || [trace(r), r.title, r.code, r.owner, r.productName, r.projectName,
+        ...r.tasks.flatMap(t => [t.title, t.owner, t.remote]), ...r.bugs.map(b => b.title)]
+        .some(s => s.toLowerCase().includes(search))))
+    .sort((a, b) => Number(b.overdue) - Number(a.overdue) || Number(b.rejected) - Number(a.rejected)
+      || (a.due || '9999').localeCompare(b.due || '9999') || b.updated.localeCompare(a.updated))
+}
+
+export const cards: [Filter, string][] = [
+  ['all', '共享需求'], ['late', '已延期'], ['soon', '三日内到期'], ['returned', '已退回'], ['open', '有未关闭 Bug'], ['accept', '待验收']
+]
+export const selectRows = (rows: Requirement[], f: Filter) => rows.filter(matches[f])
+
+export function projectProgress(rows: Requirement[]) {
+  const groups = new Map<string, Requirement[]>()
+  for (const row of rows) {
+    const key = pairKey(row)
+    const group = groups.get(key)
+    if (group) group.push(row)
+    else groups.set(key, [row])
+  }
+  return [...groups].map(([key, items]) => {
+    const first = items[0]!
+    return { key, label: productLabel(first) + ' / ' + projectLabel(first), counts: metrics(items) }
+  }).sort((a, b) => b.counts.延期需求 - a.counts.延期需求 || b.counts.三日内到期需求 - a.counts.三日内到期需求)
+}
+
+/** Only numeric totals with application-defined keys cross the model boundary. */
+export function metrics(rows: Requirement[]) {
+  const bugs = rows.flatMap(r => r.bugs)
+  const tasks = rows.flatMap(r => r.tasks)
+  const stages = Object.fromEntries(REQ_STAGES.map(s => [s.label.replaceAll(' ', '') + '需求', rows.filter(r => r.stage === s.key).length]))
+  return {
+    需求总数: rows.length, ...stages, 延期需求: selectRows(rows, 'late').length, 三日内到期需求: selectRows(rows, 'soon').length,
+    退回需求: selectRows(rows, 'returned').length, 待验收需求: selectRows(rows, 'accept').length,
+    任务总数: tasks.length, 任务完成: tasks.filter(t => t.status === 'done').length, 任务延期: tasks.filter(t => t.overdue).length,
+    待修复缺陷: bugs.filter(b => b.status === 'active').length, 待回归缺陷: bugs.filter(b => b.status === 'resolved').length,
+    已关闭缺陷: bugs.filter(b => b.status === 'closed').length, 用例总数: rows.reduce((n, r) => n + r.cases.total, 0),
+    通过用例: rows.reduce((n, r) => n + r.cases.passed, 0), 失败用例: rows.reduce((n, r) => n + r.cases.failed, 0)
+  }
+}
+
+export function brief(rows: Requirement[], today: string) {
+  const n = metrics(rows)
+  const stages = REQ_STAGES.map(s => ({ label: s.label, count: rows.filter(r => r.stage === s.key).length }))
+  const priority = rows.filter(r => r.overdue || r.soon || r.rejected || openBugs(r) || r.stage === 'acceptance')
+  const source = priority.length ? priority : rows
+  return [
+    today + ' · AI Work 团队交付简报（当前筛选）',
+    '共享需求 ' + rows.length + ' 项，' + stages.filter(s => s.count).map(s => s.label + ' ' + s.count).join('，') + '。',
+    '已完成任务 ' + n.任务完成 + '/' + n.任务总数 + '，延期需求 ' + n.延期需求 + ' 项，三日内到期 ' + n.三日内到期需求 + ' 项，退回需求 ' + n.退回需求 + ' 项。',
+    '协作 Bug 待修复 ' + n.待修复缺陷 + ' 个，待回归 ' + n.待回归缺陷 + ' 个，已关闭 ' + n.已关闭缺陷 + ' 个。',
+    '当前轮次用例通过 ' + n.通过用例 + '/' + n.用例总数 + '，失败 ' + n.失败用例 + ' 项。',
+    priority.length ? '优先跟进' : '需求索引',
+    ...source.slice(0, 10).map(r => [trace(r), r.title, STAGE_LABEL[r.stage], r.overdue && '已延期',
+      r.rejected && '已退回', openBugs(r) && openBugs(r) + ' 个未关闭 Bug'].filter(Boolean).join(' · ')),
+    source.length > 10 ? '另有 ' + (source.length - 10) + ' 项可在看板查看。' : ''
+  ].filter(Boolean).join('\n')
+}

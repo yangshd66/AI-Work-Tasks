@@ -283,6 +283,9 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
+        if name in ('requirements-assist-plan', 'requirements-assist-run'):
+            from ai_work_tasks.application import requirement_assist
+            return requirement_assist.action(self, name, body)
         if name == 'requirements-case-import':
             from ai_work_tasks.application import requirement_case_import
             return requirement_case_import.action(self, body)

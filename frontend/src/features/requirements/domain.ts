@@ -42,11 +42,17 @@ export function transitionsFor(stage: ReqStage, role: 'product' | 'ui' | 'dev' |
       if (role !== 'product') return []
       return skip ? [{ action: '无需设计，直接进入研发', to: 'dev', kind: 'skip' }] : [{ action: '交接 UI 设计', to: 'ui', kind: 'forward' }]
     case 'ui':
-      if (role === 'ui') return [{ action: '提交设计', to: 'dev', kind: 'forward' }]
+      if (role === 'ui') return [
+        { action: '提交设计', to: 'dev', kind: 'forward' },
+        { action: '退回产品补充', to: 'handoff', needsNote: true, kind: 'reject' }
+      ]
       if (role === 'product') return [{ action: '退回需求补充', to: 'handoff', needsNote: true, kind: 'reject' }]
       return []
     case 'dev':
-      if (role === 'dev') return [{ action: '提交测试', to: 'qa', kind: 'forward' }]
+      if (role === 'dev') return [
+        { action: '提交测试', to: 'qa', kind: 'forward' },
+        { action: skip ? '退回产品补充' : '退回设计补充', to: skip ? 'handoff' : 'ui', needsNote: true, kind: 'reject' }
+      ]
       if (role === 'product') return [{ action: '退回研发', to: 'dev', needsNote: true, kind: 'reject' }]
       return []
     case 'qa':
@@ -164,7 +170,7 @@ export interface Requirement {
   updatedAt: string
 }
 
-export interface FlowLog { time: string; role: 'product' | 'ui' | 'dev' | 'qa'; actor: string; from: ReqStage; to: ReqStage; note: string; deliverable?: string }
+export interface FlowLog { time: string; role: 'product' | 'ui' | 'dev' | 'qa'; actor: string; from: ReqStage; to: ReqStage; note: string; deliverable?: string; brief?: string }
 
 export interface SplitTask {
   waiting?: number
@@ -206,7 +212,10 @@ export function applyTransition(
   const logs = [log, ...req.logs]
   let nextTasks = tasks.map(t => ({ ...t }))
   const reopen = (kinds: TaskKind[]) => nextTasks.forEach(t => { if (kinds.includes(t.kind) && t.status === 'done') t.status = 'reopened' })
-  if (opt.to === 'ui') reopen(['ui'])
+  if (opt.kind === 'reject' && (opt.to === 'ui' || opt.to === 'handoff')) {
+    reopen(['ui', 'frontend', 'backend', 'test'])
+    nextTasks.forEach(t => { if (t.kind === 'test' && t.status !== 'pending') t.status = 'reopened' })
+  }
   if (opt.to === 'dev') {
     // Forward from UI: dev tasks start. Rejection from QA / acceptance: dev tasks reopen, and a
     // failed test task reopens too so regression covers the fix.

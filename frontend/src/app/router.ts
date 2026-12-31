@@ -19,6 +19,7 @@ export type AppRouteName = PageKey
 
 export const WORK_PAGES: { name: AppRouteName; path: string; label: string }[] = [
   { name: 'home', path: '/', label: '工作台' },
+  { name: 'delivery', path: '/delivery', label: '交付看板' },
   { name: 'mine', path: '/mine', label: '我的需求' },
   { name: 'pool', path: '/pool', label: '需求池' },
   { name: 'designs', path: '/designs', label: '我的设计任务' },
@@ -40,6 +41,7 @@ export function createAppRouter(history?: RouterHistory) {
     history: history || createWebHashHistory(),
     routes: [
       { name: 'home', path: '/', component: PassThrough },
+      { name: 'delivery', path: '/delivery', component: PassThrough },
       ...REQUIREMENT_PAGES.map(name => ({ name, path: '/' + name + '/:id?', component: PassThrough })),
       { name: 'tasks', path: '/tasks', component: PassThrough },
       // ``new`` and ``<key>`` are the same route: the page decides which one the param means.

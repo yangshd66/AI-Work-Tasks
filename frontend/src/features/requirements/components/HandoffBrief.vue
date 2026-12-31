@@ -6,6 +6,8 @@ import DeliverableLink from './DeliverableLink.vue'
 const props = defineProps<{ req: Requirement; tasks: SplitTask[]; cases: TestCase[]; bugs: BugRecord[] }>()
 const emit = defineEmits<{ (e: 'tab', tab: '需求详情' | 'UI 设计' | '研发任务' | '测试验收'): void }>()
 const h = computed(() => props.req.handoff)
+const upstream = computed(() => props.req.logs.find(l => l.to === props.req.stage &&
+  (l.from !== l.to || l.brief || (l.role === 'product' && l.to === 'dev'))))
 const returned = computed(() => props.req.rejected
   ? props.req.logs.find(l => l.to === props.req.stage && l.note && (l.from !== l.to || l.role === 'product')) : null)
 const passed = computed(() => props.cases.filter(c => c.status === 'pass').length)
@@ -32,6 +34,10 @@ const deliveries = computed(() => dev.value.flatMap(t => {
         <span>{{ h.round ? '第 ' + h.round + ' 轮 · ' + passed + ' / ' + cases.length + ' 通过' : '待提测' }}</span>
       </button>
     </div>
+    <details v-if="upstream?.brief" class="assist-incoming" open>
+      <summary>交接说明　{{ upstream.actor }} · {{ STAGE_LABEL[upstream.from] }} → {{ STAGE_LABEL[upstream.to] }}</summary>
+      <p class="handoff-text">{{ upstream.brief }}</p>
+    </details>
     <p v-if="returned" class="warning">退回原因　{{ returned.note }}</p>
     <p v-if="!req.teamRevision" class="muted">当前仅本机可见。跨设备交接需由产品经理在「协作与禅道」共享此需求，成员连接同一团队目录。</p>
     <template v-if="['qa','acceptance','release','done'].includes(req.stage)">

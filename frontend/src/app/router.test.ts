@@ -7,6 +7,12 @@ import { PAGE_NAMES } from './shellStore'
  * card click lands on the detail page, a refresh on ``#score`` re-opens it, and Back returns to the
  * dashboard — instead of the catch-all redirect sending every visit back to 工作台. */
 describe('score route', () => {
+  it('preserves the management delivery board deep link', async () => {
+    const router = createAppRouter(createMemoryHistory())
+    await router.push('/delivery')
+    expect(routeTarget(router.currentRoute.value)).toEqual({ page: 'delivery', key: '' })
+    expect(PAGE_NAMES.delivery).toBe('交付看板')
+  })
   it('is a registered page with a title, not a catch-all redirect', async () => {
     const router = createAppRouter(createMemoryHistory())
     await router.push('/score')

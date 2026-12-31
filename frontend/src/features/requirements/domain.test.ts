@@ -11,7 +11,12 @@ describe('requirement transitions', () => {
     expect(transitionsFor('handoff', 'product', { needsUi: true }).map(t => t.to)).toEqual(['ui'])
   })
   it('only the owning role sees forward actions; rejections require a note', () => {
-    expect(transitionsFor('ui', 'ui', { needsUi: true })).toEqual([{ action: '提交设计', to: 'dev', kind: 'forward' }])
+    expect(transitionsFor('ui', 'ui', { needsUi: true })).toEqual([
+      { action: '提交设计', to: 'dev', kind: 'forward' },
+      { action: '退回产品补充', to: 'handoff', kind: 'reject', needsNote: true }
+    ])
+    expect(transitionsFor('dev', 'dev', { needsUi: true }).map(t => t.to)).toEqual(['qa', 'ui'])
+    expect(transitionsFor('dev', 'dev', { needsUi: false }).map(t => t.to)).toEqual(['qa', 'handoff'])
     expect(transitionsFor('ui', 'dev', { needsUi: true })).toEqual([])
     expect(transitionsFor('qa', 'qa', { needsUi: true }).find(t => t.kind === 'reject')?.needsNote).toBe(true)
     expect(transitionsFor('acceptance', 'product', { needsUi: false }).map(t => t.to)).toEqual(['release', 'dev', 'qa'])

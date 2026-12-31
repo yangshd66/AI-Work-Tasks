@@ -109,7 +109,10 @@ describe('role preview store', () => {
     s.open('requirement', { kind: 'requirement', id: 'r2' })
     // Already in development: the product manager may only send it back (with a reason).
     expect(s.optionsFor(r2, 'product').map(t => t.to)).toEqual(['dev'])
-    expect(s.optionsFor(r2, 'dev').map(t => t.action)).toEqual(['提交测试'])
+    expect(s.optionsFor(r2, 'dev')).toMatchObject([
+      { action: '提交测试', to: 'qa' },
+      { action: '退回产品补充', to: 'handoff', needsNote: true, kind: 'reject' }
+    ])
     s.archive(r2, true)
     expect(s.mine.find(r => r.id === 'r2')).toBeUndefined()
     s.reset()

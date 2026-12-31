@@ -25,6 +25,7 @@ const shell = useShellStore()
 
 /* Admin console keeps its own menu; the personal workbench groups 工作台 / 工作空间 like Antumi. */
 const adminNav: { id: string; icon: string; label: string }[] = [
+  { id: 'delivery', icon: 'home', label: PAGE_NAMES.delivery },
   { id: 'overview', icon: 'tasks', label: PAGE_NAMES.overview }, { id: 'competence', icon: 'chart', label: PAGE_NAMES.competence },
   { id: 'profiles', icon: 'folder', label: PAGE_NAMES.profiles }, { id: 'company', icon: 'link', label: PAGE_NAMES.company }
 ]

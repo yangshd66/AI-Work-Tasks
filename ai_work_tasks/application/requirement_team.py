@@ -234,7 +234,7 @@ def _snapshot(snapshot):
                                      version=_number(rev, 'version', 1, 1, 10**9),
                                      doc=_text(rev.get('doc', {}), rules.DOC_SECTIONS)))
     for log in _rows(src, 'logs'):
-        event = _text(log, ('time', 'role', 'actor', 'from', 'to', 'note', 'deliverable'))
+        event = _text(log, ('time', 'role', 'actor', 'from', 'to', 'note', 'deliverable', 'brief'))
         if (not event.get('time') or event.get('role') not in ('product', 'ui', 'dev', 'qa')
                 or event.get('from') not in rules.STAGES or event.get('to') not in rules.STAGES):
             raise ValueError(INVALID)
@@ -290,7 +290,7 @@ class Team:
             req.update(remote_project_id=project_id, remote_project_name=_name(project))
 
     def _read(self, path):
-        record, revision = _load(path, (1, 2))
+        record, revision = _load(path, (1, 2, 3))
         result = _snapshot(record)
         req = result['requirement']
         if (record.get('team_id') != self.team_id or _filename(req['id']) != path.name
@@ -300,6 +300,11 @@ class Team:
         req['product_id'], req['project_id'] = local_ids(self.profiles, req['remote_product_id'],
                                                         req.get('remote_project_id'))
         return result
+
+    def revision(self, ident):
+        """Check one shared requirement without pulling unrelated team records."""
+        self._check()
+        return self._read(self.folder / _filename(ident))['requirement']['team_revision']
 
     def pull(self):
         self._check()
@@ -340,7 +345,8 @@ class Team:
                                 raise FileExistsError('团队中已有相同产品和禅道需求的记录，请先同步。')
                 self._check()
                 # Older clients must refuse to overwrite regression history they cannot preserve.
-                revision = _save(path, dict(schema=2, team_id=self.team_id, **result))
+                schema = 3 if any(event.get('brief') for event in req['logs']) else 2
+                revision = _save(path, dict(schema=schema, team_id=self.team_id, **result))
                 return revision, {k: v for k, v in req.items() if k.startswith('remote_')}
         except FileExistsError:
             raise

@@ -109,6 +109,58 @@ class HandoffTests(TestCase):
         self.assertEqual(handoff['submission'], req['logs'][0]['note'])
         self.assertIn(f'第 {attempt} 轮', handoff['submission'])
 
+    def test_returned_work_requires_acceptance_criteria_before_handing_off_again(self):
+        from ai_work_tasks.domain import requirements as rules
+
+        for needs_ui, target in ((True, 'ui'), (False, 'dev')):
+            req = dict(stage='handoff', rejected=True, title='筛选', owner='pm', product_id='gridview',
+                       needs_ui=needs_ui, doc={'features': '按部门筛选'})
+            with self.subTest(target=target), self.assertRaisesRegex(rules.Rejected, '验收条件'):
+                rules.apply_transition(req, [], {'to': target}, role='product', actor='pm', time='t')
+
+    def test_return_from_engineering_to_design_then_product_and_resume(self):
+        self.prepare()
+        self.call('web', 'team-refresh')
+        self.call('web', 'task', task_id='fe', status='done', deliverable='已交付初稿')
+        with self.assertRaisesRegex(ValueError, '原因'):
+            self.call('web', 'transition', to='ui')
+        self.call('web', 'transition', to='ui', note='缺少无权限状态')
+        ui = self.call('artist', 'team-refresh')
+        status = {t['id']: t['status'] for t in ui['tasks']}
+        self.assertEqual([status[k] for k in ('layout', 'empty', 'fe')], ['reopened'] * 3)
+        self.assertIn('缺少无权限状态', self.call('artist', 'assist-plan')['steps'][0]['draft'])
+        self.call('artist', 'transition', to='handoff', note='请补充权限边界')
+        self.call('pm', 'team-refresh')
+        self.assertEqual(self.current['pm']['stage'], 'handoff')
+        self.call('pm', 'transition', to='ui', brief='仅管理员可见', confirm_brief=True)
+        self.call('artist', 'team-refresh')
+        self.assertIn('仅管理员可见', self.call('artist', 'assist-plan')['steps'][0]['draft'])
+        with self.assertRaisesRegex(ValueError, '尚未完成'):
+            self.call('artist', 'transition', to='dev')
+        for task in ('layout', 'empty'):
+            self.call('artist', 'task', task_id=task, status='done',
+                      deliverable='https://design.example.test/new/' + task, version='v2')
+        self.call('artist', 'transition', to='dev')
+        self.submit(1)
+
+    def test_only_reviewed_brief_follows_qa_return_and_resubmission(self):
+        self.prepare()
+        self.submit(1)
+        brief = '筛选为空时应出现空态，第二轮重点检查'
+        with self.assertRaisesRegex(ValueError, '确认'):
+            self.call('tester', 'transition', to='dev', note='退回修复', brief=brief)
+        self.assertEqual(self.call('tester', 'get')['requirement']['stage'], 'qa')
+        self.call('tester', 'transition', to='dev', note='退回修复', brief=brief, confirm_brief=True)
+        self.call('web', 'team-refresh')
+        self.assertEqual(self.current['web']['logs'][0]['brief'], brief)
+        plan = self.call('web', 'assist-plan')
+        fix = next(s for s in plan['steps'] if s['id'] == 'fix')
+        self.assertIn(brief, fix['draft'])
+        self.submit(2)
+        self.assertNotIn('brief', self.current['tester']['logs'][0])
+        self.assertTrue(any(l.get('brief') == brief for l in self.current['tester']['logs']))
+        self.assertNotIn(brief, self.call('tester', 'assist-plan')['steps'][0]['draft'])
+
     def test_delivery_and_ownership(self):
         self.prepare()
         self.call('web', 'sync')

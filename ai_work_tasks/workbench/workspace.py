@@ -1750,12 +1750,29 @@ class Workspace:
             return {'summary': cached['summary'] if cached else None, 'cached': bool(cached), 'fingerprint': record_['fingerprint']}
         return {'record': dev.record(self.root, key, task, data, start=body.get('start'), end=body.get('end'))}
 
+    def _assist_model(self):
+        """Opt-in only. An installed CLI can use its own model when no override is set."""
+        enabled = configuration(self.root).get('agents')
+        if not isinstance(enabled, dict) or enabled.get('codex') is not True:
+            return ''
+        try:
+            if not agents.checked_command(agents.BY_ID['codex']):
+                return ''
+        except (ValueError, OSError):
+            return ''
+        return str(self.read().get('defaults', {}).get('model') or '').strip() or 'Codex 默认模型'
+
     def _summary_runner(self, body):
         """A read-only model call through the existing run layer, or ``None`` when no model is set."""
         if body.get('engine') == 'rules':
             return None
         model = str(body.get('model') or self.read().get('defaults', {}).get('model') or '').strip()
-        if not model:
+        if body.get('use_cli_default') is True:
+            selected = self._assist_model()
+            if not selected:
+                return None
+            model = '' if selected == 'Codex 默认模型' else selected
+        elif not model:
             return None
 
         def run(job_key, text):
@@ -1766,6 +1783,8 @@ class Workspace:
             while time.monotonic() < deadline:
                 state = next((j for j in self.runs.state() if j['id'] == job_key or j.get('task') == job_key), None)
                 if state and state['state'] in ('finished', 'error', 'stopped'):
+                    if body.get('use_cli_default') is True:
+                        self.runs.forget(job_key)
                     if state['state'] != 'finished':
                         raise ValueError(state.get('result') or 'AI 整理失败。')
                     return state.get('result') or ''
@@ -1858,6 +1877,12 @@ class Workspace:
             # local task can be created there. Auto-created projects carry no repositories; the
             # checkout is supplied later on the task. Nothing is written to ZenTao.
             return self.node_bind(body)
+        if name in ('delivery-board', 'delivery-connect'):
+            from ai_work_tasks.application import delivery_board
+            return delivery_board.action(self, name, body)
+        if name == 'delivery-summary':
+            from ai_work_tasks.application import delivery_summary
+            return delivery_summary.action(self, body)
         if name.startswith('requirements-'):
             return self.requirement_action(name, body)
         if name == 'zentao-competence':

@@ -6,6 +6,7 @@ import type { PreviewDetail } from '../preview/store'
 import { bucketOf, transitionsFor, type BugRecord, type Requirement, type RequirementDoc, type SplitTask, type TestCase, type TransitionOption } from './domain'
 import { decodeSnapshot, listRequirements, writeRequirement } from './api'
 import { decodeSync } from './sync'
+import type { AssistSession } from './assist'
 
 export interface RequirementSeed {
   role: EmployeeRole
@@ -34,6 +35,7 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   const detail = ref<PreviewDetail | null>(null)
   const filters = ref<Record<string, string>>({})
   const drafts = ref<Record<string, Partial<Requirement>>>({})
+  const assistDrafts = ref(new Map<string, AssistSession>())
   const loading = ref(false)
   const busy = ref(false)
   const failure = ref('')
@@ -110,6 +112,7 @@ export const useRequirementStore = defineStore('local-requirements', () => {
       nextRemoteRead = 0
       snapshot.value = blank()
       drafts.value = {}
+      assistDrafts.value.clear()
       filters.value = {}
     }
     runtime = rt
@@ -138,6 +141,11 @@ export const useRequirementStore = defineStore('local-requirements', () => {
 
   const qualityTransport: WorkspaceTransport = async (action, body) => {
     if (!runtime || role.value === 'ui' || !action.startsWith('requirements-quality')) throw Error('无法读取禅道测试数据。')
+    return runtime.transport(action, body)
+  }
+  const assistTransport: WorkspaceTransport = async (action, body) => {
+    if (!runtime || !['requirements-assist-plan', 'requirements-assist-run'].includes(action) ||
+        !requirement.value || body?.id !== requirement.value.id) throw Error('需求已切换，请刷新。')
     return runtime.transport(action, body)
   }
 
@@ -246,9 +254,11 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     if (saved) notice.value = { text: archived ? '需求已归档。' : '需求已恢复。' }
     return !!saved
   }
-  async function act(opt: TransitionOption, note = '', deliverable = '') {
+  async function act(opt: TransitionOption, note = '', deliverable = '', brief = '') {
     if (!requirement.value) return false
-    const saved = await write('transition', requirement.value, { to: opt.to, note, deliverable })
+    const saved = await write('transition', requirement.value, { to: opt.to, note, deliverable,
+      ...(brief ? { brief, confirm_brief: true } : {}) })
+    if (saved) assistDrafts.value.delete(saved.id)
     if (saved) notice.value = { text: '已' + opt.action + '。' }
     return !!saved
   }
@@ -280,6 +290,7 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     today, requirements, requirement, mine, pool, isMine, buckets, recentLogs, products, productName, projectName,
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
-    archive, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork
+    archive, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork,
+    assistTransport, assistDrafts
   }
 })

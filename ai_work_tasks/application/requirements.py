@@ -200,9 +200,14 @@ def mutate(data, name, body, local, actor, stamp):
                       open_cases=any(c['status'] != 'pass' for c in children['cases']))
         previous_stage = req['stage']
         reason = _field(body, 'note', 2000)
+        brief = _field(body, 'brief', 4000)
+        if brief and body.get('confirm_brief') is not True:
+            raise ValueError('请核对并确认要传给下一环节的交接说明。')
         handoff.before_transition(req, children, role, actor, option['to'], reason, delivery)
         req, children['tasks'] = rules.apply_transition(req, children['tasks'], option, role=role, actor=actor,
                                                         time=stamp, note=reason, deliverable=delivery)
+        if brief:
+            req['logs'][0]['brief'] = brief
         handoff.new_round(req, children, previous_stage)
     elif name == 'requirements-split':
         note = _split(req, children, body)
