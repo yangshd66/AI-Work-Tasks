@@ -59,11 +59,14 @@ def personal(result, actor, state, bug_stories=()):
     result['tasks'] = tasks
     task_keys = {(t['req_id'], t['id']) for t in tasks}
     visible = {r['id'] for r in rows}
-    # QA can report against a test split. On return, show that defect to the related developers.
-    tests = {(t['req_id'], t['id']) for t in all_tasks if t.get('kind') == 'test'}
+    # A defect without a development task is shared by this requirement's developers.
+    # A specific frontend/backend assignment must never leak to its siblings.
+    shared = {(t['req_id'], t['id']) for t in all_tasks if t.get('kind') in ('test', 'ui')}
+    developers = related | {r['id'] for r in rows if r.get('remote_tasks')}
     result['bugs'] = [b for b in result['bugs'] if b['req_id'] in visible and (
         (b['req_id'], b.get('task_id')) in task_keys or b.get('owner') == actor or
-        (not b.get('owner') and b['req_id'] in related and (b['req_id'], b.get('task_id')) in tests))]
+        (not b.get('owner') and b['req_id'] in developers
+         and (not b.get('task_id') or (b['req_id'], b['task_id']) in shared)))]
     result['cases'] = [c for c in result['cases'] if c['req_id'] in visible]
     return result
 

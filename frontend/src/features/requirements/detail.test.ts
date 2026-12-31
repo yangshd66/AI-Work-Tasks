@@ -46,6 +46,42 @@ async function mount(role: RequirementSeed['role'], data: Record<string, unknown
 }
 
 describe('本机需求详情', () => {
+  it('研发可查看团队设计稿，个人完成后仍需等其他研发交付', async () => {
+    const design = [{ label:'布局', url:'https://design.test/a', version:'v1' },
+      { label:'空状态', url:'https://design.test/b', version:'v2' }]
+    const { root, button, input, click } = await mount('dev', {
+      tasks: [{ ...task, kind:'frontend', status:'done' }]
+    }, { needs_ui:true, handoff: { design, dev_count:2, dev_done:1 } })
+    await input('.handoff-note textarea', '验证筛选')
+    expect(button('完成并提测').disabled).toBe(true)
+    expect(root.textContent).toContain('1 / 2')
+    await click('设计交付')
+    expect([...root.querySelectorAll('.design-versions a')].map(a => a.getAttribute('href'))).toEqual(design.map(d => d.url))
+  })
+
+  it('从失败用例带入复现信息，关联用例未通过不能关闭缺陷', async () => {
+    const c = { id:'C', req_id:'R', title:'重复保存', steps:'连续点击', expected:'提交一次', actual:'提交两次', status:'fail' }
+    const { root, button, click, transport, snapshot } = await mount('qa', { cases:[c] })
+    await click('从失败用例登记 Bug')
+    expect(root.querySelector<HTMLTextAreaElement>('.bug-form textarea')?.value).toContain('提交两次')
+    transport.mockResolvedValueOnce({ ...snapshot, bugs:[{ ...bug, case_id:'C', status:'resolved' }] })
+    await click('添加')
+    expect(transport).toHaveBeenLastCalledWith('requirements-bug', expect.objectContaining({ op:'add', case_id:'C', title:'重复保存' }))
+    expect(button('回归通过').disabled).toBe(true)
+    expect(button('测试通过').disabled).toBe(true)
+  })
+
+  it('多人回归时不提供其他测试负责人的用例操作', async () => {
+    const { root } = await mount('qa', {
+      tasks:[{ ...task, kind:'test', can_work:false }, { ...task, id:'mine', kind:'test', can_work:true }],
+      cases:[{ id:'C', task_id:'T', req_id:'R', title:'筛选', status:'fail' }],
+      bugs:[{ ...bug, case_id:'C', status:'resolved' }]
+    })
+    expect(root.textContent).toContain('等待关联用例负责人回归')
+    expect(root.textContent).not.toContain('编辑用例')
+    expect(root.textContent).not.toContain('从失败用例登记 Bug')
+  })
+
   it('设计稿先保存再移交，移交失败后重试不重复交付', async () => {
     const { transport, click, input, store, snapshot } = await mount('ui', { tasks: [{ ...task, kind: 'ui' }] })
     await click('提交设计')
@@ -76,18 +112,22 @@ describe('本机需求详情', () => {
   })
 
   it('研发须同时修复 Bug 并完成任务才可提测', async () => {
-    const { transport, click, button, snapshot } = await mount('dev', { tasks: [{ ...task, kind: 'frontend' }], bugs: [bug] })
+    const { transport, click, button, snapshot, input } = await mount('dev', { tasks: [{ ...task, kind: 'frontend' }], bugs: [bug] })
     expect(button('完成并提测').disabled).toBe(true)
     const done = { ...snapshot, tasks: [{ ...task, kind: 'frontend', status: 'done' }] }
     transport.mockResolvedValueOnce(done)
+    expect(button('标记完成').disabled).toBe(true)
+    await input('input[aria-label="交付链接或说明"]', '已修复')
     await click('标记完成')
-    expect(transport).toHaveBeenLastCalledWith('requirements-task', expect.objectContaining({ status: 'done', deliverable: '' }))
+    expect(transport).toHaveBeenLastCalledWith('requirements-task', expect.objectContaining({ status: 'done', deliverable: '已修复' }))
     expect(button('完成并提测').disabled).toBe(true)
     await click('测试验收')
     transport.mockResolvedValueOnce({ ...done, bugs: [{ ...bug, status: 'resolved' }] })
     await click('标记已修复')
     expect(transport).toHaveBeenLastCalledWith('requirements-bug', expect.objectContaining({ bug_id: 'B', op: 'resolve' }))
     await click('研发任务')
+    expect(button('完成并提测').disabled).toBe(true)
+    await input('.handoff-note textarea', '验证表单登录')
     expect(button('完成并提测').disabled).toBe(false)
   })
 

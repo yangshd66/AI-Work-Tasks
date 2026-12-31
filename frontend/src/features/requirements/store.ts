@@ -261,9 +261,18 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   }
   const setTaskStatus = (task: SplitTask, status: SplitTask['status'], deliverable = '', version = '') =>
     child(task.reqId, 'task', { task_id: task.id, status, deliverable, version })
-  const commitCase = ({ id, taskId, reqId, ...data }: TestCase) => child(reqId, 'case', { ...data, case_id: id, task_id: taskId })
-  const addBug = (reqId: string, taskId: string, title: string, severity: BugRecord['severity'], steps = '') =>
-    child(reqId, 'bug', { op: 'add', task_id: taskId, title, severity, steps })
+  const commitCase = (c: TestCase) => child(c.reqId, 'case', {
+    title: c.title, steps: c.steps, precondition: c.precondition, expected: c.expected, actual: c.actual,
+    status: c.status, case_id: c.id, task_id: c.taskId
+  })
+  async function importCase(body: Record<string, unknown>) {
+    if (!requirement.value || role.value !== 'qa' || requirement.value.stage !== 'qa') return false
+    const saved = await write('case-import', requirement.value, body)
+    if (saved) notice.value = { text: '已加入「测试验收」，请在本轮重新执行。' }
+    return !!saved
+  }
+  const addBug = (reqId: string, taskId: string, title: string, severity: BugRecord['severity'], steps = '', caseId = '') =>
+    child(reqId, 'bug', { op: 'add', task_id: taskId, title, severity, steps, case_id: caseId })
   const resolveBug = (b: BugRecord) => child(b.reqId, 'bug', { op: 'resolve', bug_id: b.id })
   const regressBug = (b: BugRecord, pass: boolean) => child(b.reqId, 'bug', { op: pass ? 'pass' : 'fail', bug_id: b.id })
   return {
@@ -271,6 +280,6 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     today, requirements, requirement, mine, pool, isMine, buckets, recentLogs, products, productName, projectName,
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
-    archive, act, applySplit, setTaskStatus, commitCase, addBug, resolveBug, regressBug, qualityTransport, openWork
+    archive, act, applySplit, setTaskStatus, commitCase, importCase, addBug, resolveBug, regressBug, qualityTransport, openWork
   }
 })

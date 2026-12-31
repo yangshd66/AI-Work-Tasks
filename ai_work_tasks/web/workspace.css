@@ -2888,3 +2888,17 @@ button.quiet.on { color:var(--accent); background:var(--accent-bg) }
   .pm-buckets { grid-template-columns:repeat(2, minmax(0,1fr)) }
   .preview-strip { padding:8px 14px }
 }
+
+/* Requirement handoff, shared by the four employee roles. */
+.handoff-overview { display:grid; gap:9px; min-width:0; overflow-wrap:anywhere }
+.handoff-overview p { margin:0 }
+.handoff-stages { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,154px),1fr)); gap:6px }
+.handoff-stages button { display:flex; flex-direction:column; height:auto; gap:3px; align-items:flex-start; white-space:normal; text-align:left; padding:9px 12px; min-width:0; border:1px solid var(--border); border-radius:var(--r-md); background:var(--surface) }
+.handoff-stages button span,.handoff-text small { font-size:var(--fs-caption); color:var(--muted) }
+.handoff-stages button.here,.handoff-stages button:hover { border-color:var(--accent); color:var(--accent); background:var(--surface-muted) }
+.handoff-text { white-space:pre-wrap; line-height:1.65 }
+.handoff-text small { display:block }
+.handoff-links { display:flex; flex-wrap:wrap; gap:8px 18px; font-size:var(--fs-caption) }
+.handoff-links span { max-width:100%; overflow-wrap:anywhere }
+.dev-submit .handoff-note { flex:1 1 100%; display:grid; gap:4px; min-width:0 }
+.req-detail .bug-form select { max-width:100% }

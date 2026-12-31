@@ -71,7 +71,7 @@ def _save(path, record):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _load(path):
+def _load(path, schemas=(1,)):
     if path.is_symlink() or not path.is_file():
         raise ValueError(INVALID)
     with path.open('rb') as stream:
@@ -82,7 +82,7 @@ def _load(path):
         data = json.loads(raw.decode('utf-8'))
     except (RecursionError, ValueError):
         raise ValueError(INVALID) from None
-    if not isinstance(data, dict) or data.get('schema') != 1:
+    if not isinstance(data, dict) or data.get('schema') not in schemas:
         raise ValueError(INVALID)
     return data, hashlib.sha256(raw).hexdigest()
 
@@ -152,7 +152,7 @@ def _identifier(row):
 
 
 def _delivery(row):
-    result = _text(row, ('label', 'url', 'version'))
+    result = _text(row, ('label', 'url', 'version', 'time', 'actor'))
     if result.get('url'):
         url = urlsplit(result['url'])
         if url.scheme not in ('http', 'https') or not url.hostname or url.username is not None:
@@ -165,8 +165,8 @@ def _children(snapshot, req_id):
     ids = {}
     for key, fields, statuses in (
         ('tasks', ('kind', 'note', 'owner', 'start', 'end', 'acceptance', 'remote_status', 'publish_id', 'publish_at'), rules.TASK_STATUSES),
-        ('cases', ('task_id', 'precondition', 'steps', 'expected', 'actual'), ('pending', 'pass', 'fail')),
-        ('bugs', ('task_id', 'steps', 'regression'), ('active', 'resolved', 'closed')),
+        ('cases', ('task_id', 'precondition', 'steps', 'expected', 'actual', 'time', 'actor'), ('pending', 'pass', 'fail')),
+        ('bugs', ('task_id', 'case_id', 'steps', 'regression'), ('active', 'resolved', 'closed')),
     ):
         children[key], ids[key] = [], set()
         for item in _rows(snapshot, key):
@@ -184,7 +184,20 @@ def _children(snapshot, req_id):
                     raise ValueError(INVALID)
                 row.update(_numbers(item, ('remote_id',)), estimate=_number(item, 'estimate', 0, 0, 1000),
                            depends_on=list(deps), deliverables=[_delivery(d) for d in _rows(item, 'deliverables')])
+            elif key == 'cases':
+                row.update(_numbers(item, ('remote_test_task_id', 'remote_run_id', 'remote_case_id', 'remote_case_version')))
+                if 'round' in item:
+                    row['round'] = _number(item, 'round', 1, 1, 10**9)
+                if 'results' in item:
+                    row['results'] = []
+                    for result in _rows(item, 'results'):
+                        if result.get('status') not in statuses:
+                            raise ValueError(INVALID)
+                        row['results'].append(dict(_text(result, ('status', 'actual', 'actor', 'time')),
+                                                   round=_number(result, 'round', 1, 1, 10**9)))
             elif key == 'bugs':
+                if row.get('case_id') and row['case_id'] not in ids['cases']:
+                    raise ValueError(INVALID)
                 row['severity'] = _number(item, 'severity', 3, 1, 4)
             children[key].append(row)
     deps = {t['id']: t['depends_on'] for t in children['tasks']}
@@ -209,6 +222,8 @@ def _snapshot(snapshot):
     req.update(_numbers(src, ('story_id', 'remote_product_id', 'remote_project_id')),
                priority=_number(src, 'priority', 3, 1, 4), version=_number(src, 'version', 1, 1, 10**9),
                doc=_text(src.get('doc', {}), rules.DOC_SECTIONS), revisions=[], logs=[])
+    if 'test_round' in src:
+        req['test_round'] = _number(src, 'test_round', 1, 1, 10**9)
     for key in ('needs_ui', 'archived', 'rejected'):
         if key in src:
             if type(src[key]) is not bool:
@@ -275,7 +290,7 @@ class Team:
             req.update(remote_project_id=project_id, remote_project_name=_name(project))
 
     def _read(self, path):
-        record, revision = _load(path)
+        record, revision = _load(path, (1, 2))
         result = _snapshot(record)
         req = result['requirement']
         if (record.get('team_id') != self.team_id or _filename(req['id']) != path.name
@@ -324,7 +339,8 @@ class Team:
                             if story == row.get('story_id') and req['remote_product_id'] == row['remote_product_id']:
                                 raise FileExistsError('团队中已有相同产品和禅道需求的记录，请先同步。')
                 self._check()
-                revision = _save(path, dict(schema=1, team_id=self.team_id, **result))
+                # Older clients must refuse to overwrite regression history they cannot preserve.
+                revision = _save(path, dict(schema=2, team_id=self.team_id, **result))
                 return revision, {k: v for k, v in req.items() if k.startswith('remote_')}
         except FileExistsError:
             raise

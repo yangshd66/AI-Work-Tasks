@@ -69,14 +69,10 @@ def missing_for_submit(requirement, level):
         missing.append('负责人')
     if level == 'handoff':
         doc = requirement.get('doc') or {}
-        labels = dict(zip(DOC_SECTIONS, ('需求背景', '业务目标', '用户场景', '功能说明', '页面及交互说明', '业务规则', '异常场景', '验收条件', '附件及关联文档')))
-        for key in DOC_SECTIONS:
-            if key == 'attachments':
-                continue
+        # ZenTao provides spec and verify. Design links are produced by UI after handoff.
+        for key, label in (('features', '功能说明'), ('acceptance', '验收条件')):
             if not (doc.get(key) or '').strip():
-                missing.append(labels[key])
-        if requirement.get('needs_ui', True) and not (doc.get('attachments') or '').strip():
-            missing.append('附件及关联文档（Figma 链接）')
+                missing.append(label)
     return missing
 
 
@@ -120,7 +116,9 @@ def apply_transition(requirement, tasks, option, *, role, actor, time, note='', 
         for task in next_tasks:
             if task.get('kind') in kinds and task.get('status') == 'done':
                 task['status'] = 'reopened'
-            if target == 'dev' and task.get('kind') == 'test' and task.get('status') != 'pending':
+            if (target == 'ui' and task['kind'] in STAGE_TASKS['dev'] and task['status'] == 'done'):
+                task['status'] = 'reopened'
+            if target in ('ui', 'dev') and task.get('kind') == 'test' and task.get('status') != 'pending':
                 task['status'] = 'reopened'
     if target == 'acceptance':
         for task in next_tasks:

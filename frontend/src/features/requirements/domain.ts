@@ -110,15 +110,27 @@ export function missingForSubmit(req: Requirement, level: 'review' | 'handoff'):
   if (!req.owner.trim()) missing.push('负责人')
   if (level === 'handoff') {
     for (const s of DOC_SECTIONS) {
-      if (s.key === 'attachments') continue
+      if (s.key !== 'features' && s.key !== 'acceptance') continue
       if (!req.doc[s.key].trim()) missing.push(s.label)
     }
-    if (req.needsUi && !req.doc.attachments.trim()) missing.push('附件及关联文档（Figma 链接）')
   }
   return missing
 }
 
+export interface Handoff {
+  design: { label: string; url: string; version: string; time: string }[]
+  canWork: boolean
+  devCount: number
+  devDone: number
+  activeBugs: number
+  round: number
+  submission: string
+  submittedBy: string
+  submittedAt: string
+}
+
 export interface Requirement {
+  handoff?: Handoff
   id: string
   code: string
   title: string
@@ -155,6 +167,8 @@ export interface Requirement {
 export interface FlowLog { time: string; role: 'product' | 'ui' | 'dev' | 'qa'; actor: string; from: ReqStage; to: ReqStage; note: string; deliverable?: string }
 
 export interface SplitTask {
+  waiting?: number
+  canWork?: boolean
   id: string
   reqId: string
   kind: TaskKind
@@ -173,8 +187,15 @@ export interface SplitTask {
   deliverables: { label: string; url: string; version?: string }[]
 }
 
-export interface TestCase { id: string; reqId: string; taskId: string; title: string; precondition: string; steps: string; expected: string; status: 'pending' | 'pass' | 'fail'; actual: string }
-export interface BugRecord { id: string; reqId: string; taskId: string; title: string; severity: 1 | 2 | 3 | 4; status: 'active' | 'resolved' | 'closed'; steps: string; regression?: 'pending' | 'pass' | 'fail' }
+export interface TestCase {
+  remoteCaseId?: string
+  remoteCaseVersion?: string
+  remoteTestTaskId?: string
+  remoteRunId?: string
+  round?: number
+  results?: { round: number; actual: string; status: string; actor: string; time: string }[]
+  id: string; reqId: string; taskId: string; title: string; precondition: string; steps: string; expected: string; status: 'pending' | 'pass' | 'fail'; actual: string }
+export interface BugRecord { caseId?: string; id: string; reqId: string; taskId: string; title: string; severity: 1 | 2 | 3 | 4; status: 'active' | 'resolved' | 'closed'; steps: string; regression?: 'pending' | 'pass' | 'fail' }
 
 /** Advance a requirement through a transition and reflect it on its child tasks. Pure: returns
  * new arrays / objects, never mutates. */

@@ -2,7 +2,7 @@
 from graphlib import CycleError, TopologicalSorter
 from urllib.parse import urlsplit
 
-from ai_work_tasks.domain import requirements as rules
+from ai_work_tasks.domain import requirement_handoff as handoff, requirements as rules
 from ai_work_tasks.tasks.work_tasks import clean, serial
 
 
@@ -85,6 +85,7 @@ def _split(req, children, body):
         TopologicalSorter({task['id']: task['depends_on'] for task in tasks}).prepare()
     except CycleError:
         raise ValueError('任务之间存在循环依赖，请调整后再提交。') from None
+    handoff.validate_dependencies(tasks)
     children['tasks'] = tasks
     return f'拆分为 {len(tasks)} 个任务'
 
@@ -100,14 +101,20 @@ def _delivery(text, version, design):
     return dict(label=text, url='', version=version)
 
 
-def _case(req, role, children, body):
+def _case(req, role, children, body, actor, stamp):
     rules.require_stage(req, role, 'qa')
     case_id = _field(body, 'case_id')
     cases = children['cases']
     row = _find(cases, case_id, '测试用例') if case_id else dict(id='c' + serial()[:12], req_id=req['id'])
     task_id = _field(body, 'task_id') if 'task_id' in body else row.get('task_id', '')
-    if task_id and _find(children['tasks'], task_id, '测试任务')['kind'] != 'test':
-        raise ValueError('用例只能关联当前需求的测试任务。')
+    if task_id:
+        task = _find(children['tasks'], task_id, '测试任务')
+        if task['kind'] != 'test':
+            raise ValueError('用例只能关联当前需求的测试任务。')
+        handoff.check_actor(req, children['tasks'], role, actor, task)
+    if row.get('task_id'):
+        handoff.check_actor(req, children['tasks'], role, actor,
+                            _find(children['tasks'], row['task_id'], '测试任务'))
     status = body.get('status', row.get('status', 'pending'))
     if status not in ('pending', 'pass', 'fail'):
         raise ValueError('用例状态无效。')
@@ -115,26 +122,45 @@ def _case(req, role, children, body):
               for k in ('title', 'precondition', 'steps', 'expected', 'actual')}
     if not fields['title']:
         raise ValueError('请填写用例名称。')
-    row.update(task_id=task_id, status=status, **fields)
+    row.update(task_id=task_id, status=status, actor=actor, time=stamp,
+               round=req.get('test_round', 1), **fields)
     if not case_id:
         cases.insert(0, row)
     return ('更新用例 ' if case_id else '新增用例 ') + row['title']
 
 
-def _bug(req, role, children, body):
+def _bug(req, role, children, body, actor, stamp):
     bugs, op = children['bugs'], body.get('op')
     if op != 'add':
         bug = _find(bugs, _field(body, 'bug_id'), 'Bug')
-        return rules.bug_progress(req, role, bug, op)
+        case = None
+        if op in ('pass', 'fail') and bug.get('case_id'):
+            case = _find(children['cases'], bug['case_id'], '关联用例')
+            if case.get('task_id'):
+                handoff.check_actor(req, children['tasks'], role, actor,
+                                    _find(children['tasks'], case['task_id'], '测试任务'))
+            if op == 'pass' and (case['status'] != 'pass' or case.get('round', 1) != req.get('test_round', 1)):
+                raise ValueError('请先重新执行关联用例并确认通过，再关闭 Bug。')
+        note = rules.bug_progress(req, role, bug, op)
+        if op == 'fail' and case and case['status'] != 'fail':
+            case.update(status='fail', actor=actor, time=stamp, round=req.get('test_round', 1),
+                        actual='关联 Bug 回归失败 · ' + bug['title'])
+        return note
     rules.require_stage(req, role, 'qa')
     task_id = _field(body, 'task_id')
     if task_id:
         _find(children['tasks'], task_id, '关联任务')
+    case_id = _field(body, 'case_id')
+    if case_id:
+        case = _find(children['cases'], case_id, '关联用例')
+        if case.get('task_id'):
+            handoff.check_actor(req, children['tasks'], role, actor,
+                                _find(children['tasks'], case['task_id'], '测试任务'))
     severity = body.get('severity', 3)
     title = _field(body, 'title', 200)
     if not title or type(severity) is not int or severity not in (1, 2, 3, 4):
         raise ValueError('请填写 Bug 标题并选择 1–4 级严重程度。')
-    bugs.insert(0, dict(id='B-' + serial()[:12], req_id=req['id'], task_id=task_id, title=title,
+    bugs.insert(0, dict(id='B-' + serial()[:12], req_id=req['id'], task_id=task_id, case_id=case_id, title=title,
                         steps=_field(body, 'steps', 5000), severity=severity, status='active', regression='pending'))
     return '登记 Bug ' + title
 
@@ -172,8 +198,12 @@ def mutate(data, name, body, local, actor, stamp):
         option = dict(to=_field(body, 'to'), active_bugs=any(b['status'] == 'active' for b in children['bugs']),
                       open_bugs=any(b['status'] != 'closed' for b in children['bugs']),
                       open_cases=any(c['status'] != 'pass' for c in children['cases']))
+        previous_stage = req['stage']
+        reason = _field(body, 'note', 2000)
+        handoff.before_transition(req, children, role, actor, option['to'], reason, delivery)
         req, children['tasks'] = rules.apply_transition(req, children['tasks'], option, role=role, actor=actor,
-                                                        time=stamp, note=_field(body, 'note', 2000), deliverable=delivery)
+                                                        time=stamp, note=reason, deliverable=delivery)
+        handoff.new_round(req, children, previous_stage)
     elif name == 'requirements-split':
         note = _split(req, children, body)
     elif name == 'requirements-archive':
@@ -182,11 +212,16 @@ def mutate(data, name, body, local, actor, stamp):
     elif name == 'requirements-task':
         task = _find(children['tasks'], _field(body, 'task_id'), '任务')
         record = _delivery(delivery, _field(body, 'version'), task['kind'] == 'ui')
+        handoff.check_task(req, children['tasks'], task, role, actor, body.get('status'), record)
+        if record:
+            record.update(time=stamp, actor=actor)
         note = rules.task_progress(req, role, task, body.get('status'), record)
     elif name == 'requirements-case':
-        note = _case(req, role, children, body)
+        handoff.check_actor(req, children['tasks'], role, actor)
+        note = _case(req, role, children, body, actor, stamp)
     elif name == 'requirements-bug':
-        note = _bug(req, role, children, body)
+        handoff.check_actor(req, children['tasks'], role, actor)
+        note = _bug(req, role, children, body, actor, stamp)
     elif name != 'requirements-save':
         raise FileNotFoundError('未知的需求操作。')
     if note:

@@ -49,7 +49,9 @@ describe('requirement document rules', () => {
     const empty = req({ title: '', productId: '', owner: '', doc: { background: '', goal: '', scenarios: '', features: '', pages: '', rules: '', exceptions: '', acceptance: '', attachments: '' } })
     expect(missingForSubmit(empty, 'review')).toEqual(['需求名称', '所属产品', '负责人'])
     expect(missingForSubmit(empty, 'handoff')).toContain('验收条件')
-    expect(missingForSubmit(empty, 'handoff')).toContain('附件及关联文档（Figma 链接）')
+    expect(missingForSubmit(empty, 'handoff')).not.toContain('附件及关联文档（Figma 链接）')
+    const minimal = { ...seed(0), doc: { ...empty.doc, features: '功能', acceptance: '条件' } }
+    expect(missingForSubmit(minimal, 'handoff')).toEqual([])
     expect(missingForSubmit({ ...empty, needsUi: false }, 'handoff')).not.toContain('附件及关联文档（Figma 链接）')
     expect(missingForSubmit(seed(0), 'handoff')).toEqual([])
   })

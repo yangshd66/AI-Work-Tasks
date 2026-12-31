@@ -18,6 +18,9 @@ const store = useRequirementStore()
 const qualityVisible = computed(() => !store.loading && !store.failure && (
   store.detail ? store.detail.kind === 'requirement' && !!store.requirement : store.role === 'qa' && store.page === 'tests'
 ))
+const importAllowed = computed(() => store.role === 'qa' && store.requirement?.stage === 'qa' &&
+  !store.requirement.archived && store.requirement.handoff?.canWork !== false &&
+  (!store.requirement.teamRevision || store.sync.online))
 const editable = computed(() => store.role === 'product' && store.requirement &&
   !store.requirement.archived && store.requirement.stage !== 'done')
 const defaultTab = computed(() => ({ dev: '研发任务', qa: '测试验收', ui: 'UI 设计', product: '需求详情' }[store.role]))
@@ -32,7 +35,8 @@ function showDetail(tab?: string) {
   <div class="requirements-root" :class="'role-' + store.role">
     <SyncPanel v-if="!store.failure && (!store.detail || store.detail.kind === 'requirement')" :store="store" />
     <QualityPanel v-if="qualityVisible && store.role !== 'ui'" :transport="store.qualityTransport"
-      :key="store.requirement?.updatedAt" :role="store.role" :requirement-id="store.requirement?.id" />
+      :key="store.requirement?.id" :import-case="importAllowed ? store.importCase : undefined"
+      :imported-cases="store.requirement ? store.casesOf(store.requirement.id) : []" :role="store.role" :requirement-id="store.requirement?.id" />
     <p v-if="store.notice" class="notice" :class="{ error: store.notice.error }" role="status">{{ store.notice.text }}
       <button type="button" class="link" @click="store.notice = null">关闭</button>
     </p>

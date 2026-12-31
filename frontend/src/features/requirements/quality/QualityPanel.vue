@@ -10,6 +10,8 @@ const props = defineProps<{
   transport: WorkspaceTransport
   role: 'dev' | 'qa' | 'product'
   requirementId?: string
+  importCase?: (body: Record<string, unknown>) => Promise<boolean>
+  importedCases?: readonly { remoteCaseId?: string; remoteCaseVersion?: string }[]
 }>()
 const projectView = computed(() => !props.requirementId && props.role === 'qa')
 const expanded = ref(false)
@@ -31,8 +33,17 @@ const limit = ref(10)
 const opened = ref('')
 const detail = shallowRef<Awaited<ReturnType<typeof readCase>>>()
 const caseError = ref(false)
+const adding = ref(false)
+const importError = ref(false)
+const added = ref(new Set<string>())
+const sourceKey = (run: Run) => run.case_id + '/' + run.version
+const imported = (run: Run) => added.value.has(sourceKey(run)) || props.importedCases?.some(c =>
+  c.remoteCaseId === run.case_id && c.remoteCaseVersion === run.version)
+const canAdd = (run: Run) => props.role === 'qa' && !!props.requirementId && !!props.importCase &&
+  !!run.story_id && !!run.version
 let generation = 0
 let caseGeneration = 0
+let importGeneration = 0
 
 const labels: Record<string, string> = {
   pass: '通过', fail: '失败', blocked: '阻塞', skip: '跳过', none: '未执行', n_a: '不适用',
@@ -64,6 +75,7 @@ const bugs = computed(() => (view.value === 'unlinked' ? unlinked.value : data.v
 
 function closeCase() {
   caseGeneration++
+  importError.value = false
   opened.value = ''
   detail.value = undefined
   caseError.value = false
@@ -77,13 +89,16 @@ watch(view, resetFilters)
 watch([query, result, testId], () => { limit.value = 10; closeCase() })
 watch([() => props.requirementId, () => props.role], () => {
   generation++
+  importGeneration++
+  added.value.clear()
+  adding.value = false
   expanded.value = loading.value = false
   selected.value = error.value = ''
   options.value = []
   data.value = undefined
   resetFilters()
 })
-onBeforeUnmount(() => { generation++; caseGeneration++ })
+onBeforeUnmount(() => { generation++; caseGeneration++; importGeneration++ })
 
 async function load() {
   const stamp = ++generation
@@ -128,6 +143,26 @@ async function showCase(run: Run) {
     if (stamp === caseGeneration) detail.value = value
   } catch {
     if (stamp === caseGeneration) caseError.value = true
+  }
+}
+
+async function addCase(run: Run) {
+  if (!data.value || !props.importCase || !canAdd(run) || imported(run) || adding.value) return
+  const request = ++importGeneration
+  const stamp = caseGeneration
+  adding.value = true
+  importError.value = false
+  try {
+    const ok = await props.importCase({
+      product: data.value.product, project: data.value.project, test_task_id: run.test_task_id,
+      case_id: run.case_id, version: run.version, run_id: run.id
+    })
+    if (ok && request === importGeneration) added.value.add(sourceKey(run))
+    if (stamp === caseGeneration) importError.value = !ok
+  } catch {
+    if (stamp === caseGeneration) importError.value = true
+  } finally {
+    if (request === importGeneration) adding.value = false
   }
 }
 </script>
@@ -200,6 +235,16 @@ async function showCase(run: Run) {
                     <p class="req-sync-text muted">预期　{{ step.expect || '禅道未填写' }}</p>
                   </li>
                 </ol>
+                <div v-if="canAdd(run)" class="req-sync-row">
+                  <p v-if="imported(run)" class="muted" role="status">该版本已加入回归用例，可在「测试验收」中查看。</p>
+                  <template v-else>
+                    <span class="grow muted">复制到本轮测试，需重新执行。禅道记录保持不变。</span>
+                    <button type="button" class="primary" :disabled="adding" @click="addCase(run)">
+                      {{ adding ? '正在加入…' : '加入回归用例' }}
+                    </button>
+                    <p v-if="importError" role="alert">未能加入回归用例，请核对需求与用例版本后重试。</p>
+                  </template>
+                </div>
               </template>
             </section>
           </article>

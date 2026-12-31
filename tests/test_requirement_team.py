@@ -44,6 +44,21 @@ class RequirementTeamTests(unittest.TestCase):
         self.config = team.configure(self.root, SITE)
         self.sender = team.Team(self.config, SITE, PROFILES)
 
+    def test_legacy_snapshot_upgrades_on_write_and_old_readers_refuse_new_history(self):
+        self.sender.push(snapshot())
+        path = next(self.sender.folder.glob('req-*.json'))
+        legacy = dict(json.loads(path.read_text()), schema=1)
+        path.write_text(json.dumps(legacy))
+        [item], warnings = self.sender.pull()
+        self.assertFalse(warnings)
+        self.assertEqual(json.loads(path.read_text())['schema'], 1)
+        item['requirement']['test_round'] = 2
+        self.sender.push(item, item['requirement']['team_revision'])
+        with self.assertRaises(ValueError):
+            team._load(path)
+        self.assertEqual(self.sender.pull()[0][0]['requirement']['test_round'], 2)
+        self.assertEqual(team._load(self.sender.folder / 'team.json')[0]['schema'], 1)
+
     def test_round_trip_maps_ids_and_exports_only_business_fields(self):
         other = team.configure(self.root, 'https://ZENTAO.example.test:443/my/')
         self.assertEqual(other, self.config)

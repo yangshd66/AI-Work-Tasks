@@ -56,7 +56,10 @@ class RequirementRulesTests(unittest.TestCase):
         full = dict(empty, title='告警筛选', owner='林晓', product_id='gridview', needs_ui=True,
                     doc={**rules.new_document(), 'background': 'b', 'goal': 'g', 'scenarios': 's', 'features': 'f', 'pages': 'p',
                          'rules': 'r', 'exceptions': 'e', 'acceptance': 'a'})
-        self.assertIn('附件及关联文档（Figma 链接）', rules.missing_for_submit(full, 'handoff'))
+        self.assertEqual(rules.missing_for_submit(full, 'handoff'), [])
+        minimal = dict(full, doc={'features': '功能', 'acceptance': '验收'})
+        self.assertEqual(rules.missing_for_submit(minimal, 'handoff'), [])
+        self.assertIn('验收条件', rules.missing_for_submit(dict(minimal, doc={'features': '功能'}), 'handoff'))
         self.assertEqual(rules.missing_for_submit(dict(full, needs_ui=False), 'handoff'), [])
         handed = dict(full, stage='dev', version=1, updated_at='2026-12-30T09:00:00')
         edited = rules.edit_after_handoff(handed, dict(full['doc'], acceptance='新验收'), by='林晓', time='2026-12-31T10:00:00')
@@ -139,8 +142,8 @@ class RequirementActionTests(unittest.TestCase):
         self.assertEqual(design['tasks'][0]['deliverables'][0]['version'], 'v2')
         write('ui', 'transition', to='dev')
         self.workstation('dev')
-        write('dev', 'task', task_id='frontend', status='done')
-        write('dev', 'transition', to='qa')
+        write('dev', 'task', task_id='frontend', status='done', deliverable='开发完成')
+        write('dev', 'transition', to='qa', note='验证缩放功能')
         self.workstation('qa')
         case = write('qa', 'case', task_id='test', title='缩放', status='fail', expected='可缩放')['cases'][0]
         write('qa', 'task', task_id='test', status='done')
@@ -153,11 +156,11 @@ class RequirementActionTests(unittest.TestCase):
             result = write('qa', 'transition', to='dev', note='缩放仍有异常')
             self.assertEqual(result['tasks'][1]['status'], 'reopened')
             self.workstation('dev')
-            write('dev', 'task', task_id='frontend', status='done')
+            write('dev', 'task', task_id='frontend', status='done', deliverable='开发完成')
             with self.assertRaisesRegex(ValueError, '修复'):
-                write('dev', 'transition', to='qa')
+                write('dev', 'transition', to='qa', note='验证缩放功能')
             write('dev', 'bug', op='resolve', bug_id=bug['id'])
-            write('dev', 'transition', to='qa')
+            write('dev', 'transition', to='qa', note='验证缩放功能')
             self.workstation('qa')
             saved = write('qa', 'case', case_id=case['id'], status='pass' if passed else 'fail', actual='已执行')
             self.assertEqual(saved['cases'][0]['expected'], '可缩放')
@@ -215,7 +218,7 @@ class RequirementActionTests(unittest.TestCase):
             for to in ('review', 'handoff', 'dev'):
                 self.call('requirements-transition', id=ident, to=to)
         self.workstation('dev')
-        self.call('requirements-task', id=ids[0], role='dev', task_id='fe', status='done')
+        self.call('requirements-task', id=ids[0], role='dev', task_id='fe', status='done', deliverable='已实现')
         self.assertEqual(self.call('requirements-get', role='dev', id=ids[1])['tasks'][0]['status'], 'pending')
         self.workstation('product')
         with self.assertRaisesRegex(ValueError, '已有处理记录'):

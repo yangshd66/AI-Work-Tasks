@@ -1,6 +1,7 @@
 """Requirements on this device, a mounted team share and a replaceable ZenTao adapter."""
 from ai_work_tasks.application import developer_scope, requirements, requirement_merge as merge, requirement_team, requirement_zentao
 from ai_work_tasks.core import workspace_connections
+from ai_work_tasks.domain.requirement_handoff import project_response
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 from ai_work_tasks.runtime import atomic, configuration, disk_lock, json_text, now, service_url
 
@@ -72,6 +73,7 @@ class Collaboration:
         data, state, _ = self.read()
         local = self.check()
         result = merge.response(data, self.scope, state, name, body or {'archived': True}, now().date().isoformat())
+        project_response(result, self.role, self.actor)
         if self.role == 'dev':
             return developer_scope.personal(result, self.actor, state, developer_scope.bug_links(local, self.cfg))
         return result
@@ -222,9 +224,9 @@ class Collaboration:
                     if name == action and not any(t['id'] == body.get(key) for t in visible[rows]):
                         raise ValueError('该工作项不在我的工作范围内。')
             if not old or not (old.get('sync_scope') or old.get('team_id')):
-                result = requirements.mutate(data, name, body, local, self.actor, stamp())
+                saved = requirements.mutate(data, name, body, local, self.actor, stamp())
                 self.commit(data)
-                return self.listing('requirements-get', body) if self.role == 'dev' else result
+                return self.listing('requirements-get', {'id': saved['requirement']['id']})
 
         def edit(data, state, item):
             req = item['requirement']
@@ -281,6 +283,9 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
+        if name == 'requirements-case-import':
+            from ai_work_tasks.application import requirement_case_import
+            return requirement_case_import.action(self, body)
         if name.startswith('requirements-quality'):
             from ai_work_tasks.application import requirement_quality
             return requirement_quality.action(self, name, body)

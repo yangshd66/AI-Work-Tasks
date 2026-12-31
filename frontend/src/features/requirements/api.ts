@@ -19,7 +19,14 @@ function requirement(value: unknown): Requirement {
   const id = text(row.id)
   if (!id || !stage || !text(row.updated_at)) throw new Error('需求编号、阶段或更新时间缺失，请检查本机数据。')
   const doc = object(row.doc ?? {})
+  const h = row.handoff ? object(row.handoff) : null
   return {
+    handoff: h ? {
+      canWork: h.can_work !== false, devCount: Number(h.dev_count) || 0, devDone: Number(h.dev_done) || 0,
+      activeBugs: Number(h.active_bugs) || 0, round: Number(h.test_round) || 0,
+      submission: text(h.submission), submittedBy: text(h.submitted_by), submittedAt: text(h.submitted_at),
+      design: rows(h.design ?? []).map(d => ({ label: text(d.label), url: text(d.url), version: text(d.version), time: text(d.time) }))
+    } : undefined,
     id, stage, title: text(row.title), code: text(row.code), source: text(row.source), owner: text(row.owner),
     teamRevision: text(row.team_revision), storyId: text(row.story_id), storyStatus: text(row.story_status),
     remoteSeed: row.remote_seed === true,
@@ -37,17 +44,22 @@ function requirement(value: unknown): Requirement {
 }
 function children(data: Row) {
   const tasks = rows(data.tasks).map(row => ({
-    ...row, remoteId: text(row.remote_id), remoteStatus: text(row.remote_status), publishId: text(row.publish_id),
+    ...row, waiting: Number(row.waiting) || 0, canWork: row.can_work !== false, remoteId: text(row.remote_id), remoteStatus: text(row.remote_status), publishId: text(row.publish_id),
     reqId: text(row.req_id), dependsOn: Array.isArray(row.depends_on) ? row.depends_on : [],
     deliverables: rows(row.deliverables ?? [])
   })) as unknown as SplitTask[]
   const child = (row: Row) => ({ ...row, reqId: text(row.req_id), taskId: text(row.task_id) })
-  const cases = rows(data.cases).map(child) as TestCase[]
-  const bugs = rows(data.bugs).map(child) as BugRecord[]
+  const cases = rows(data.cases).map(c => ({
+    ...child(c), remoteCaseId: text(c.remote_case_id), remoteCaseVersion: text(c.remote_case_version),
+    remoteTestTaskId: text(c.remote_test_task_id), remoteRunId: text(c.remote_run_id),
+    results: rows(c.results ?? []).map(r => ({ round: Number(r.round), actual: text(r.actual), status: text(r.status),
+      actor: text(r.actor), time: text(r.time) }))
+  })) as unknown as TestCase[]
+  const bugs = rows(data.bugs).map(b => ({ ...child(b), caseId: text(b.case_id) })) as unknown as BugRecord[]
   if ([...tasks, ...cases, ...bugs].some(item => !item.reqId || !text(item.id))) throw new Error('需求关联记录缺少编号。')
   return { tasks, cases, bugs }
 }
-type WriteAction = 'save' | 'transition' | 'split' | 'archive' | 'task' | 'case' | 'bug'
+type WriteAction = 'save' | 'transition' | 'split' | 'archive' | 'task' | 'case' | 'bug' | 'case-import'
 
 export function decodeSnapshot(value: unknown) {
   const data = object(value)

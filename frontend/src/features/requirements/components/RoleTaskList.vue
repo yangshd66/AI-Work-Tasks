@@ -13,7 +13,7 @@ const tab = computed(() => store.filters.tab === 'all' || (personal.value && !st
 const rows = computed(() => store.requirements.filter(r => {
   const f = store.filters
   if (r.archived) return false
-  if (tab.value !== 'all' && r.stage !== props.role) return false
+  if (tab.value !== 'all' && (r.stage !== props.role || r.handoff?.canWork === false)) return false
   if (f.stage && r.stage !== f.stage) return false
   if (f.product && r.productId !== f.product) return false
   const q = f.q?.trim().toLowerCase()

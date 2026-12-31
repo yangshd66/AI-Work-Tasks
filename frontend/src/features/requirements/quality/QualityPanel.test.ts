@@ -20,11 +20,14 @@ const detail = {
 let app: ReturnType<typeof createApp>
 afterEach(() => { app.unmount(); document.body.replaceChildren() })
 const settle = () => new Promise(resolve => setTimeout(resolve, 0))
-function mount(transport: WorkspaceTransport, role: 'dev' | 'qa', id?: string) {
+function mount(transport: WorkspaceTransport, role: 'dev' | 'qa', id?: string, imports: {
+  importCase?: (body: Record<string, unknown>) => Promise<boolean>
+  importedCases?: { remoteCaseId: string; remoteCaseVersion: string }[]
+} = {}) {
   const requirementId = ref(id)
   const root = document.createElement('div')
   document.body.append(root)
-  app = createApp({ render: () => h(QualityPanel, { transport, role, requirementId: requirementId.value }) })
+  app = createApp({ render: () => h(QualityPanel, { transport, role, requirementId: requirementId.value, ...imports }) })
   app.mount(root)
   async function click(text: string) {
     const button = [...root.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith(text))
@@ -58,6 +61,7 @@ it('项目先读目录，点选后读取，区分三类编号和用例版本，�
     ...first, id: '', test_task_id: '31', case_id: '51', version: '3', run_id: '41'
   })
   expect(root.textContent).toContain('提示保存成功')
+  expect(root.textContent).not.toContain('加入回归用例')
   expect(root.textContent).toContain('<b>点保存</b>')
   expect(root.querySelector('b')).toBeNull()
   await change('测试单', '')
@@ -68,6 +72,73 @@ it('项目先读目录，点选后读取，区分三类编号和用例版本，�
   await change('搜索测试与缺陷', '无匹配')
   expect(root.textContent).toContain('未找到匹配')
   expect(transport).toHaveBeenCalledTimes(3)
+})
+
+it('测试人员核对步骤后才能引用，发起一次请求，只发编号和版本，刷新后按版本去重', async () => {
+  let resolve!: (v: boolean) => void
+  const importCase = vi.fn(() => new Promise<boolean>(r => { resolve = r }))
+  const transport = vi.fn<WorkspaceTransport>().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(detail)
+    .mockResolvedValueOnce({ ...detail, run_id: '42' })
+  const { root, click } = mount(transport, 'qa', 'r1', {
+    importCase, importedCases: [{ remoteCaseId: '51', remoteCaseVersion: '2' }]
+  })
+  await click('查看需求')
+  expect(root.textContent).not.toContain('加入回归用例')
+  await click('查看步骤')
+  expect(importCase).not.toHaveBeenCalled()
+  await click('加入回归用例')
+  await click('正在加入')
+  expect(importCase.mock.calls).toEqual([[{ ...first, test_task_id: '31', case_id: '51', version: '3', run_id: '41' }]])
+  resolve(true)
+  await settle()
+  expect(root.textContent).toContain('该版本已加入回归用例')
+  await click('查看步骤')
+  expect(root.textContent).toContain('该版本已加入回归用例')
+  expect(importCase).toHaveBeenCalledTimes(1)
+})
+
+it('重入详情时依据已关联用例版本显示状态', async () => {
+  const transport = vi.fn<WorkspaceTransport>().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(detail)
+  const { root, click } = mount(transport, 'qa', 'r1', {
+    importCase: vi.fn(), importedCases: [{ remoteCaseId: '51', remoteCaseVersion: '3' }]
+  })
+  await click('查看需求')
+  await click('查看步骤')
+  expect(root.textContent).toContain('该版本已加入回归用例')
+  expect([...root.querySelectorAll('button')].some(b => b.textContent?.includes('加入回归用例'))).toBe(false)
+})
+
+it('导入失败保留步骤并可重试，迟到响应不在另一需求中显示成功', async () => {
+  let resolve!: (v: boolean) => void
+  const importCase = vi.fn<() => Promise<boolean>>().mockRejectedValueOnce(Error('敏感信息'))
+    .mockImplementationOnce(() => new Promise<boolean>(r => { resolve = r }))
+  const transport = vi.fn<WorkspaceTransport>().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(detail)
+    .mockResolvedValueOnce(snapshot).mockResolvedValueOnce(detail)
+  const { root, click, requirementId } = mount(transport, 'qa', 'r1', { importCase })
+  await click('查看需求')
+  await click('查看步骤')
+  await click('加入回归用例')
+  expect(root.textContent).toContain('未能加入')
+  expect(root.textContent).not.toContain('敏感信息')
+  expect(root.textContent).toContain('提示保存成功')
+  await click('加入回归用例')
+  requirementId.value = 'r2'
+  await nextTick()
+  await click('查看需求')
+  await click('查看步骤')
+  resolve(true)
+  await settle()
+  expect(root.textContent).not.toContain('该版本已加入')
+  expect(root.textContent).toContain('加入回归用例')
+})
+
+it('研发即使获得回调也只能读取已关联用例', async () => {
+  const transport = vi.fn<WorkspaceTransport>().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(detail)
+  const { root, click } = mount(transport, 'dev', 'r1', { importCase: vi.fn() })
+  await click('查看需求')
+  await click('查看步骤')
+  expect(root.textContent).toContain('提示保存成功')
+  expect(root.textContent).not.toContain('加入回归用例')
 })
 
 it('按明确编号归类，标题相同的 Bug 仍单列未关联，结果按十条展开', async () => {
