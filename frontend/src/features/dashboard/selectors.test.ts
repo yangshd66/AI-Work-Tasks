@@ -80,6 +80,7 @@ describe('buildDashboard', () => {
       { ...active, key: 'zt-94', archived: true }
     ] }
     const view = buildDashboard(input)
+    expect(view.heroTitle).toContain('「我的任务」中有 2 项待推进')
     expect(view.metrics[0]).toMatchObject({ value: '2', link: { page: 'tasks', scope: 'active' } })
     expect(view.weekRows.map(t => t.key)).toEqual(['zt-90', 'local-3'])
     expect(view.todo.map(t => t.key)).toEqual(['77', 'zt-90', 'local-3'])

@@ -143,7 +143,11 @@ export function buildDashboard(input: DashboardInput, now = new Date()): Dashboa
 
   const sync = syncView(input.sync)
   const missingSetup = [...(!input.zentaoReady ? ['禅道连接'] : [])]
-  const heroTitle = rows.length ? `${greeting(now.getHours())}，今天有 ${mine.length} 项任务等你推进` : greeting(now.getHours()) + (personal ? '，暂无进行中的任务' : '，本周还没有任务')
+  // The daily plan above also contains handoffs, Bugs and worklogs. This count is task-only.
+  const taskSummary = personal
+    ? mine.length ? `「我的任务」中有 ${mine.length} 项待推进` : '「我的任务」中暂无进行中的任务'
+    : rows.length ? `今天有 ${mine.length} 项任务等你推进` : '本周还没有任务'
+  const heroTitle = `${greeting(now.getHours())}，${taskSummary}`
   const heroText = missingSetup.length
     ? `还有 ${missingSetup.length} 项核心配置未完成：${missingSetup.join('、')}。完成后可以同步禅道、归集 Git 工时。`
     : activeBugs ? `禅道里有 ${activeBugs} 个 Bug 指派给你，${sync.updatedAt ? '数据已是最新' : '登录后会在后台自动同步'}。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'

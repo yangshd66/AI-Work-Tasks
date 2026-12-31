@@ -178,3 +178,82 @@ it('only sends visible IDs on request and ignores expired AI suggestions', async
   expect(root.textContent).toContain('未能获取 AI 建议')
   expect(root.textContent).not.toContain('无效建议')
 })
+
+describe('8.12 今日安排', () => {
+  const handoff: InboxItem = { ...work, id:'receipt', kind:'confirm', assistant:false, reason:'待接手', action:'查看交接' }
+  const bug: InboxItem = { ...work, id:'bug', key:'111', title:'列表缺失', target:'bug', reason:'禅道 Bug', assistant:false }
+  const hours: InboxItem = { ...work, id:'hours', key:'zt-1', time:'2026-12-27', title:'本周工时', target:'hours',
+    kind:'confirm', reason:'工时待提交', assistant:false }
+  const daily = { ...inbox, role:'dev', items:[work, hours, handoff, bug, ...reminders], plan:[
+    { id:handoff.id, flags:['handoff','urgent'], due:work.due, why:'已逾期 1 天' },
+    { id:bug.id, flags:['urgent','today'], due:inbox.today, why:'需处理质量问题 · 今天到期' },
+    { id:hours.id, flags:[], due:'', why:'待本人确认' }
+  ] }
+
+  it('只使用当前快照内的行动入口，拒绝未知角色、重复项、消息和错误标记', () => {
+    const entry = daily.plan[0]!
+    for (const plan of [[entry, entry], [{ ...entry, id:'m1' }], [{ ...entry, id:'bogus' }],
+      [{ ...entry, flags:['all'] }], [{ ...entry, flags:['wrong'] }], [{ ...entry, due:4 }], [null]]) {
+      expect(() => decodeInbox({ ...daily, plan })).toThrow('不完整')
+    }
+    expect(() => decodeInbox({ ...daily, role:'admin' })).toThrow('不完整')
+    const data = decodeInbox({ ...daily, plan:[{ ...entry, item:work }] })
+    expect(data.plan?.rows[0]?.item).toBe(handoff)
+  })
+
+  it('首屏按计划排序，一个需求只显示一次，筛选和查看交接不写入已读或接手', async () => {
+    const { root, click, open, transport, view } = setup(daily)
+    const visible = () => [...root.querySelectorAll('.wi-row')].map(b => b.textContent)
+    await settle()
+    expect(visible()).toEqual([expect.stringContaining('待接手'), expect.stringContaining('列表缺失'),
+      expect.stringContaining('工时日 2026-12-27')])
+    expect(root.querySelector('.wi-first')?.textContent).toContain('已逾期 1 天')
+    await click('待我接手')
+    expect(visible()).toHaveLength(1)
+    await click('待接手')
+    expect(open).toHaveBeenLastCalledWith(handoff)
+    await click('今天到期')
+    await click('禅道 Bug')
+    expect(open).toHaveBeenLastCalledWith(bug)
+    await click('等待协作')
+    expect(root.textContent).toContain('当前分类没有待办')
+    await click('全部')
+    await click('工时待提交')
+    expect(open).toHaveBeenLastCalledWith(hours)
+    expect(transport).toHaveBeenCalledTimes(1)
+    await click('待我接手')
+    transport.mockResolvedValueOnce({ ...daily, token:'another', items:[bug], plan:[daily.plan[1]] })
+    await view.refresh()
+    await nextTick()
+    expect(visible()).toEqual([expect.stringContaining('列表缺失')])
+    expect(root.textContent).not.toContain('权限列表')
+  })
+
+  it('仅在点击后给当前筛选排序，切换筛选后不应用旧结果，保留无计划的旧版工作台', async () => {
+    const { transport, click, root, view, open } = setup(daily)
+    await settle()
+    await click('优先处理')
+    const late = delay()
+    transport.mockReturnValueOnce(late.promise)
+    await click('AI 帮我排优先级')
+    expect(transport).toHaveBeenLastCalledWith('requirements-inbox-advice', {
+      token:'actor1', ids:['receipt','bug'], plan_filter:'urgent'
+    })
+    await click('待我接手')
+    late.send({ id:'receipt', reason:'过期建议' })
+    await settle()
+    expect(root.textContent).not.toContain('过期建议')
+    expect(open).not.toHaveBeenCalled()
+    await click('全部')
+    transport.mockResolvedValueOnce({ id:'receipt', reason:'核对本人分工' })
+    await click('AI 帮我排优先级')
+    await click('先处理')
+    expect(open).toHaveBeenLastCalledWith(handoff)
+    transport.mockResolvedValueOnce(inbox)
+    await view.refresh()
+    await nextTick()
+    expect(root.querySelector('.wi-plan-filters')).toBeNull()
+    expect(root.textContent).toContain('今日待办')
+    expect(root.textContent).not.toContain('核对本人分工')
+  })
+})

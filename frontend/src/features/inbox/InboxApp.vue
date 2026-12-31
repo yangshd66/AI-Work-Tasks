@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import Pagination from '../../shared/components/Pagination.vue'
+import { ROLE_META } from '../roles'
 import InboxAdvice from './InboxAdvice.vue'
-import { markRead, readInbox, type Inbox, type InboxItem, type InboxKind, type InboxRuntime } from './api'
+import { markRead, planFilters, planRows, readInbox, type Inbox, type InboxItem, type InboxKind, type InboxRuntime, type PlanFilter } from './api'
 
 const props = defineProps<{ runtime: InboxRuntime }>()
 const categories: { kind: InboxKind; label: string; empty: string }[] = [
@@ -14,19 +15,29 @@ const categories: { kind: InboxKind; label: string; empty: string }[] = [
 ]
 const snapshot = shallowRef<Inbox>()
 const category = ref<InboxKind>('todo')
+const filter = ref<PlanFilter>('all')
+const plan = computed(() => snapshot.value?.plan)
+const planning = computed(() => category.value === 'todo' && !!plan.value)
+const selected = computed(() => new Map((planning.value && plan.value ? planRows(plan.value, filter.value) : [])
+  .map(p => [p.item.id, p])))
 const onlyUnread = ref(false), limit = ref(4)
 const loading = ref(false), action = ref(''), error = ref('')
 const busy = computed(() => loading.value || !!action.value)
 const groups = computed(() => {
   const out: Record<InboxKind, InboxItem[]> = { todo:[], confirm:[], message:[], risk:[], resume:[] }
   for (const item of snapshot.value?.items ?? []) out[item.kind].push(item)
+  if (plan.value) out.todo = plan.value.rows.map(r => r.item)
   return out
 })
 const messages = computed(() => category.value === 'message')
 const unread = computed(() => groups.value.message.filter(i => i.unread))
-const rows = computed(() => messages.value && onlyUnread.value ? unread.value : groups.value[category.value])
-const empty = computed(() => messages.value && onlyUnread.value ? '没有未读消息。'
-  : categories.find(c => c.kind === category.value)?.empty)
+const rows = computed(() => planning.value ? Array.from(selected.value.values(), p => p.item)
+  : messages.value && onlyUnread.value ? unread.value : groups.value[category.value])
+const empty = computed(() => {
+  if (planning.value && filter.value !== 'all') return '当前分类没有待办。'
+  if (messages.value && onlyUnread.value) return '没有未读消息。'
+  return categories.find(c => c.kind === category.value)?.empty
+})
 const details = ref(false)
 const sourceWarning = computed(() => snapshot.value?.health.some(s => s.status !== 'ok'))
 const offline = computed(() => snapshot.value?.team_enabled && !snapshot.value.online)
@@ -36,12 +47,19 @@ function select(kind: InboxKind) {
   manual = true
   category.value = kind
   onlyUnread.value = false
+  filter.value = 'all'
+  limit.value = 4
+}
+function setFilter(key: PlanFilter) {
+  manual = true
+  filter.value = key
   limit.value = 4
 }
 function showMessages() { select('message') }
 function apply(data: Inbox) {
-  if (snapshot.value && data.token !== snapshot.value.token) {
+  if (snapshot.value && (data.token !== snapshot.value.token || data.plan?.role !== plan.value?.role)) {
     onlyUnread.value = manual = details.value = false
+    filter.value = 'all'
     limit.value = 4
   }
   snapshot.value = data
@@ -54,6 +72,8 @@ function dateTime(raw: string) {
 function dateLabel(item: InboxItem) {
   if (item.target === 'hours' && item.time) return '工时日 ' + dateTime(item.time)
   if (item.kind === 'message' || item.kind === 'resume') return dateTime(item.time)
+  const entry = selected.value.get(item.id)
+  if (entry) return entry.due
   if (!item.due) return ''
   if (item.due === snapshot.value?.today) return '今天到期'
   return item.due < (snapshot.value?.today ?? '') ? item.due + ' 已逾期' : item.due + ' 到期'
@@ -120,7 +140,7 @@ defineExpose({ refresh, showMessages })
         <div class="wi-tabs" role="group" aria-label="工作分类">
           <button v-for="c in categories" :key="c.kind" type="button" :aria-pressed="c.kind === category"
             @click="select(c.kind)">
-            {{ c.label }}
+            {{ c.kind === 'todo' && plan ? '今日安排' : c.label }}
             <b v-if="c.kind === 'message' && unread.length" class="wi-badge" :aria-label="unread.length + ' 条未读消息'">{{ unread.length }}</b>
             <span v-else-if="c.kind !== 'message' && groups[c.kind].length">{{ groups[c.kind].length }}</span>
           </button>
@@ -132,8 +152,6 @@ defineExpose({ refresh, showMessages })
           <button type="button" class="link" :disabled="busy" @click="perform('sync')">{{ action === 'sync' ? '正在同步…' : '同步工作' }}</button>
         </div>
       </div>
-      <InboxAdvice v-if="snapshot && !error" :snapshot="snapshot" :transport="runtime.transport" :disabled="busy"
-        @open="perform($event.target === 'sync' ? 'sync' : 'open', $event)" />
       <div v-if="details && snapshot?.health.length" class="wi-sources">
         <div v-for="item in snapshot.health" :key="item.source">
           <strong>{{ item.source }}</strong>
@@ -154,20 +172,34 @@ defineExpose({ refresh, showMessages })
         </details>
       </div>
       <template v-if="snapshot">
+        <div v-if="planning && plan" class="wi-plan-filters" role="group" aria-label="今日安排筛选">
+          <strong>{{ ROLE_META[plan.role].name }} · {{ snapshot.today.slice(5) }}</strong>
+          <button v-for="[key, label] in planFilters" :key="key" type="button"
+            :aria-pressed="filter === key" @click="setFilter(key)">
+            {{ label }} <span>{{ planRows(plan, key).length }}</span>
+          </button>
+        </div>
+        <InboxAdvice v-if="!error && (!plan || planning)" :snapshot="snapshot" :transport="runtime.transport"
+          :filter="filter" :disabled="busy" @open="perform('open', $event)" />
         <div v-if="messages && groups.message.length" class="wi-controls wi-messages">
           <button type="button" aria-label="仅看未读" :aria-pressed="onlyUnread" @click="onlyUnread = !onlyUnread; limit = 4">仅看未读</button>
           <span>{{ unread.length }} 条未读</span>
           <button type="button" class="link" :disabled="busy || !unread.length" @click="perform('read')">全部标为已读</button>
         </div>
-        <div v-for="item in rows.slice(0,limit)" :key="item.id" class="wi-row">
+        <div v-for="(item,index) in rows.slice(0,limit)" :key="item.id" class="wi-row"
+          :class="{ 'wi-first': planning && !index }">
           <button type="button" class="wi-open" :disabled="busy" @click="perform(item.target === 'sync' ? 'sync' : 'open', item)">
             <span class="wi-title">
               <b v-if="messages && item.unread" class="wi-dot" aria-label="未读"></b>
-              <span v-if="item.reason" class="wi-reason" :class="{urgent:!messages && item.priority === 0}">{{ item.reason }}</span>
+              <span v-if="item.reason" class="wi-reason"
+                :class="{urgent: planning ? selected.get(item.id)?.flags.includes('urgent') : !messages && item.priority === 0}">{{ item.reason }}</span>
               <strong :title="item.title">{{ item.title }}</strong>
             </span>
             <span v-if="item.detail" class="wi-detail">{{ item.detail }}</span>
-            <small v-if="dateLabel(item)" class="wi-date">{{ dateLabel(item) }}</small>
+            <small v-if="planning || dateLabel(item)" class="wi-date">
+              <b v-if="planning">{{ selected.get(item.id)?.why }}</b>
+              {{ dateLabel(item) }}
+            </small>
             <span class="wi-action">{{ item.action }} <span aria-hidden="true">›</span></span>
           </button>
           <button v-if="messages && item.unread" type="button" class="link wi-read" :disabled="busy"

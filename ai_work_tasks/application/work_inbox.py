@@ -2,7 +2,7 @@
 from contextlib import nullcontext
 
 from ai_work_tasks.application import developer_scope
-from ai_work_tasks.domain import work_inbox as inbox
+from ai_work_tasks.domain import personal_plan, work_inbox as inbox
 from ai_work_tasks.domain.work_index import positive_id
 from ai_work_tasks.integrations import workspace_chat
 from ai_work_tasks.runtime import disk_lock
@@ -82,6 +82,7 @@ def action(service, name, body):
         health = dict(state.get('source_health') or {})
         personal = _personal(service, local, health)
         items = inbox.build(snapshot, service.role, service.actor, token, personal, health)
+        plan = personal_plan.build(items, snapshot['today'])
         read = state.get('inbox_read', {}).get(token, [])
         if write:
             visible = {item['id'] for item in items if item['kind'] == 'message'}
@@ -104,5 +105,6 @@ def action(service, name, body):
         warnings = list(sync['warnings'])
         if health.get('bugs', {}).get('status') == 'error':
             warnings.append('指派 Bug 读取失败，已保留之前的记录。')
-        return dict(items=items, online=sync['online'], team_enabled=sync['enabled'], synced_at=sync['synced_at'],
+        return dict(items=items, plan=plan, role=service.role,
+                    online=sync['online'], team_enabled=sync['enabled'], synced_at=sync['synced_at'],
                     warnings=warnings, today=snapshot['today'], token=token, source_health=health)

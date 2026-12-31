@@ -52,3 +52,15 @@
 .work-inbox .wi-advice { display:flex; align-items:center; gap:4px 12px; flex-wrap:wrap; padding:4px 16px; border-top:1px solid var(--line); color:var(--muted); font-size:var(--fs-caption) }
 .work-inbox .wi-advice button.link { white-space:normal; text-align:left; overflow-wrap:anywhere; max-width:100% }
 .work-inbox .wi-advice span { overflow-wrap:anywhere }
+
+.work-inbox .wi-plan-filters { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; padding:7px 16px; border-top:1px solid var(--line); font-size:var(--fs-sub) }
+.work-inbox .wi-plan-filters strong { font-size:var(--fs-sub); padding:0 6px }
+.work-inbox .wi-plan-filters button { font-size:var(--fs-sub); min-height:28px; background:transparent; padding:4px 9px; border-color:transparent; color:var(--muted) }
+.work-inbox .wi-plan-filters button:hover { color:var(--text); background:var(--hover) }
+.work-inbox .wi-plan-filters button[aria-pressed=true] { color:var(--accent); background:var(--accent-bg); font-weight:600 }
+.work-inbox .wi-first { box-shadow:inset 3px 0 var(--accent) }
+.work-inbox .wi-date b { display:block; color:var(--text); font-weight:500 }
+@media(max-width:740px) {
+  .work-inbox .wi-plan-filters { padding:6px 10px; gap:4px }
+  .work-inbox .wi-date b { display:inline; margin-right:6px }
+}
