@@ -58,7 +58,7 @@ async function remove() {
       <button v-if="session" type="button" class="mini" :aria-label="session.pinned ? '取消置顶' : '置顶'" :title="session.pinned ? '取消置顶' : '置顶'" :class="{ on: session.pinned }" @click="store.togglePin(session.id)"><BaseIcon :path="icons.pin || ''" /></button>
       <button v-if="session" type="button" class="mini" aria-label="重命名会话" title="重命名" @click="startRename"><BaseIcon :path="icons.edit || ''" /></button>
       <button v-if="session" type="button" class="mini" aria-label="删除会话" title="删除" @click="remove"><BaseIcon :path="icons.trash || ''" /></button>
-      <button type="button" class="quiet" @click="store.runtime?.openSettings('agents')" title="外部智能体设置"><BaseIcon :path="icons.settings || ''" />设置</button>
+      <button type="button" class="mini" aria-label="外部智能体设置" title="外部智能体设置" @click="store.runtime?.openSettings('agents')"><BaseIcon :path="icons.settings || ''" /></button>
     </div>
   </header>
 </template>

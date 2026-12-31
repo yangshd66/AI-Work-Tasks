@@ -2706,6 +2706,58 @@ sys.exit(1)
             self.assertEqual(self.ws.store.read(), before)
             self.assertFalse(self.ws.state(summary=True).get('sync'))
 
+    # ---- 8.0 「开发」抽屉：多智能体绑定（任务 11） ----
+    def test_dev_bind_lists_only_enabled_agents_and_binds_any_of_them(self):
+        task = self.create()
+        state = self.call('dev-bind-state', task)
+        # local.json enables codex + cursor; claude / dsh / codebuddy / workbuddy stay hidden.
+        self.assertEqual(sorted(a['id'] for a in state['agents']), ['codex', 'cursor'])
+        self.assertFalse(state['thread'])
+        # Binding a non-Codex agent stores the agent on the link so the drawer can launch it later.
+        bound = self.call('dev-bind', task, agent='cursor', thread='sess-123')
+        self.assertEqual(bound['thread']['agent'], 'cursor')
+        self.assertEqual(bound['thread']['id'], 'sess-123')
+        self.assertEqual(bound['agent'], 'cursor')
+        # The daily page's file is the single source of truth: both pages read the same binding.
+        from ai_work_tasks.application import agent_bind
+        self.assertEqual(agent_bind.read(self.root)[task['id']]['thread']['agent'], 'cursor')
+        # Re-binding another agent replaces the link instead of refusing (no stale duplicate).
+        uuid = '3f2a9c1e-7b4d-4e8a-9c0d-5a6b7c8d9e0f'
+        rebound = self.call('dev-bind', task, agent='codex', thread=uuid)
+        self.assertEqual(rebound['thread']['id'], uuid)
+        self.assertEqual(rebound['agent'], 'codex')
+        # Unbinding requires the id the page saw; a stale id is rejected.
+        with self.assertRaises(FileExistsError):
+            self.call('dev-unbind-chat', task, expected='sess-123')
+        cleared = self.call('dev-unbind-chat', task, expected=uuid)
+        self.assertIsNone(cleared['thread'])
+
+    def test_dev_bind_rejects_unknown_agent_or_empty_id(self):
+        task = self.create()
+        with self.assertRaises(ValueError):
+            self.call('dev-bind', task, agent='grok', thread='x')
+        with self.assertRaises(ValueError):
+            self.call('dev-bind', task, agent='cursor', thread='   ')
+
+    def test_dev_launch_routes_codex_to_url_and_others_to_session_page(self):
+        task = self.create()
+        # Codex: ids are UUIDs; the deep link opener is invoked with a codex:// URL.
+        uuid = '3f2a9c1e-7b4d-4e8a-9c0d-5a6b7c8d9e0f'
+        self.call('dev-bind', task, agent='codex', thread='codex://threads/' + uuid)
+        with self.assertRaises(ValueError):
+            self.call('dev-bind', task, agent='codex', thread='not-a-uuid')
+        with patch('ai_work_tasks.tasks.work_task_development.open_codex') as opener:
+            self.assertEqual(self.call('dev-launch', task)['mode'], 'url')
+            self.assertEqual(opener.call_args.args[0], 'codex://threads/' + uuid)
+        # Cursor: no URL scheme exists, so the drawer opens the in-app session page instead.
+        self.call('dev-bind', task, agent='cursor', thread='sess-9')
+        routed = self.call('dev-launch', task)
+        self.assertEqual((routed['mode'], routed['agent'], routed['thread']), ('session', 'cursor', 'sess-9'))
+        # Nothing bound yet → clear error rather than a silent no-op.
+        self.call('dev-unbind-chat', task, expected='sess-9')
+        with self.assertRaises(ValueError):
+            self.call('dev-launch', task)
+
 
 if __name__ == '__main__':
     unittest.main()

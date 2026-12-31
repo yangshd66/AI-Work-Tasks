@@ -2200,9 +2200,138 @@ function finishFromTask() {
   if (dirty && !leave()) return;
   location.href = '/daily/tasks?from=workspace&finish=' + encodeURIComponent(task.id);
 }
+/* 8.0 「开发」：浮在当前页面上的抽屉（不再跳到工时页）。支持多个智能体，绑定后不自动关闭。 */
+const devDrawer = {
+  key: '', busy: false, state: null,
+};
+function devDrawerNode(id) { return document.getElementById(id); }
+function devDrawerWarn(text) {
+  const node = devDrawerNode('dev-drawer-warning');
+  node.textContent = text || '';
+  node.hidden = !text;
+}
+function devDrawerNote(text) {
+  const node = devDrawerNode('dev-drawer-note');
+  node.textContent = text || '';
+}
+function renderDevDrawer() {
+  const st = devDrawer.state || {};
+  const agents = st.agents || [];
+  const select = devDrawerNode('dev-agent');
+  const previous = select.value;
+  select.replaceChildren(...agents.map(a => {
+    const opt = document.createElement('option');
+    opt.value = a.id;
+    opt.textContent = a.name;
+    return opt;
+  }));
+  if (!agents.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '尚未启用任何智能体';
+    select.replaceChildren(opt);
+  }
+  if (agents.some(a => a.id === previous)) select.value = previous;
+  else if (st.agent && agents.some(a => a.id === st.agent)) select.value = st.agent;
+  else if (agents.length) select.value = agents[0].id;
+  const bound = Boolean(st.thread);
+  const agentId = st.agent || select.value;
+  devDrawerNode('dev-unbound').hidden = bound;
+  devDrawerNode('dev-bound').hidden = !bound;
+  devDrawerNode('dev-bind').hidden = bound;
+  devDrawerNode('dev-new').hidden = bound;
+  devDrawerNode('dev-launch').hidden = !bound;
+  devDrawerNode('dev-unbind').hidden = !bound;
+  const meta = devDrawerNode('dev-bound-meta');
+  if (bound) {
+    const name = (agents.find(a => a.id === agentId) || {}).name || agentId || 'Codex';
+    devDrawerNode('dev-bound-title').textContent = (st.thread.title || '已绑定聊天') + ' · ' + name;
+    meta.textContent = `ID ${st.thread.id}` + (st.workspace ? ` · ${st.workspace}` : '');
+  } else meta.textContent = '';
+  const hint = devDrawerNode('dev-agent-hint');
+  hint.textContent = agentId === 'codex'
+    ? 'Codex 聊天 ID 是本地 thread UUID，可粘贴 codex://threads/… 链接。'
+    : '填写该智能体里已有会话的 ID；留空则直接新建。';
+  if (!devDrawerNode('dev-workspace').value && st.workspace) devDrawerNode('dev-workspace').value = st.workspace;
+}
+async function openDevDrawer() {
+  if (!task?.key) return;
+  devDrawer.key = task.key;
+  devDrawerNode('dev-drawer-subtitle').textContent = `#${task.id} · ${task.name}`;
+  devDrawerNode('dev-thread').value = '';
+  devDrawerNode('dev-workspace').value = task.local_path || '';
+  devDrawerWarn('');
+  devDrawerNote('');
+  devDrawer.state = null;
+  renderDevDrawer();
+  const dlg = devDrawerNode('dev-drawer');
+  if (!dlg.open) dlg.showModal();
+  try {
+    devDrawer.state = await post('dev-bind-state', {key: devDrawer.key});
+    renderDevDrawer();
+  } catch (error) { devDrawerWarn(error.message); }
+}
+function closeDevDrawer() {
+  const dlg = devDrawerNode('dev-drawer');
+  if (dlg?.open) dlg.close();
+  devDrawerWarn('');
+  devDrawerNote('');
+}
+async function devDrawerPost(action, body, note) {
+  if (devDrawer.busy) return null;
+  devDrawer.busy = true;
+  devDrawerWarn('');
+  devDrawerNote('正在处理…');
+  try {
+    const result = await post(action, {key: devDrawer.key, ...body});
+    devDrawer.state = result;
+    renderDevDrawer();
+    devDrawerNote(note || '');
+    return result;
+  } catch (error) {
+    devDrawerWarn(error.message);
+    devDrawerNote('');
+    return null;
+  } finally { devDrawer.busy = false; }
+}
+async function devDrawerBind() {
+  const agent = devDrawerNode('dev-agent').value;
+  const thread = devDrawerNode('dev-thread').value.trim();
+  const workspace = devDrawerNode('dev-workspace').value.trim();
+  if (!agent) return devDrawerWarn('请先在「设置」里启用一个智能体。');
+  if (!thread) return devDrawerWarn('请填写聊天 / 会话 ID，或点击「新建聊天」。');
+  // 绑定成功后抽屉保持打开（用户要求），只刷新已绑定区。
+  await devDrawerPost('dev-bind', {agent, thread, workspace}, '已绑定。可以关闭，或继续开发。');
+}
+async function devDrawerNew() {
+  const agent = devDrawerNode('dev-agent').value;
+  const workspace = devDrawerNode('dev-workspace').value.trim();
+  if (!agent) return devDrawerWarn('请先在「设置」里启用一个智能体。');
+  const result = await devDrawerPost('dev-new-chat', {agent, workspace});
+  if (!result) return;
+  if (result.mode === 'session') {
+    if (!leave()) return;
+    const found = (state.tasks || []).find(t => t.key === devDrawer.key);
+    closeDevDrawer();
+    await navigate('sessions', `task:${encodeURIComponent(devDrawer.key)}:${encodeURIComponent(found?.name || devDrawer.key)}?agent=${encodeURIComponent(agent)}`);
+  } else devDrawerNote('已打开 Codex 新聊天。发出首条消息后可回来刷新绑定。');
+}
+async function devDrawerLaunch() {
+  const result = await devDrawerPost('dev-launch', {});
+  if (!result) return;
+  if (result.mode === 'session') {
+    if (!leave()) return;
+    closeDevDrawer();
+    await navigate('sessions', `task:${encodeURIComponent(devDrawer.key)}:${encodeURIComponent(task?.name || devDrawer.key)}?agent=${encodeURIComponent(result.agent)}&thread=${encodeURIComponent(result.thread)}`);
+  } else devDrawerNote('已打开 Codex 聊天。');
+}
+async function devDrawerUnbind() {
+  const id = devDrawer.state?.thread?.id || '';
+  await devDrawerPost('dev-unbind-chat', {expected: id}, '已解除绑定。');
+}
 function developFromTask() {
   if (dirty && !leave()) return;
-  location.href = '/daily/tasks?from=workspace&develop=' + encodeURIComponent(task.id);
+  openDevDrawer();
 }
 function taskFormHTML(t) {
   const bugfix = (t.labels || []).includes('bug');
@@ -4164,6 +4293,11 @@ async function taskAction(action,id,b) {
       break;
     case 'finish': await finishFromTask(b); break;
     case 'develop': await developFromTask(b); break;
+    case 'dev-drawer-close': closeDevDrawer(); break;
+    case 'dev-drawer-bind': await devDrawerBind(); break;
+    case 'dev-drawer-new': await devDrawerNew(); break;
+    case 'dev-drawer-launch': await devDrawerLaunch(); break;
+    case 'dev-drawer-unbind': await devDrawerUnbind(); break;
     case 'goto-project':
       if (leave()) { await navigate('profiles'); showProject(id); }
       break;
@@ -5115,6 +5249,16 @@ if (taskDrawer) {
     e.preventDefault();
     closeTaskDrawer();
   });
+}
+// 「开发」抽屉：ESC / 点遮罩关闭；切换智能体只更新提示，不发请求。
+const devDrawerEl = $('#dev-drawer');
+if (devDrawerEl) {
+  devDrawerEl.addEventListener('cancel', e => { e.preventDefault(); closeDevDrawer(); });
+  devDrawerEl.addEventListener('click', e => {
+    // A click on the <dialog> element itself (not a child) means the backdrop was hit.
+    if (e.target === devDrawerEl) closeDevDrawer();
+  });
+  $('#dev-agent')?.addEventListener('change', renderDevDrawer);
 }
 modal.addEventListener('cancel',e=>{
   e.preventDefault();

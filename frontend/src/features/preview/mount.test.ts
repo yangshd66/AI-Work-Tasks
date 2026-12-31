@@ -38,11 +38,12 @@ describe('role preview · layout', () => {
     await nextTick()
     const who = el.querySelector<HTMLButtonElement>('button.who')!
     expect(who.title).toContain('当前角色：研发')
-    expect(text(who)).toContain('角色已锁定')
+    expect(text(who)).toContain('点击预览')
     who.click(); await nextTick()
     const items = [...el.querySelectorAll('.role-menu button[role=menuitem]')]
-    expect(items.map(b => b.querySelector('strong')?.textContent)).toEqual(['产品经理', 'UI 设计', '研发', '测试'])
-    expect(items[2]?.textContent).toContain('当前绑定')
+    // Role names come from the strong; the「当前绑定」pill now sits inside that strong, so strip it.
+    expect(items.map(b => b.querySelector('strong')?.textContent?.replace('当前绑定', ''))).toEqual(['产品经理', 'UI 设计', '研发', '测试'])
+    expect(items[2]?.querySelector('strong em')?.textContent).toBe('当前绑定')
     expect(text(el)).not.toContain('退出预览')
   })
   it('entering a preview swaps the menu, shows the strip, and leaving restores the real nav', async () => {

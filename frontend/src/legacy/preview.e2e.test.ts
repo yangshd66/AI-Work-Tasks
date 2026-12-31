@@ -85,7 +85,9 @@ describe('8.0 role preview · end-to-end with the real bundle', () => {
     // The bound role is 研发; the bottom-left chip says so.
     const who = $(doc, 'button.who')!
     expect(who.textContent).toContain('研发')
-    expect(who.textContent).toContain('角色已锁定')
+    expect(who.textContent).toContain('点击预览')
+    // The full "locked" explanation lives in the tooltip so the rail chip stays one line.
+    expect(who.title).toContain('已在本机锁定')
     expect(byText(doc, 'aside nav .nav span', '我的任务')).toBeTruthy()
     // Leave the dashboard for 我的任务 first, so "exit restores the original page" has something to restore.
     click(byText(doc, 'aside nav .nav span', '我的任务')); await settle(120)

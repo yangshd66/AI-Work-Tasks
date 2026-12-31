@@ -110,6 +110,16 @@ menuItem('account-delete', '删除', 'trash', 'danger', data(a.id))
 3. 升级后在浅色 / 深色 × 五套配色下各看一眼账号页和任意一个带日期的表单。
 4. 把新版本号更新到本文件和 `README.md`。
 
+## Vue 层要不要再引一套 Vue 组件库（2026-12 复评）
+
+**结论：不引入，继续用 Shoelace + flatpickr。** `frontend/` 的 Vue 3 模块与旧壳层共用同一个 `#content`，同一套设计令牌。再引 Element Plus / Naive UI / Ant Design Vue 会：
+
+- 与 Shoelace 功能重叠（按钮 / 输入 / 弹窗 / 下拉各两套），包体多出 1–3 MB，与「桌面版离线、CSP `default-src 'self'`」约束相悖；
+- 两套主题变量都要桥接到 `workspace.css` 的令牌，`components.css` 翻倍；
+- Vue 组件库的日期选择器（如 `el-date-picker`）比 flatpickr 重，且没有额外收益。
+
+Vue 模块需要基础控件时，**继续用原生 `<input>` / `<select>`**（日期自动升级为 flatpickr），或直接在模板里写 `<sl-*>`（Web Components 在 Vue 里可原生使用）。只有当某个交互在 Shoelace 里确实没有（例如虚拟滚动表格）时，才单独评估按需引入，并记录在本文件。
+
 ## 约定
 
 - **不要**在 `workspace.html` 里引入任何外部 CDN；旧页面直接加载的第三方资源放 `web/vendor/`。

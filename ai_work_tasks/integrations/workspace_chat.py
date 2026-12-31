@@ -410,6 +410,12 @@ STATIC_MODELS = {
                   ('glm-5.3', 'GLM-5.3'), ('kimi-k3', 'Kimi K3'), ('hy3', 'HY3')],
     'claude': [('', 'Auto'), ('sonnet', 'Claude Sonnet'), ('opus', 'Claude Opus'), ('haiku', 'Claude Haiku')],
     'dsh': [('', 'Auto')],
+    # Cursor's ``--list-models`` can be slow or print nothing (offline, older CLI). The list below is
+    # the public catalog so the model picker never ends up empty and Grok stays selectable.
+    'cursor': [('', 'Auto'), ('grok-4.1-fast', 'Grok 4.1 Fast'), ('grok-4', 'Grok 4'), ('grok-3', 'Grok 3'),
+               ('grok-code-fast-1', 'Grok Code Fast 1'), ('claude-sonnet-4.5', 'Claude Sonnet 4.5'),
+               ('claude-sonnet-4', 'Claude Sonnet 4'), ('claude-opus-4.1', 'Claude Opus 4.1'),
+               ('gpt-5-codex', 'GPT-5 Codex'), ('gpt-5', 'GPT-5'), ('gemini-3-pro', 'Gemini 3 Pro')],
 }
 
 
@@ -445,8 +451,15 @@ def _cursor_models(exe):
         note = '当前默认' if ('current' in name or 'default' in name) else ''
         clean = re.sub(r'\s*\((?:current|default)[^)]*\)', '', name).strip()
         rows.append(dict(id=ident, name=clean or ident, note=note))
+    # Keep ``auto`` first; then sort by name. The cap used to be 80, which silently dropped every
+    # Grok variant once Cursor's catalogue grew past 80 Claude entries (Grok sorted after them).
+    # Keep the head of the alphabetical list but always reserve room for Cursor's own Grok models.
     rows.sort(key=lambda r: (0 if r['id'] == 'auto' else 1, r['name'].lower()))
-    rows = rows[:80]
+    cap = 200
+    if len(rows) > cap:
+        grok = [r for r in rows if 'grok' in r['id'].lower() or 'grok' in r['name'].lower()]
+        keep = [r for r in rows if r not in grok][:max(cap - len(grok), 0)]
+        rows = sorted(grok + keep, key=lambda r: (0 if r['id'] == 'auto' else 1, r['name'].lower()))
     _MODELS_CACHE['cursor'] = (time.time(), rows)
     return rows
 
@@ -508,6 +521,10 @@ def provider_rows(root):
             models = _codex_models()
         elif ident == 'cursor':
             models = _cursor_models(exe) if exe else []
+            # ``--list-models`` printed nothing (or no binary path): fall back to the static catalog so
+            # Grok and the other Cursor models remain pickable instead of an empty dropdown.
+            if not models:
+                models = [dict(id=x, name=y, note='') for x, y in STATIC_MODELS['cursor']]
         elif ident == 'claude':
             models = _claude_models() or [dict(id=x, name=y, note='') for x, y in STATIC_MODELS['claude'][1:]]
         else:

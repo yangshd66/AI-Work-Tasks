@@ -35,6 +35,13 @@ const error = computed(() => (live.value ? props.pending?.error || '' : props.me
 const phase = computed(() => (live.value ? props.pending?.phase || '' : ''))
 const phaseHint = computed(() => (live.value ? props.pending?.phase_hint || '' : ''))
 const stopped = computed(() => (live.value ? props.pending?.state === 'interrupted' : props.message.stopped))
+/* What the agent is doing while no text has arrived yet: the latest running step, else the phase. */
+const workingText = computed(() => {
+  const running = [...steps.value].reverse().find(s => s.status === 'running')
+  if (running?.title) return running.title
+  if (phase.value === 'thinking') return '思考中…'
+  return `等待 ${agentName.value} 回复…`
+})
 const time = computed(() => (props.message.time || '').slice(11, 16))
 const imageUrl = (file: string) => `/api/workspace/chat-image?${new URLSearchParams({ sid: props.sessionId, name: file })}`
 
@@ -59,7 +66,9 @@ async function copy() {
     <small v-if="time" class="chat-stamp">{{ time }}</small>
   </div>
   <div v-else class="chat-msg agent" :class="{ pending: live, error: !!error }" :data-id="message.id">
-    <span class="chat-avatar"><AgentLogo :agent="agentId" :icons="icons" tint /></span>
+    <!-- While the agent works, a light sweeps around its own logo (after Antumi) instead of three
+         anonymous dots: you always see *which* agent is busy. -->
+    <span class="chat-avatar" :class="{ working: live }"><AgentLogo :agent="agentId" :icons="icons" tint /></span>
     <div class="chat-msg-main">
       <div class="chat-msg-head">
         <strong>{{ agentName }}</strong>
@@ -75,15 +84,17 @@ async function copy() {
       <div class="chat-bubble agent">
         <MarkdownBody v-if="text" :source="text" :copy-icon="icons.copy || ''" :check-icon="icons.check || ''" />
         <span v-else-if="live && phase === 'starting'" class="chat-phase">
-          <span class="chat-typing"><i></i><i></i><i></i></span>
           <span class="chat-phase-text">正在启动 {{ agentName }}…<small v-if="phaseHint">{{ phaseHint }}</small></span>
         </span>
-        <span v-else-if="live" class="chat-typing" aria-label="等待回复"><i></i><i></i><i></i></span>
+        <!-- No text yet but the agent is already running a step: say what it is doing. -->
+        <span v-else-if="live" class="chat-phase" aria-label="等待回复">
+          <span class="chat-phase-text">{{ workingText }}<small v-if="phaseHint">{{ phaseHint }}</small></span>
+        </span>
         <p v-else-if="!error" class="chat-msg-note">（没有返回文本）</p>
         <span v-if="live && text" class="chat-caret" aria-hidden="true"></span>
         <p v-if="error" class="chat-msg-error">{{ error }}</p>
       </div>
-      <ChatToolSteps v-if="showSteps" :steps="steps" :chevron="icons.chevron || ''" :folder="icons.folder || ''" :terminal="icons.terminal || ''"
+      <ChatToolSteps v-if="showSteps" :steps="steps" :live="live" :chevron="icons.chevron || ''" :folder="icons.folder || ''" :terminal="icons.terminal || ''"
         :edit="icons.edit || ''" :search="icons.search || ''" :brain="icons.brain || ''" />
       <div class="chat-msg-foot">
         <ChatUsage v-if="live" :usage="pending?.usage" :duration-ms="pending?.duration_ms" :runtime="pending?.runtime" :fallback="pending?.fallback" />

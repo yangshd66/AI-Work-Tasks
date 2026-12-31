@@ -1721,6 +1721,24 @@ class Workspace:
             key = bound['key'] if bound else ''
         if not key:
             raise ValueError('请指定任务或 Bug。')
+        # 8.0 「开发」抽屉（浮在工作台页面上）：多智能体绑定。复用 Codex开发聊天.json，与 daily 页一致。
+        if name in ('dev-bind-state', 'dev-bind', 'dev-unbind-chat', 'dev-launch', 'dev-new-chat'):
+            from ai_work_tasks.application import agent_bind
+            from ai_work_tasks.tasks.work_task_materials import Materials
+            _week, task = self.record(local, data, key)
+            try:
+                reference = Materials(self.root).reference(task)
+            except (OSError, ValueError, KeyError):
+                reference = ''
+            if name == 'dev-bind-state':
+                return agent_bind.state(self.root, task, reference)
+            if name == 'dev-bind':
+                return agent_bind.bind(self.root, task, body.get('agent'), body.get('thread'), body.get('workspace'))
+            if name == 'dev-unbind-chat':
+                return agent_bind.unbind(self.root, task, body.get('expected'))
+            if name == 'dev-launch':
+                return agent_bind.launch(self.root, task, reference)
+            return agent_bind.new_chat(self.root, task, body.get('agent'), body.get('workspace'), reference)
         if name in ('dev-link', 'dev-unlink', 'dev-note'):
             with self.store.lock():
                 data = self.store.read()
@@ -1915,7 +1933,7 @@ class Workspace:
             return {'task': self.view(local, data, key, *self.record(local, data, key))}
         if name in ('dev-record', 'dev-context', 'dev-link', 'dev-unlink', 'dev-pending', 'dev-suggest', 'dev-accept',
                     'dev-summarize', 'dev-summary-state', 'dev-report', 'dev-report-save', 'dev-report-list', 'dev-report-delete',
-                    'dev-note'):
+                    'dev-note', 'dev-bind-state', 'dev-bind', 'dev-unbind-chat', 'dev-launch', 'dev-new-chat'):
             return self.development_action(name, body)
         if name == 'zentao-create':
             # Writes to the upstream system. Role check first, and outside the store lock because

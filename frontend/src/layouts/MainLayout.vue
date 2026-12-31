@@ -84,15 +84,14 @@ function pickRole(r: string) { roleMenu.value = false; announce({ role: r }) }
           <button type="button" class="who" :class="[shell.role, { previewing: shell.previewActive }]" :title="shell.previewActive ? `正在预览：${ROLE_META[shell.previewRole].name}（点击切换或退出）` : `当前角色：${roleLabel}（已在本机锁定）· 点击预览其他角色`"
             :aria-expanded="roleMenu" aria-haspopup="menu" @click="roleMenu = !roleMenu">
             <i><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(shell.previewActive ? ROLE_META[shell.previewRole].icon : roleIcon)" /></svg></i>
-            <span><strong>{{ shell.previewActive ? '预览：' + ROLE_META[shell.previewRole].name : roleLabel }}</strong><small>{{ isAdmin ? '管理员视角' : shell.previewActive ? '示例数据' : '角色已锁定 · 点击预览' }}</small></span>
+            <span><strong>{{ shell.previewActive ? '预览：' + ROLE_META[shell.previewRole].name : roleLabel }}</strong><small>{{ isAdmin ? '管理员视角' : shell.previewActive ? '示例数据' : '点击预览' }}</small></span>
             <svg class="icon chev" aria-hidden="true" viewBox="0 0 24 24"><path :d="path('switch')" /></svg>
           </button>
           <div v-if="roleMenu" class="role-menu" role="menu" @click.stop>
             <small>{{ shell.previewActive ? '切换预览角色' : '预览其他角色的工作台' }}</small>
             <button v-for="r in EMPLOYEE_ROLES" :key="r" type="button" role="menuitem" :class="{ current: shell.previewActive && shell.previewRole === r, bound: shell.role === r }" @click="pickRole(r)">
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(ROLE_META[r].icon)" /></svg>
-              <span><strong>{{ ROLE_META[r].name }}</strong><small>{{ ROLE_META[r].tagline }}</small></span>
-              <em v-if="shell.role === r">当前绑定</em>
+              <span><strong>{{ ROLE_META[r].name }}<em v-if="shell.role === r">当前绑定</em></strong><small>{{ ROLE_META[r].tagline }}</small></span>
             </button>
             <button v-if="shell.previewActive" type="button" role="menuitem" class="danger" @click="roleMenu = false; announce({ exit: true })">退出预览，恢复原页面</button>
             <p class="muted">预览使用独立的示例数据，不会操作真实禅道 / GitLab / 工时 / 权限，实际绑定角色不变。管理员端不提供预览。</p>
