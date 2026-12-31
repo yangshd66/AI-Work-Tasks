@@ -3,17 +3,17 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { decodeSession, type AssistSession } from '../requirements/assist'
 import WorkflowEditor from '../requirements/components/WorkflowEditor.vue'
 import type { DeliveryRuntime, Requirement } from './api'
-import { brief, metrics } from './selectors'
+import { overviewBrief, overviewMetrics } from './overviewBrief'
 
 const props = defineProps<{ rows: Requirement[]; today: string; summarize: DeliveryRuntime['summarize']; transport: DeliveryRuntime['transport'] }>()
-const report = computed(() => brief(props.rows, props.today))
+const report = computed(() => overviewBrief(props.rows, props.today))
 const ai = ref(''), warning = ref(''), copied = ref(''), busy = ref(false)
 let request = 0
 function clear() {
   ++request
   ai.value = warning.value = copied.value = ''
 }
-watch(() => props.rows, clear, { flush: 'sync' })
+watch([() => props.rows, () => props.today], clear, { flush: 'sync' })
 const session = ref<AssistSession>()
 const token = ref(''), loading = ref(false), unavailable = ref(false)
 const save: DeliveryRuntime['transport'] = (_, body) => props.transport('delivery-workflow-save', { ...body, role:'admin' })
@@ -54,7 +54,7 @@ async function generate() {
   const ticket = request
   busy.value = true
   try {
-    const result = await props.summarize(JSON.stringify(metrics(props.rows)), token.value)
+    const result = await props.summarize(JSON.stringify(overviewMetrics(props.rows)), token.value)
     if (!result.trim()) throw new Error()
     if (ticket === request) ai.value = result
   } catch {
@@ -78,7 +78,7 @@ async function copy(value: string) {
   <section class="dv-box dv-stack" aria-label="交付简报">
     <div class="dv-line"><h3>本地简报</h3><button type="button" @click="copy(report)">复制简报</button></div>
     <pre>{{ report }}</pre>
-    <div v-if="session" class="role-assist">
+    <div v-if="session" class="role-assist dv-stack">
       <strong>{{ order }}</strong>
       <small>本次使用的技能　{{ skills }}</small>
       <small v-if="session.warning" class="warning">{{ session.warning }}</small>
@@ -89,7 +89,7 @@ async function copy(value: string) {
     <button v-if="unavailable || warning" type="button" class="link" :disabled="loading || busy" @click="reload">重新读取流程</button>
     <div class="dv-line">
       <button class="primary" type="button" :disabled="busy || loading" @click="generate">{{ busy ? '正在汇总…' : '生成 AI 汇总' }}</button>
-      <small>点击后将当前筛选的统计数量与所选技能指令发送给本机 Codex。不会附带需求正文、项目名和人员明细。</small>
+      <small>点击后只向本机 Codex 发送当前筛选的统计数字和所选技能指令，不附带需求原文、项目名、人员或跟进明细。</small>
     </div>
     <p v-if="warning" role="alert">{{ warning }}</p>
     <template v-if="ai">

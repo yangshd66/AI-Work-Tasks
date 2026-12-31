@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import ConfirmDialog from '../../shared/components/ConfirmDialog.vue'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import FilterSelect from '../../shared/components/FilterSelect.vue'
 import Pagination from '../../shared/components/Pagination.vue'
 import { useConfirm } from '../../shared/composables/useConfirm'
 import { REQ_STAGES } from '../requirements/domain'
-import { connectTeam, loadBoard, type DeliveryBoard, type DeliveryRuntime } from './api'
-import { byReceipt, cards, catalog, initial, metrics, pairKey, productLabel, projectLabel, projectProgress, receiptCounts, scope, selectRows } from './selectors'
+import { EMPLOYEE_ROLES, ROLE_META } from '../roles'
+import ProjectOverview from './ProjectOverview.vue'
+import { connectTeam, loadBoard, signalLabels, type DeliveryBoard, type DeliveryRuntime } from './api'
+import {
+  byFollowUp, byReceipt, cards, catalog, initial, metrics, pairKey, productLabel,
+  projectLabel, projectProgress, receiptCounts, scope, selectRows
+} from './selectors'
 import RequirementRow from './RequirementRow.vue'
 import SummaryPanel from './SummaryPanel.vue'
 
@@ -33,13 +38,34 @@ const stages: [string, string][] = [['','全部阶段'], ...REQ_STAGES.map((s): 
 const selected = computed(() => projects.value.find(p => pairKey(p) === filters.value.project))
 const readable = computed(() => selected.value?.project && data.value?.projects.some(p => pairKey(p) === filters.value.project))
 const remote = computed(() => data.value?.remote && pairKey(data.value.remote) === filters.value.project ? data.value.remote : null)
-const scoped = computed(() => scope(data.value?.requirements || [], filters.value))
+const reasons: [string, string][] = [['', '跟进原因不限'], ['any', '仅需跟进'], ...Object.entries(signalLabels)]
+const hasAttention = computed(() => data.value?.requirements.some(r => r.attention))
+const base = computed(() => scope(data.value?.requirements || [], filters.value))
+const scoped = computed(() => byFollowUp(base.value, filters.value))
+// Role counts keep the other filters but do not exclude the unselected roles.
+const followCounts = computed(() => {
+  const eligible = selectRows(byReceipt(base.value, filters.value.receipt), filters.value.filter)
+  return EMPLOYEE_ROLES.map(role => ({
+    role, name: ROLE_META[role].short, count: byFollowUp(eligible, { reason: filters.value.reason, role }).length
+  }))
+})
 const hasReceipts = computed(() => data.value?.requirements.some(r => r.receipt))
 const countsByReceipt = computed(() => receiptCounts(selectRows(scoped.value, filters.value.filter)))
 const filtered = computed(() => byReceipt(scoped.value, filters.value.receipt))
 const rows = computed(() => selectRows(filtered.value, filters.value.filter))
 const numbers = computed(() => metrics(rows.value))
-const progress = computed(() => projectProgress(rows.value))
+const progress = computed(() => projectProgress(rows.value, filters.value))
+const list = ref<HTMLElement>()
+async function locate(id: string) {
+  const index = rows.value.findIndex(r => r.id === id)
+  if (index < 0) return
+  limit.value = Math.max(limit.value, Math.ceil((index + 1) / 30) * 30)
+  expanded.value = id
+  await nextTick()
+  const row = list.value?.querySelector<HTMLElement>('.dv-row[aria-expanded="true"]')
+  row?.focus({ preventScroll: true })
+  row?.scrollIntoView?.({ block: 'start' })
+}
 const busy = computed(() => !!request.value)
 const team = computed(() => data.value?.team)
 const online = computed(() => team.value?.enabled && team.value?.online)
@@ -72,6 +98,10 @@ async function refresh(action: 'load' | 'remote' | 'connect' | 'disconnect' = 'l
       showTeam.value = showBrief.value = false
     }
     if (binding || !showTeam.value) directory.value = next.team.directory
+    if (!hasAttention.value) {
+      filters.value.role = ''
+      filters.value.reason = ''
+    }
     if (!hasReceipts.value) filters.value.receipt = 'all'
     if (filters.value.product && !productOptions.value.some(p => p[0] === filters.value.product)) filters.value.product = ''
     if (!selected.value) filters.value.project = ''
@@ -161,24 +191,25 @@ async function pick() {
           <small v-if="filters.receipt === 'pending'">含部分接手，按交接时间从早到晚排列。</small>
           <small v-else-if="filters.receipt === 'unassigned'">按交接时间从早到晚排列。</small>
         </div>
-        <details v-if="progress.length > 1" class="dv-box dv-projects">
-          <summary>按项目对比 · {{ progress.length }} 组</summary>
-          <button v-for="{ key, label, counts } in progress" :key="key" type="button" :disabled="busy" @click="filters.project = key">
-            <strong>{{ label }}</strong>
-            <span>{{ counts.需求总数 }} 项需求 · 待验收 {{ counts.待验收需求 }}</span>
-            <span>任务完成 {{ counts.任务完成 }} / {{ counts.任务总数 }}</span>
-            <span :class="{ 'dv-late': counts.延期需求 }">延期 {{ counts.延期需求 }} · 临期 {{ counts.三日内到期需求 }}</span>
-            <span>未关闭 Bug {{ counts.待修复缺陷 + counts.待回归缺陷 }}</span>
-          </button>
-        </details>
+        <div v-if="hasAttention" class="dv-line dv-follow-filter" role="group" aria-label="跟进筛选">
+          <FilterSelect v-model="filters.reason" label="跟进原因" :options="reasons" />
+          <strong>需跟进的角色</strong>
+          <button v-for="{ role, name, count } in followCounts" :key="role" type="button"
+            :aria-pressed="filters.role === role" :class="filters.role === role ? 'primary' : 'quiet'"
+            @click="filters.role = filters.role === role ? '' : role">{{ name }} {{ count }}</button>
+          <small>按需求计数，可涉及多个角色。</small>
+        </div>
+        <ProjectOverview v-if="progress.length && (hasAttention || progress.length > 1)"
+          :groups="progress" :project="filters.project" :busy="busy"
+          @select="filters.project = $event" @locate="locate" />
         <SummaryPanel v-if="showBrief && rows.length && !busy && !error" :rows="rows" :today="data.today" :summarize="runtime.summarize" :transport="runtime.transport" />
         <div class="dv-line">
           <h3>交付明细 · {{ rows.length }} 项</h3>
           <small>任务完成 {{ numbers.任务完成 }} / {{ numbers.任务总数 }}</small>
           <small>协作 Bug　待修复 {{ numbers.待修复缺陷 }}　待回归 {{ numbers.待回归缺陷 }}　已关闭 {{ numbers.已关闭缺陷 }}</small>
         </div>
-        <div v-if="rows.length" class="dv-list">
-          <RequirementRow v-for="r in rows.slice(0, limit)" :key="r.id" :req="r" :expanded="expanded === r.id"
+        <div v-if="rows.length" ref="list" class="dv-list">
+          <RequirementRow v-for="r in rows.slice(0, limit)" :key="r.id" :req="r" :follow-up="filters" :expanded="expanded === r.id"
             @toggle="expanded = expanded === r.id ? '' : r.id" />
           <Pagination :shown="limit" :total="rows.length" label="需求" @more="limit += 30" />
         </div>

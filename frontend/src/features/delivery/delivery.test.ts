@@ -220,3 +220,85 @@ describe('管理端只读交付看板', () => {
     expect(document.head.textContent).not.toContain('.delivery-view')
   })
 })
+
+describe('项目总览和跟进定位', () => {
+  const overdue = { role:'dev', kind:'overdue', owners:['研发甲'], detail:'1 项任务已延期', action:'核对交付计划' }
+  const quality = { role:'qa', kind:'quality', owners:['回归人乙'], detail:'1 个缺陷待回归', action:'验证修复' }
+  const blocked = { role:'ui', kind:'dependency', owners:[], detail:'1 项前置任务未完成', action:'核对设计进度' }
+  const risk = { ...req, attention:{ role:'dev', owners:['研发甲'], signals:[overdue, quality, blocked] } }
+  const other = { ...next, attention:{ role:'product', owners:['产品丙'], signals:[
+    { role:'product', kind:'acceptance', owners:['产品丙'], detail:'1 项待验收', action:'确认结果' }
+  ] } }
+
+  it('相同的项目号分产品显示，按需跟进的需求数去重，最多只显示首要问题', async () => {
+    const { root, transport, summarize } = await setup({ ...board, requirements:[other, risk] })
+    const projects = root.querySelectorAll('.dv-project')
+    expect(projects).toHaveLength(2)
+    expect(projects[0]?.textContent).toContain('产品甲')
+    expect(projects[0]?.textContent).toContain('研发 1')
+    expect(projects[0]?.textContent).toContain('1 项需跟进')
+    expect(projects[0]?.textContent).toContain('已延期 1 · 质量风险 1 · 前置阻塞 1')
+    expect(projects[0]?.textContent).toContain('1 项任务已延期')
+    expect(projects[0]?.querySelector('.dv-first-title')?.textContent).toContain('告警筛选')
+    expect(projects[0]?.textContent).not.toContain('回归人乙')
+    const select = root.querySelector<HTMLButtonElement>('.dv-project-select')!
+    select.click()
+    await settle()
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+    expect(root.querySelector('.dv-overview')?.textContent).toContain('取消筛选')
+    select.click()
+    await settle()
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(2)
+    expect(transport).toHaveBeenCalledTimes(1)
+    expect(summarize).not.toHaveBeenCalled()
+  })
+
+  it('角色和原因匹配同一条建议，单个项目可定位到人，未指派时不猜测', async () => {
+    const { root, click, change, transport } = await setup({ ...board, requirements:[other, risk] })
+    await click('测试 1')
+    await change('跟进原因', 'overdue')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(0)
+    await change('跟进原因', 'quality')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+    expect(root.querySelector('.dv-follow')?.textContent).toContain('回归人乙')
+    await click('定位详情')
+    const details = root.querySelectorAll('.dv-signals .dv-entry')
+    expect(details).toHaveLength(3)
+    expect(details[0]?.textContent).toContain('验证修复')
+    expect(details[2]?.textContent).toContain('UI 设计 · 负责人待定')
+    expect(document.activeElement).toBe(root.querySelector('.dv-row'))
+    await click('重置')
+    expect(root.querySelector('.dv-detail')).toBeNull()
+    await change('搜索交付记录', '回归人乙')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+    await change('搜索交付记录', '')
+    await change('跟进原因', 'dependency')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+    transport.mockResolvedValueOnce(board)
+    await click('刷新看板')
+    expect(root.querySelector('.dv-follow-filter')).toBeNull()
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(2)
+  })
+
+  it('定位可展开第二页的需求，已发布的旧信号不显示', async () => {
+    const finished = Array.from({ length: 32 }, (_, i) => ({
+      ...other, id:'closed' + i, stage:'done', due:'2025-01-01'
+    }))
+    const { root, click, change } = await setup({ ...board, requirements:[...finished, other] })
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(30)
+    expect(root.querySelector('.dv-follow')?.textContent).toContain('1 项需跟进')
+    await click('定位详情')
+    expect(root.querySelector('.dv-item[data-requirement-id="two"] .dv-signals')?.textContent).toContain('确认结果')
+    await change('跟进原因','any')
+    expect(root.querySelectorAll('.dv-row')).toHaveLength(1)
+  })
+
+  it('拒绝未知角色和未知跟进原因，人员去重且不泄露原始属性', () => {
+    const read = (signal: unknown) => decodeBoard({ ...board, requirements:[
+      { ...risk, attention:{ ...risk.attention, signals:[signal] } }
+    ] }).requirements[0]?.attention?.signals[0]
+    expect(() => read({ ...quality, role:'admin' })).toThrow('不完整')
+    expect(() => read({ ...quality, kind:'constructor' })).toThrow('不完整')
+    expect(read({ ...quality, owners:['回归人乙','回归人乙',''], note:'忽略说明' })).toEqual(quality)
+  })
+})

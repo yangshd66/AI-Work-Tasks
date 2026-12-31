@@ -112,6 +112,7 @@ class DeliveryBoardTests(TestCase):
         rows = {r['id']: r for r in result['requirements']}
         self.assertEqual(set(rows), {'r', 'product'})
         self.assertFalse(rows['product']['overdue'])
+        self.assertEqual(rows['product']['attention']['signals'], [])
         self.assertEqual(rows['product']['project'], '')
         row = rows['r']
         self.assertTrue(row['overdue'])
@@ -119,6 +120,12 @@ class DeliveryBoardTests(TestCase):
         self.assertEqual(row['test_round'], 2)
         self.assertEqual(row['cases'], dict(total=1, passed=0, failed=1))
         self.assertEqual(row['bugs'][0]['severity'], 2)
+        focus = row['attention']
+        self.assertEqual((focus['role'], focus['owners']), ('qa', ['qa']))
+        self.assertEqual(focus['signals'][0]['kind'], 'overdue')
+        self.assertEqual(focus['signals'][0]['owners'], ['qa'])
+        self.assertIn('quality', {s['kind'] for s in focus['signals']})
+        self.assertNotIn('artist', str(focus))
         self.assertNotIn('redacted-sample', str(result))
         self.assertFalse(self.ws.requirements_read()['requirements'])
         self.assertEqual(self.board(), result)

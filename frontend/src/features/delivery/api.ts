@@ -19,6 +19,30 @@ function key<T extends string>(labels: Record<T, string>, v: unknown) {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(labels, v) ? v as T : invalid()
 }
 export const bugLabels = { active: '待修复', resolved: '待回归', closed: '已关闭' }
+export const signalLabels = {
+  overdue: '已延期', quality: '质量风险', returned: '已退回', dependency: '前置阻塞',
+  unassigned: '未明确负责人', pending: '待接手', soon: '三日内到期', acceptance: '待验收'
+}
+export type SignalKind = keyof typeof signalLabels
+
+function assignees(r: Row) {
+  const role = EMPLOYEE_ROLES.find(role => role === r.role) || invalid()
+  if (!Array.isArray(r.owners)) return invalid()
+  return { role, owners: [...new Set(r.owners.map(x => text(x).trim()).filter(Boolean))] }
+}
+
+function attention(value: unknown) {
+  if (value == null) return null
+  const r = row(value)
+  return {
+    ...assignees(r),
+    signals: list(r.signals, s => ({
+      ...assignees(s), kind: key(signalLabels, s.kind),
+      detail: text(s.detail) || invalid(), action: text(s.action) || invalid()
+    }))
+  }
+}
+export type Signal = NonNullable<ReturnType<typeof attention>>['signals'][number]
 
 const pair = (r: Row) => ({ product: text(r.product), project: text(r.project) })
 export type Pair = ReturnType<typeof pair>
@@ -43,7 +67,7 @@ function requirement(r: Row) {
     productName: text(r.product_name), projectName: text(r.project_name), story: text(r.story_id),
     owner: text(r.owner), stage: key(STAGE_LABEL, r.stage), due: text(r.due), overdue: r.overdue === true,
     rejected: r.rejected === true, soon: r.due_soon === true, round: number(r.test_round), updated: text(r.updated_at),
-    receipt: receipt(r.receipt),
+    receipt: receipt(r.receipt), attention: attention(r.attention),
     tasks: list(r.tasks, t => ({
       id: text(t.id), title: text(t.title), kind: key(TASK_KIND_LABEL, t.kind),
       owner: text(t.owner), status: key(TASK_STATUS_LABEL, t.status), end: text(t.end),

@@ -2,16 +2,22 @@
 import { computed } from 'vue'
 import { RECEIPT_LABEL, REQ_STAGES, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements/domain'
 import { ROLE_META } from '../roles'
-import { bugLabels, type Requirement } from './api'
-import { completed, openBugs, productLabel, projectLabel, trace } from './selectors'
+import { bugLabels, signalLabels, type Requirement } from './api'
+import { completed, openBugs, productLabel, projectLabel, signalOwner, signalsFor, trace, type FollowUp } from './selectors'
 
-const props = defineProps<{ req: Requirement; expanded: boolean }>()
+const props = defineProps<{ req: Requirement; expanded: boolean; followUp: FollowUp }>()
 const emit = defineEmits<{ toggle: [] }>()
+const signals = computed(() => {
+  const matches = signalsFor(props.req, props.followUp)
+  return [...matches, ...signalsFor(props.req).filter(s => !matches.includes(s))]
+})
 const receipt = computed(() => props.req.receipt)
 const origin = computed(() => REQ_STAGES.find(s => s.key === receipt.value?.origin)?.label || receipt.value?.origin)
 const when = (time: string) => time.replace('T', ' ').slice(0, 19)
 const nextOwners = computed(() => {
   const r = props.req
+  if (r.stage === 'done') return '已完成交付'
+  if (r.attention) return r.attention.owners.join('、') || '负责人待定'
   if (r.receipt && r.receipt.status !== 'accepted') {
     const pending = r.receipt.people.filter(p => !p.acceptedAt)
     return pending.length ? '待接手 · ' + pending.map(p => p.actor).join('、') : ROLE_META[r.receipt.role].name
@@ -25,7 +31,7 @@ const nextOwners = computed(() => {
 </script>
 
 <template>
-  <article class="dv-item">
+  <article class="dv-item" :data-requirement-id="req.id">
     <button type="button" class="dv-row" :aria-expanded="expanded" @click="emit('toggle')">
       <span class="dv-title">
         <small>{{ productLabel(req) }} / {{ projectLabel(req) }} · {{ trace(req) }}</small>
@@ -47,8 +53,11 @@ const nextOwners = computed(() => {
         <small>{{ req.round ? '第 ' + req.round + ' 轮' : '未提测' }}</small>
       </span>
       <span>{{ req.due || '未定截止日' }}
-        <small v-if="req.soon" class="dv-stage">需求或任务三日内到期</small>
-        <small v-if="req.overdue || req.rejected" class="dv-late">{{ [req.overdue && '已延期', req.rejected && '已退回'].filter(Boolean).join(' · ') }}</small>
+        <small v-if="signals[0]" :class="req.overdue || req.rejected ? 'dv-late' : 'dv-stage'">
+          {{ signalLabels[signals[0].kind] }}{{ signals.length > 1 ? ' 等 ' + signals.length + ' 项' : '' }}
+        </small>
+        <small v-else-if="req.soon" class="dv-stage">需求或任务三日内到期</small>
+        <small v-else-if="req.overdue || req.rejected" class="dv-late">{{ [req.overdue && '已延期', req.rejected && '已退回'].filter(Boolean).join(' · ') }}</small>
       </span>
       <span class="dv-stage">{{ expanded ? '收起' : '详情' }}</span>
     </button>
@@ -57,6 +66,15 @@ const nextOwners = computed(() => {
         <span>需求负责人　{{ req.owner || '待定' }}</span>
         <small v-if="req.updated">更新于 {{ req.updated.slice(0,16).replace('T',' ') }}</small>
       </div>
+      <section v-if="signals.length" class="dv-signals" aria-label="跟进建议">
+        <strong>跟进建议</strong>
+        <div v-for="(s, i) in signals" :key="i" class="dv-entry">
+          <b>{{ signalLabels[s.kind] }}</b>
+          <span>{{ s.detail }}</span>
+          <span class="dv-stage">{{ signalOwner(s) }}</span>
+          <span>{{ s.action }}</span>
+        </div>
+      </section>
       <section v-if="receipt" class="dv-entry" aria-label="本轮交接回执">
         <div class="dv-line">
           <strong>本轮交接</strong>
@@ -84,7 +102,7 @@ const nextOwners = computed(() => {
         </section>
         <section>
           <h3>测试与协作 Bug</h3>
-          <p>{{ req.cases.total }} 条用例，{{ req.cases.passed }} 通过，{{ req.cases.failed }} 失败，{{ req.cases.total - req.cases.failed - req.cases.passed }} 未执行</p>
+          <p>本轮 {{ req.cases.total }} 条用例，{{ req.cases.passed }} 通过，{{ req.cases.failed }} 失败，{{ req.cases.total - req.cases.failed - req.cases.passed }} 未执行</p>
           <p v-if="!req.bugs.length">暂无协作 Bug</p>
           <div v-for="b in req.bugs" :key="b.id" class="dv-entry">
             <strong>{{ bugLabels[b.status] }} · 严重度 {{ b.severity }} · {{ b.title }}</strong>

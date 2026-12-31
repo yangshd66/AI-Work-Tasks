@@ -1,7 +1,7 @@
 """Small reporting projections. No bodies, links, history texts or credential-bearing objects."""
 from datetime import date, timedelta
 
-from ai_work_tasks.domain import requirement_receipts
+from ai_work_tasks.domain import delivery_attention, requirement_receipts
 from ai_work_tasks.domain.work_index import normalize_work_item, resolve_ownership
 
 
@@ -26,21 +26,25 @@ def requirement(snapshot, today):
         tasks.append(dict(_fields(task, ('id', 'kind', 'title', 'owner', 'status', 'remote_id')),
                           end=end, overdue=open_ and task['status'] != 'done' and '' < end < today))
     bugs = [_fields(b, ('id', 'title', 'status', 'severity', 'task_id')) for b in snapshot['bugs']]
-    cases = snapshot['cases']
+    test_round = row.get('test_round', int(row['stage'] == 'qa' or bool(snapshot['cases'])))
+    # Older shares store only the latest result, without a round number.
+    cases = [c for c in snapshot['cases'] if c.get('round', test_round) == test_round]
     overdue = (open_ and '' < due < today) or any(t['overdue'] for t in tasks)
     limit = (date.fromisoformat(today) + timedelta(days=2)).isoformat()
     remaining = [due] + [t['end'] for t in tasks if t['status'] != 'done']
     soon = open_ and not overdue and any(today <= end <= limit for end in remaining)
-    return dict(
+    item = dict(
         _fields(row, ('id', 'code', 'title', 'story_id', 'owner', 'stage', 'updated_at')),
         product=row['remote_product_id'], product_name=row.get('remote_product_name', ''),
         project=row.get('remote_project_id', ''), project_name=row.get('remote_project_name', ''),
         due=due, overdue=overdue, due_soon=soon, receipt=requirement_receipts.describe(row, tasks),
         needs_ui=row.get('needs_ui', True), rejected=row.get('rejected', False),
-        test_round=row.get('test_round', int(row['stage'] == 'qa' or bool(cases))),
+        test_round=test_round,
         tasks=tasks, bugs=bugs, cases=dict(total=len(cases),
                                          passed=sum(c['status'] == 'pass' for c in cases),
                                          failed=sum(c['status'] == 'fail' for c in cases)))
+    item['attention'] = delivery_attention.describe(item, snapshot, cases, today, limit)
+    return item
 
 
 def task_counts(rows, product, project, members, today):
