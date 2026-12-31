@@ -200,3 +200,95 @@ class RequirementAssistTests(TestCase):
         self.req['title'] = '其他成员已更新共享记录'
         with self.assertRaisesRegex(FileExistsError, '同步'):
             self.call('run', step='coverage')
+
+    def workflow(self, previous, **fields):
+        body = dict(id='r', role=self.role, expected_updated_at='t1', revision=previous['revision'])
+        return self.ws.action('requirements-workflow-save', dict(body, **fields))
+
+    def test_workflow_preference_is_independent_of_team_and_current_requirement(self):
+        plan = self.call()
+        cfg = plan['workflow']
+        original = self.data['requirements'][0].copy()
+        clarify, review, split = cfg['steps']
+        new = self.workflow(cfg, steps=[dict(split, mode='fixed', skills=['archify', 'requirements']),
+                                       dict(review, enabled=False), dict(clarify, mode='fixed')])
+        self.assertTrue(new['custom'])
+        self.assertEqual(self.ws.requirements_read()['requirements'][0], original)
+        result = self.call()
+        self.assertEqual([s['id'] for s in result['steps']], ['split', 'clarify'])
+        self.assertEqual([s['selected'] for s in result['steps']], [['archify', 'requirements'], []])
+        # No out-of-date settings save, even if the previous save was a reset.
+        with self.assertRaises(FileExistsError):
+            self.workflow(cfg, reset=True)
+        reset = self.workflow(new, reset=True)
+        self.assertFalse(reset['custom'])
+        self.assertNotEqual(reset['revision'], cfg['revision'])
+        self.assertEqual(self.call()['steps'], plan['steps'])
+        self.ws._summary_runner.assert_not_called()
+
+    def test_workflow_isolated_by_actor_role_stage_and_revision(self):
+        cfg = self.call()['workflow']
+        self.workflow(cfg, steps=list(reversed(cfg['steps'])))
+        data = self.ws.requirements_read()
+        self.req.update(stage='handoff')
+        atomic(self.ws.requirements_path, json_text(dict(data, requirements=[self.req])))
+        self.assertFalse(self.call()['workflow']['custom'])
+        self.req.update(stage='draft')
+        atomic(self.ws.requirements_path, json_text(dict(data, requirements=[self.req])))
+        self.assertTrue(self.call()['workflow']['custom'])
+        path = self.root / 'local.json'
+        atomic(path, json_text(dict(json.loads(path.read_text()), zentao_account='another')))
+        other = self.call()['workflow']
+        self.assertFalse(other['custom'])
+        with self.assertRaises(FileExistsError):
+            self.workflow(cfg, steps=cfg['steps'])
+        self.assertNotEqual(other['revision'], cfg['revision'])
+
+    def test_conditional_steps_obey_eligibility_after_reordering(self):
+        self.save('qa', 'qa')
+        plan = self.call()
+        cfg = plan['workflow']
+        coverage, regress, reject, report = cfg['steps']
+        self.assertTrue(reject['condition'])
+        self.assertNotIn('return', [s['id'] for s in plan['steps']])
+        self.workflow(cfg, steps=[reject, coverage, report, regress])
+        data = self.ws.requirements_read()
+        data['cases'] = [dict(req_id='r', status='fail', actual='500', title='分页')]
+        atomic(self.ws.requirements_path, json_text(data))
+        self.assertEqual([s['id'] for s in self.call()['steps']], ['return', 'coverage', 'regress'])
+
+    def test_workflow_requires_authorized_unique_steps_and_role_skills(self):
+        self.save('dev', 'dev')
+        cfg = self.call()['workflow']
+        a, b, c, d = cfg['steps']
+        for change in [[b], [a, a, c, d], [a, b, c, dict(d, id='report')],
+                       [dict(s, enabled=s is b) for s in cfg['steps']],
+                       [a, b, c, dict(d, mode='fixed', skills=['figma'])],
+                       [a, b, c, dict(d, mode='fixed', skills=['vue', 'vue'])],
+                       [a, b, c, dict(d, skills=['java'])]]:
+            with self.assertRaises(ValueError):
+                self.workflow(cfg, steps=change)
+        with self.assertRaises(FileExistsError):
+            self.workflow(cfg, steps=cfg['steps'], expected_updated_at='old')
+        self.assertFalse(self.call()['workflow']['custom'])
+
+    def test_smart_matching_uses_visible_tasks_step_and_issue_signals_and_skips_removed_skill(self):
+        self.req.update(rejected=True)
+        self.save('dev', 'dev')
+        workspace_skills.action(self.root, 'skill-save', dict(
+            role='dev', name='故障排查指南', description='根据日志定位故障', content='梳理复现过程'))
+        plan = self.call()
+        align, fix, check, submit = plan['steps']
+        self.assertEqual(align['selected'], ['vue'])
+        self.assertIn('排查', fix['reason'])
+        self.assertEqual(len(fix['selected']), 2)
+        self.assertEqual(submit['selected'], ['vue'])
+        cfg = plan['workflow']
+        cfg['steps'][1].update(mode='fixed', skills=fix['selected'])
+        self.workflow(cfg, steps=cfg['steps'])
+        key = fix['selected'][1]
+        skill = workspace_skills.selected_skills(self.root, 'dev', [key])[0]
+        workspace_skills.action(self.root, 'skill-delete', dict(role='dev', id=key, version=skill['version']))
+        current = self.call()['steps'][1]
+        self.assertEqual(current['selected'], ['vue'])
+        self.assertIn('不可用', current['reason'])

@@ -1880,6 +1880,9 @@ class Workspace:
         if name in ('delivery-board', 'delivery-connect'):
             from ai_work_tasks.application import delivery_board
             return delivery_board.action(self, name, body)
+        if name in ('delivery-workflow-plan', 'delivery-workflow-save'):
+            from ai_work_tasks.application import delivery_summary
+            return delivery_summary.workflow(self, name, body)
         if name == 'delivery-summary':
             from ai_work_tasks.application import delivery_summary
             return delivery_summary.action(self, body)

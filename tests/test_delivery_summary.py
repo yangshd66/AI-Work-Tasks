@@ -65,3 +65,29 @@ class SummaryTests(TestCase):
         job, role, _ = self.ws.runs.start.call_args.args
         self.assertEqual((role, job['model'], job['local_path']), ('product', '', ''))
         self.assertEqual(self.ws.runs.start.call_args.kwargs['kind'], 'summary')
+
+    def test_manager_flow_orders_checks_and_ignores_browser_supplied_instructions(self):
+        def plan():
+            return self.ws.action('delivery-workflow-plan', dict(role='admin'))
+        first = plan()
+        cfg = first['workflow']
+        progress, risk, follow = cfg['steps']
+        self.assertEqual(first['steps'][0]['selected'], ['coordination'])
+        self.ws.action('delivery-workflow-save', dict(role='admin', revision=cfg['revision'],
+                       steps=[risk, dict(progress, enabled=False), dict(follow, mode='fixed')]))
+        second = plan()
+        self.assertEqual([s['id'] for s in second['steps']], ['risk', 'follow'])
+        self.assertEqual(second['steps'][1]['selected'], [])
+        runner = Mock(return_value='需要核对风险')
+        with patch.object(self.ws, '_summary_runner', return_value=runner):
+            with self.assertRaises(FileExistsError):
+                self.summary(workflow_token=first['token'])
+            with self.assertRaises(FileExistsError):
+                self.ws.action('delivery-workflow-plan', dict(role='product'))
+            self.summary(workflow_token=second['token'], steps=['私有内容'], skills=['伪造规则'])
+        runner.assert_called_once()
+        prompt = runner.call_args.args[1]
+        self.assertLess(prompt.index('识别风险'), prompt.index('跟进建议'))
+        self.assertNotIn('核对进度', prompt)
+        for text in ('私有内容', '伪造规则', self.config['zentao_account'], self.config['zentao_url']):
+            self.assertNotIn(text, prompt)

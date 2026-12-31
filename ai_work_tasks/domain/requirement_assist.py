@@ -14,7 +14,7 @@ def _sample(rows, render, limit=3):
     return '、'.join(items)
 
 
-def steps(item):
+def steps(item, *, catalog=False):
     """Use the already scoped detail, including team totals but only visible work items."""
     req = item['requirement']
     stage, handoff = req['stage'], req['handoff']
@@ -52,9 +52,13 @@ def steps(item):
         issues.append('待修复或回归　' + _sample(bugs, lambda b: b['title'] + ' · ' + b.get('steps', '')))
     plan = []
 
-    def add(key, label, purpose, *facts):
+    def add(key, label, purpose, *facts, condition='', applies=True):
+        if not applies and not catalog:
+            return
         draft = '\n'.join([*header, *facts, '待核对　' + purpose])
         plan.append(dict(id=key, label=label, purpose=purpose, draft=draft))
+        if catalog:
+            plan[-1].update(condition=condition, applies=applies)
 
     if stage in ('draft', 'review', 'handoff'):
         if stage == 'draft':
@@ -70,17 +74,17 @@ def steps(item):
         add('deliver', '交付标注', '列出稿件版本、改动位置、开发标注和遗留问题。', designs, work)
     elif stage == 'dev':
         add('align', '核对开发范围', '核对设计版本、接口、权限和依赖。', features, designs, work)
-        if active or req.get('rejected'):
-            add('fix', '定位与修复', '从复现条件找出首次偏差，列出修复范围和回归路径。', work, *issues)
+        add('fix', '定位与修复', '从复现条件找出首次偏差，列出修复范围和回归路径。', work, *issues,
+            condition='有活动缺陷或需求被退回时', applies=bool(active or req.get('rejected')))
         add('check', '实现与自测', '按验收点整理改动、实际自测证据和未覆盖项。', work, *issues)
         add('submit', '整理提测说明', '说明本次改动、验证方法、受影响路径和剩余风险。', delivery, work, *issues)
     elif stage == 'qa':
         add('coverage', '梳理测试覆盖', '将验收点映射到主流程、异常路径和边界用例。', features, designs, delivery)
         add('regress', '核对回归结果', '按本轮版本核对实际结果、修复证据和未执行项。', delivery, tests, *issues)
-        if active or failed:
-            add('return', '整理退回原因', '列出环境、复现步骤、期望与实际差异及待修复任务。', tests, *issues)
-        else:
-            add('report', '准备验收材料', '列出已验证的结果、未关闭项和产品验收建议。', tests, *issues)
+        add('return', '整理退回原因', '列出环境、复现步骤、期望与实际差异及待修复任务。', tests, *issues,
+            condition='有活动缺陷或失败用例时', applies=bool(active or failed))
+        add('report', '准备验收材料', '列出已验证的结果、未关闭项和产品验收建议。', tests, *issues,
+            condition='无活动缺陷和失败用例时', applies=not (active or failed))
     elif stage in ('acceptance', 'release'):
         add('accept', '复核验收证据', '对照验收条件核对交付物和回归结果，标记缺失证据。', delivery, tests, *issues)
         add('release', '整理发布清单', '列出变更范围、剩余风险、发布前检查和回滚条件。', features, tests)

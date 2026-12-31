@@ -283,7 +283,10 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
-        if name in ('requirements-assist-plan', 'requirements-assist-run'):
+        if name in ('requirements-experience-list', 'requirements-experience-save', 'requirements-experience-archive'):
+            from ai_work_tasks.application import requirement_experience
+            return requirement_experience.action(self, name, body)
+        if name in ('requirements-assist-plan', 'requirements-assist-run', 'requirements-workflow-save'):
             from ai_work_tasks.application import requirement_assist
             return requirement_assist.action(self, name, body)
         if name == 'requirements-case-import':

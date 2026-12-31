@@ -54,11 +54,11 @@ def _writer(folder):
         lock.rmdir()
 
 
-def _save(path, record):
+def _save(path, record, *, limit_message='单条需求及其历史记录超过 8 MB，无法共享。'):
     # runtime.atomic creates missing parents, which could hide an unmounted share.
     raw = json.dumps(record, ensure_ascii=False, allow_nan=False, sort_keys=True).encode('utf-8')
     if len(raw) > MAX_BYTES:
-        raise ValueError('单条需求及其历史记录超过 8 MB，无法共享。')
+        raise ValueError(limit_message)
     temp = path.parent / ('.' + uuid.uuid4().hex + '.tmp')
     try:
         with temp.open('xb') as stream:

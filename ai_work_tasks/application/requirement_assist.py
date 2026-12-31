@@ -2,7 +2,9 @@
 import json
 import uuid
 
+from ai_work_tasks.application import skill_workflow
 from ai_work_tasks.application.requirement_team import Team
+from ai_work_tasks.domain.skill_workflow import MAX_SKILLS
 from ai_work_tasks.domain import requirement_assist as guide
 from ai_work_tasks.domain.requirements import OWNER
 from ai_work_tasks.integrations import workspace_skills
@@ -10,8 +12,6 @@ from ai_work_tasks.integrations import workspace_skills
 
 STALE = '需求或团队版本已变化，请同步后重新打开助手。'
 LIMIT = 12000
-MAX_SKILLS = 8
-STANDARD = {'product': ['requirements'], 'ui': ['figma'], 'qa': ['test-cases']}
 
 
 def _current(service, body):
@@ -39,26 +39,26 @@ def _current(service, body):
     return item, local.get('defaults', {}).get('skills', {}).get(service.role)
 
 
-def _plan(service, steps, defaults, model):
-    warning = ''
-    try:
-        items = workspace_skills.skills_state(service.root, service.role)['skills']
-    except (OSError, ValueError):
-        items = []
-        warning = 'Skills 仓库暂不可用，可先编辑草稿，或检查设置中的仓库目录。'
-    skills = [{k: s[k] for k in ('id', 'name', 'description')} for s in items]
-    available = {s['id'] for s in skills}
-    for step in steps:
-        # Respect explicit personal selections, including an intentionally empty list.
-        choices = defaults
-        if choices is None:
-            choices = STANDARD.get(service.role, [])
-            if service.role == 'dev':
-                choices = [s for s in ('vue', 'java', 'python') if s in step['draft'].lower()]
-            # A local specialist named for this step complements the role's main guide.
-            choices = choices + [s['id'] for s in items if not s['builtin'] and step['label'] in s['name']]
-        step['selected'] = [s for s in choices if s in available][:MAX_SKILLS]
-    return dict(steps=steps, skills=skills, model=model, warning=warning)
+def _setup(service, item, defaults, name, body):
+    req = item['requirement']
+    stage = req['stage']
+    catalog = guide.steps(item, catalog=True)
+    if name == 'requirements-workflow-save':
+        def check(data):
+            service.check(bindings=True)
+            current = next((r for r in data['requirements'] if r['id'] == req['id']), None)
+            if not current or current.get('updated_at') != req['updated_at'] or current.get('stage') != stage:
+                raise FileExistsError(STALE)
+
+        return skill_workflow.save(service.ws, service.scope, service.role, stage, catalog, body, check)
+    context = ' '.join([req.get('title', ''), (req.get('doc') or {}).get('features', ''),
+                        *(t['title'] for t in item['tasks'] if t.get('can_work', True)),
+                        *(b['title'] for b in item['bugs'] if b.get('status') == 'active')])
+    result, _ = skill_workflow.plan(service.ws, service.scope, service.role, stage, catalog, defaults, context,
+                                    service.ws._assist_model())
+    if _current(service, body)[0] != item:
+        raise FileExistsError(STALE)
+    return result
 
 
 def _prompt(step, skills, text):
@@ -75,13 +75,10 @@ def _prompt(step, skills, text):
 
 def action(service, name, body):
     item, defaults = _current(service, body)
+    if name in ('requirements-assist-plan', 'requirements-workflow-save'):
+        return _setup(service, item, defaults, name, body)
     steps = guide.steps(item)
     model = service.ws._assist_model()
-    if name == 'requirements-assist-plan':
-        plan = _plan(service, steps, defaults, model)
-        # Skill directories may be on a slow shared volume. Recheck identity before returning.
-        service.check(bindings=True)
-        return plan
     if name != 'requirements-assist-run':
         raise FileNotFoundError('未知的助手操作。')
     step = next((s for s in steps if s['id'] == body.get('step')), None)

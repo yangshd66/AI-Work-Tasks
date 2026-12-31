@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { decodeSession, type AssistSession } from '../requirements/assist'
+import WorkflowEditor from '../requirements/components/WorkflowEditor.vue'
 import type { DeliveryRuntime, Requirement } from './api'
 import { brief, metrics } from './selectors'
 
-const props = defineProps<{ rows: Requirement[]; today: string; summarize: DeliveryRuntime['summarize'] }>()
+const props = defineProps<{ rows: Requirement[]; today: string; summarize: DeliveryRuntime['summarize']; transport: DeliveryRuntime['transport'] }>()
 const report = computed(() => brief(props.rows, props.today))
 const ai = ref(''), warning = ref(''), copied = ref(''), busy = ref(false)
 let request = 0
@@ -12,14 +14,47 @@ function clear() {
   ai.value = warning.value = copied.value = ''
 }
 watch(() => props.rows, clear, { flush: 'sync' })
-onBeforeUnmount(clear)
+const session = ref<AssistSession>()
+const token = ref(''), loading = ref(false), unavailable = ref(false)
+const save: DeliveryRuntime['transport'] = (_, body) => props.transport('delivery-workflow-save', { ...body, role:'admin' })
+const order = computed(() => session.value?.steps.map(s => s.label).join(' → '))
+const skills = computed(() => {
+  const selected = new Set(session.value?.steps.flatMap(s => s.selected))
+  return session.value?.skills.filter(s => selected.has(s.id)).map(s => s.name).join('、') || '无'
+})
+let loadId = 0
+async function reload() {
+  const id = ++loadId
+  loading.value = true
+  clear()
+  try {
+    const data = await props.transport('delivery-workflow-plan', { role:'admin' })
+    const plan = decodeSession(data, '', 'delivery', '')
+    if (!plan.workflow || !data || typeof data !== 'object' || !('token' in data) || typeof data.token !== 'string') throw Error()
+    if (id === loadId) {
+      session.value = plan
+      token.value = data.token
+      unavailable.value = false
+    }
+  } catch {
+    if (id === loadId) {
+      session.value = undefined
+      token.value = ''
+      unavailable.value = true
+    }
+  } finally {
+    if (id === loadId) loading.value = false
+  }
+}
+onMounted(reload)
+onBeforeUnmount(() => { loadId++; clear() })
 async function generate() {
-  if (busy.value || !props.rows.length) return
+  if (busy.value || loading.value || !props.rows.length) return
   clear()
   const ticket = request
   busy.value = true
   try {
-    const result = await props.summarize(JSON.stringify(metrics(props.rows)))
+    const result = await props.summarize(JSON.stringify(metrics(props.rows)), token.value)
     if (!result.trim()) throw new Error()
     if (ticket === request) ai.value = result
   } catch {
@@ -43,9 +78,18 @@ async function copy(value: string) {
   <section class="dv-box dv-stack" aria-label="交付简报">
     <div class="dv-line"><h3>本地简报</h3><button type="button" @click="copy(report)">复制简报</button></div>
     <pre>{{ report }}</pre>
+    <div v-if="session" class="role-assist">
+      <strong>{{ order }}</strong>
+      <small>本次使用的技能　{{ skills }}</small>
+      <small v-if="session.warning" class="warning">{{ session.warning }}</small>
+      <WorkflowEditor :req="{id:'delivery', updatedAt:token}" :session="session" :transport="save"
+        :disabled="busy || loading" @saved="reload" />
+    </div>
+    <small v-if="unavailable">简报流程暂不可用，将仅按基础统计汇总。</small>
+    <button v-if="unavailable || warning" type="button" class="link" :disabled="loading || busy" @click="reload">重新读取流程</button>
     <div class="dv-line">
-      <button class="primary" type="button" :disabled="busy" @click="generate">{{ busy ? '正在汇总…' : '生成 AI 汇总' }}</button>
-      <small>点击后仅将当前筛选的统计数量发送给本机 Codex。项目名称、人员、正文和链接留在本机。</small>
+      <button class="primary" type="button" :disabled="busy || loading" @click="generate">{{ busy ? '正在汇总…' : '生成 AI 汇总' }}</button>
+      <small>点击后将当前筛选的统计数量与所选技能指令发送给本机 Codex。不会附带需求正文、项目名和人员明细。</small>
     </div>
     <p v-if="warning" role="alert">{{ warning }}</p>
     <template v-if="ai">

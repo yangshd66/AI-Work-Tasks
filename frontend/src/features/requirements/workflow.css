@@ -1,0 +1,6 @@
+.workflow-editor,.workflow-body,.workflow-row { display:grid; min-width:0; gap:8px; overflow-wrap:anywhere }
+.workflow-row { padding:10px 12px; background:var(--surface-muted); border-radius:var(--r-md) }
+.workflow-row .check { display:flex; gap:7px; align-items:center; min-width:0 }
+.workflow-row select { width:auto; max-width:100%; min-height:30px; padding:3px 8px }
+.workflow-row .between > small,.workflow-row details { min-width:0 }
+.workflow-row button.link { white-space:normal; text-align:left; max-width:100% }

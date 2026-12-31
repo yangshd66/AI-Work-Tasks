@@ -4,7 +4,7 @@ import { STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL } from '../requirements
 export interface DeliveryRuntime {
   transport: WorkspaceTransport
   pickDirectory: () => Promise<string>
-  summarize: (text: string) => Promise<string>
+  summarize: (text: string, token?: string) => Promise<string>
 }
 
 type Row = Record<string, unknown>

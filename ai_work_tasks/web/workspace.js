@@ -1266,7 +1266,7 @@ async function navigate(next, key='', creating=false) {
     deliveryMount = window.AIWFrontend.mountDelivery($('#delivery-vue'), {
       transport: featureTransport,
       pickDirectory: async () => (await request('/api/work-tasks/choose-directory', {start:''})).path || '',
-      summarize: async text => (await post('delivery-summary', {facts:JSON.parse(text)})).text
+      summarize: async (text, token) => (await post('delivery-summary', {facts:JSON.parse(text), workflow_token:token})).text
     });
     return;
   }

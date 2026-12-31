@@ -159,7 +159,7 @@ async function pick() {
             <span>未关闭 Bug {{ counts.待修复缺陷 + counts.待回归缺陷 }}</span>
           </button>
         </details>
-        <SummaryPanel v-if="showBrief && rows.length && !busy && !error" :rows="rows" :today="data.today" :summarize="runtime.summarize" />
+        <SummaryPanel v-if="showBrief && rows.length && !busy && !error" :rows="rows" :today="data.today" :summarize="runtime.summarize" :transport="runtime.transport" />
         <div class="dv-line">
           <h3>交付明细 · {{ rows.length }} 项</h3>
           <small>任务完成 {{ numbers.任务完成 }} / {{ numbers.任务总数 }}</small>

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRequirementStore } from '../store'
-import { generate, plan, turnOf } from '../assist'
+import { carryDrafts, generate, plan, turnOf } from '../assist'
 import type { Requirement } from '../domain'
+import type { WorkflowConfig } from '../workflow'
+import WorkflowEditor from './WorkflowEditor.vue'
+import TeamExperience from './TeamExperience.vue'
 
 const props = defineProps<{ req: Requirement; brief: string }>()
 const emit = defineEmits<{ brief: [text: string]; submitNote: [text: string] }>()
@@ -29,7 +32,7 @@ watch(() => props.req.updatedAt, () => {
   ticket++
 })
 
-async function load(reset = false) {
+async function load(reset = false, saved?: WorkflowConfig) {
   if (locked.value || (reset && !window.confirm('按最新需求重新生成步骤？本次未提交的步骤草稿会被替换。'))) return
   const request = ++ticket
   pending.value = true
@@ -37,14 +40,29 @@ async function load(reset = false) {
   try {
     const data = await plan(store.assistTransport, props.req)
     if (request === ticket) {
+      if (saved && session.value) {
+        carryDrafts(session.value, data)
+        message.value = '已更新本阶段的默认流程，已保留启用步骤的草稿。'
+      }
       store.assistDrafts.set(props.req.id, data)
       if (reset) emit('brief', '')
     }
   } catch (e) {
-    if (request === ticket) message.value = (e as Error).message || '读取助手失败，请重试。'
+    if (request === ticket) {
+      if (saved && session.value) session.value.workflow = saved
+      message.value = (saved ? '设置已保存，刷新流程失败。' : '') + ((e as Error).message || '读取助手失败，请重试。')
+    }
   } finally {
     if (request === ticket) pending.value = false
   }
+}
+function insert(text: string) {
+  const current = step.value
+  if (!current || locked.value || stale.value || !text.trim()) return
+  const next = [current.input.trim(), text.trim()].filter(Boolean).join('\n\n')
+  if (next.length > 12000) { message.value = '引用后超过 12000 字，请先精简本步输入。'; return }
+  current.input = next
+  message.value = '经验已加入输入。请核对内容，已有结果不会自动更新。'
 }
 function toggle() {
   open.value = !open.value
@@ -104,6 +122,8 @@ function prepare() {
       <p v-if="!session && pending" role="status">正在读取需求与当前角色的技能…</p>
       <button v-if="!session && !pending" type="button" class="quiet" @click="load()">重新读取</button>
       <template v-if="session && step">
+        <WorkflowEditor v-if="session.workflow" :session="session" :req="req" :disabled="locked || stale"
+          :transport="store.assistTransport" @saved="load(false, $event)" />
         <div class="assist-steps">
           <button v-for="(s, i) in session.steps" :key="s.id" type="button" class="chip" :class="{active: i === session.active}"
             :aria-current="i === session.active ? 'step' : undefined" :disabled="locked" @click="choose(i)">
@@ -127,6 +147,12 @@ function prepare() {
           </div>
           <small class="muted">按勾选顺序使用，最多 8 项。取消再勾选可排到最后。</small>
         </details>
+        <small v-if="step.reason" class="muted">
+          {{ JSON.stringify(step.recommended) === JSON.stringify(step.selected) ? step.reason : '本步已手动调整' }}
+          <button v-if="step.recommended && JSON.stringify(step.recommended) !== JSON.stringify(step.selected)"
+            type="button" class="link" :disabled="locked" @click="step.selected = [...step.recommended]">恢复本步配置</button>
+        </small>
+        <TeamExperience :req="req" :step="step" :disabled="locked || stale" @insert="insert" />
         <label>本步输入{{ step.from ? ' · 已带入「' + step.from + '」结果' : '' }}
           <textarea v-model="step.input" rows="5" maxlength="12000" data-vue="1" :disabled="pending" />
         </label>

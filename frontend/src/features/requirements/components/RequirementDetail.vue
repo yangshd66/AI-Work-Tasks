@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import RoleAssistant from './RoleAssistant.vue'
+import TeamExperience from './TeamExperience.vue'
 import HandoffBrief from './HandoffBrief.vue'
 import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
@@ -219,6 +220,8 @@ async function saveCase() {
     <HandoffBrief v-if="store.live" :req="req" :tasks="tasks" :cases="cases" :bugs="bugs" @tab="tab = $event" />
     <RoleAssistant v-if="canAssist" :key="req.id + ':' + req.stage" :req="req" :brief="brief"
       @brief="brief = $event" @submit-note="fillSubmission" />
+    <TeamExperience v-else-if="store.live && req.teamRevision && !req.archived" :req="req"
+      :disabled="store.busy || !store.sync.online" />
     <section class="req-basics">
       <dl class="facts">
         <div><dt>所属产品</dt><dd>{{ req.productId ? store.productName(req.productId) : req.remoteProductName || (req.remoteProductId ? '禅道产品 #' + req.remoteProductId : '—') }}</dd></div>

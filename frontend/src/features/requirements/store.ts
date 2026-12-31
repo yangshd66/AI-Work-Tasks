@@ -144,7 +144,8 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     return runtime.transport(action, body)
   }
   const assistTransport: WorkspaceTransport = async (action, body) => {
-    if (!runtime || !['requirements-assist-plan', 'requirements-assist-run'].includes(action) ||
+    if (!runtime || !['requirements-assist-plan', 'requirements-assist-run', 'requirements-workflow-save',
+        'requirements-experience-list', 'requirements-experience-save', 'requirements-experience-archive'].includes(action) ||
         !requirement.value || body?.id !== requirement.value.id) throw Error('需求已切换，请刷新。')
     return runtime.transport(action, body)
   }
