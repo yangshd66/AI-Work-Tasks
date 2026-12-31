@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     if: github.event_name != 'release' || !github.event.release.prerelease
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
@@ -24,13 +24,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.13'
+          python-version: '3.13.12'
           architecture: x64
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Prepare desktop dependencies
         run: |
+          python -m venv .venv
+          if ($LASTEXITCODE) { throw 'venv creation failed' }
+          $scripts = (Resolve-Path '.venv\Scripts').Path
+          $scripts >> $env:GITHUB_PATH
+          $env:PATH = "$scripts;$env:PATH"
           python -m pip install -r desktop/requirements.txt
           if ($LASTEXITCODE) { throw 'pip install failed' }
           $available = python -c "from desktop.launch import has_webview2; print(has_webview2())"

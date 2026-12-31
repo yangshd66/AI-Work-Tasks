@@ -9,6 +9,16 @@ import tempfile
 import threading
 import time
 
+# Windowed executables have no stderr. Capture early import failures and stalled
+# startup on a hosted runner, before entering the WebView2 or server test.
+if (__name__ == '__main__' and '--self-test' in sys.argv and getattr(sys, 'frozen', False)
+        and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_TEMP')):
+    import faulthandler
+    sys.stderr = (Path(os.environ['RUNNER_TEMP']) / 'ai-work-self-test.log').open(
+        'w', encoding='utf-8', buffering=1)
+    print('Starting packaged self-test', file=sys.stderr)
+    faulthandler.dump_traceback_later(45, exit=True, file=sys.stderr)
+
 from ai_work_tasks.__main__ import TaskServer, reset_role
 from ai_work_tasks.runtime import APPS, APP_ENV, app_name, now
 from ai_work_tasks.core.project_settings import read_workspace
@@ -388,9 +398,6 @@ if __name__ == '__main__':
             import traceback
             if sys.stderr:
                 traceback.print_exc()
-            elif os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_TEMP'):
-                (Path(os.environ['RUNNER_TEMP']) / 'ai-work-self-test.log').write_text(
-                    traceback.format_exc(), encoding='utf-8')
             os._exit(1)
         print('自测通过。' if code == 0 else '自测未通过。', flush=True)
         # Skip interpreter shutdown: the GUI toolkit's helper threads need not be joined for a test.
