@@ -14,6 +14,10 @@ const requirement = { id: 'R', title: '权限校验', updated_at: 't1' }
 const empty = { tasks: [], cases: [], bugs: [] }
 const task = { id: 'T', req_id: 'R', title: '权限弹窗', status: 'pending' }
 const bug = { id: 'B', req_id: 'R', title: '保存失败', status: 'active', severity: 2 }
+function report(stage: string, to: string, updated_at = 't1') {
+  return { id: 'R', stage, to, updated_at, token: 'round', model: '', preview: '',
+    checks: [{ key: 'owner', level: 'pass', label: '接收人', detail: '已分工' }] }
+}
 const guide = {
   model: 'Codex 默认模型',
   skills: [{ id: 'one', name: '界面', description: '界面检查' }, { id: 'two', name: '接口', description: '校验' }],
@@ -170,8 +174,9 @@ describe('本机需求详情', () => {
     await click('确认用作交接说明')
     expect(transport).toHaveBeenCalledTimes(3)
     expect(root.querySelector('.assist-share')?.textContent).toContain('用测试账号验证权限')
-    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
+    transport.mockResolvedValueOnce(report('dev', 'qa')).mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
     await click('完成并提测')
+    await click('确认并提交测试')
     expect(transport).toHaveBeenLastCalledWith('requirements-transition', expect.objectContaining({
       brief: '用测试账号验证权限', confirm_brief: true, note: '用测试账号验证权限', to: 'qa'
     }))
@@ -190,8 +195,9 @@ describe('本机需求详情', () => {
     await click('确认用作交接说明')
     await click('取消附带')
     await input('.handoff-note textarea', '验证权限')
-    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
+    transport.mockResolvedValueOnce(report('dev', 'qa')).mockResolvedValueOnce({ ...snapshot, requirement: { ...snapshot.requirement, stage: 'qa' } })
     await click('完成并提测')
+    await click('确认并提交测试')
     expect(transport.mock.calls.at(-1)?.[1]).not.toHaveProperty('brief')
     expect(JSON.stringify(transport.mock.calls)).not.toContain('内部记录')
   })
@@ -258,23 +264,27 @@ describe('本机需求详情', () => {
     await input('.ui-actions label:last-of-type input', 'v2')
     const saved = { ...snapshot, requirement: { ...snapshot.requirement, updated_at: 't2' },
       tasks: [{ ...task, kind: 'ui', status: 'done', deliverables: [{ url, version: 'v2', label: '设计稿' }] }] }
-    transport.mockResolvedValueOnce(saved).mockRejectedValueOnce(new Error('移交失败'))
+    transport.mockResolvedValueOnce(report('ui', 'dev')).mockResolvedValueOnce(saved).mockRejectedValueOnce(new Error('移交失败'))
     await click('提交设计')
-    expect(transport).toHaveBeenNthCalledWith(2, 'requirements-task', expect.objectContaining({ task_id: 'T', version: 'v2', deliverable: url }))
+    expect(transport).toHaveBeenLastCalledWith('requirements-preflight', expect.objectContaining({ task_id: 'T', note: 'v2', deliverable: url }))
+    await click('确认并提交设计')
+    expect(transport).toHaveBeenNthCalledWith(3, 'requirements-task', expect.objectContaining({ task_id: 'T', version: 'v2', deliverable: url }))
     expect(store.notice?.text).toBe('移交失败')
-    transport.mockResolvedValueOnce({ ...saved, requirement: { ...saved.requirement, stage: 'dev' } })
+    transport.mockResolvedValueOnce(report('ui', 'dev', 't2')).mockResolvedValueOnce({ ...saved, requirement: { ...saved.requirement, stage: 'dev' } })
     await click('提交设计')
-    expect(transport).toHaveBeenCalledTimes(4)
+    await click('确认并提交设计')
+    expect(transport).toHaveBeenCalledTimes(6)
     expect(transport).toHaveBeenLastCalledWith('requirements-transition', expect.objectContaining({ to: 'dev', expected_updated_at: 't2', deliverable: url }))
     expect(store.requirement?.stage).toBe('dev')
   })
 
   it('无拆分任务也能直接提交设计稿', async () => {
     const { transport, click, input, snapshot } = await mount('ui')
-    transport.mockResolvedValueOnce({ ...snapshot, requirement: { ...requirement, stage: 'dev' } })
+    transport.mockResolvedValueOnce(report('ui', 'dev')).mockResolvedValueOnce({ ...snapshot, requirement: { ...requirement, stage: 'dev' } })
     await input('input[type=url]', 'https://design.test/r')
     await click('提交设计')
-    expect(transport).toHaveBeenCalledTimes(2)
+    await click('确认并提交设计')
+    expect(transport).toHaveBeenCalledTimes(3)
     expect(transport).toHaveBeenLastCalledWith('requirements-transition', expect.objectContaining({ to: 'dev', deliverable: 'https://design.test/r' }))
   })
 
@@ -345,5 +355,105 @@ describe('本机需求详情', () => {
     const { root } = await mount('product', {}, { stage: 'acceptance', needs_ui: false })
     expect(root.textContent).toContain('退回研发')
     expect(root.textContent).not.toContain('退回 UI')
+  })
+})
+
+describe('正式交接前检查', () => {
+  it('产品可复查阻塞项，纯后端跳过设计仍需明确确认', async () => {
+    const { transport, click, root, button, snapshot } = await mount('product', {}, { stage:'handoff', needs_ui:false })
+    const first = report('handoff', 'dev')
+    transport.mockResolvedValueOnce({ ...first, checks:[{ key:'scope', label:'范围', level:'block', detail:'缺少验收条件' }] })
+    await click('无需设计')
+    expect(button('确认进入研发').disabled).toBe(true)
+    expect(root.textContent).toContain('缺少验收条件')
+    transport.mockResolvedValueOnce({ ...first, checks:[{ key:'owner', label:'交接人', level:'unknown', detail:'待补分工' }] })
+    await click('重新检查')
+    expect(button('确认进入研发').disabled).toBe(false)
+    expect(transport).toHaveBeenCalledTimes(3)
+    transport.mockResolvedValueOnce({ ...snapshot, requirement:{ ...snapshot.requirement, stage:'dev' } })
+    await click('确认进入研发')
+    expect(transport).toHaveBeenLastCalledWith('requirements-transition', expect.objectContaining({ to:'dev' }))
+  })
+
+  it('未满足提测条件仍可查看原因，修改说明后旧报告失效', async () => {
+    const { transport, click, root, input, button } = await mount('dev')
+    transport.mockResolvedValueOnce(report('dev', 'qa'))
+    expect(button('完成并提测').disabled).toBe(true)
+    await click('交付检查')
+    expect(button('确认并提交测试').disabled).toBe(true)
+    await input('.handoff-note textarea', '核对校验')
+    expect(root.querySelector('.req-check')).toBeNull()
+    transport.mockResolvedValueOnce(report('dev', 'qa', 'outdated'))
+    await click('完成并提测')
+    expect(button('确认并提交测试').disabled).toBe(true)
+    expect(root.querySelector('.req-check')?.textContent).toContain('重新检查')
+    await click('返回修改')
+    expect(root.querySelector<HTMLTextAreaElement>('.handoff-note textarea')?.value).toBe('核对校验')
+  })
+
+  it('最后一个测试任务在人工确认后才完成，取消、预检失败和重复点击均不提前写入', async () => {
+    const tasks = [{ ...task, kind:'test' }]
+    const { transport, click, button, snapshot } = await mount('qa', {
+      tasks, cases:[{ id:'C', task_id:'T', req_id:'R', status:'pass', title:'提交表单' }]
+    })
+    transport.mockRejectedValueOnce(Error('检查暂不可用')).mockResolvedValueOnce(report('qa', 'acceptance'))
+    await click('测试通过')
+    expect(button('确认提交验收').disabled).toBe(true)
+    await click('重新检查')
+    await click('返回修改')
+    expect(transport.mock.calls.map(c => c[0])).toEqual(['requirements-list','requirements-preflight','requirements-preflight'])
+    transport.mockResolvedValueOnce(report('qa', 'acceptance'))
+    await click('测试通过')
+    expect(transport).toHaveBeenLastCalledWith('requirements-preflight', expect.objectContaining({ to:'acceptance', task_id:'T' }))
+    transport.mockResolvedValueOnce({ ...snapshot, tasks:[{ ...task, kind:'test', status:'done' }],
+      requirement:{ ...snapshot.requirement, updated_at:'t2' } }).mockResolvedValueOnce({
+        ...snapshot, requirement:{ ...snapshot.requirement, stage:'acceptance', updated_at:'t3' }
+      })
+    const submit = button('确认提交验收')
+    submit.click()
+    submit.click()
+    await vi.waitFor(() => expect(transport).toHaveBeenLastCalledWith('requirements-transition',
+      expect.objectContaining({ to:'acceptance', expected_updated_at:'t2' })))
+    expect(transport.mock.calls.filter(c => c[0] === 'requirements-task')).toHaveLength(1)
+  })
+
+  it('只按需查禅道和 AI，预览不带入需求正文，取消、重试和修改材料均可恢复', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+    const { root, transport, click, input, button } = await mount('dev', {}, { doc:{ goal:'不发送的内容' } })
+    await input('.handoff-note textarea', '按步骤回归')
+    transport.mockResolvedValueOnce({ ...report('dev','qa'), model:'Codex', preview:'规则 1 项', quality_available:true })
+    await click('完成并提测')
+    expect(transport).toHaveBeenCalledTimes(2)
+    expect(root.querySelector('.req-check pre')?.textContent).toBe('规则 1 项')
+    expect(root.querySelector<HTMLTextAreaElement>('.req-check textarea')?.value).toBe('')
+    await input('.req-check textarea', '只看表单')
+    await click('发送给 AI 复核')
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(transport).toHaveBeenCalledTimes(2)
+    transport.mockResolvedValueOnce({ token:'round', checks:[{ key:'risk', level:'warn', label:'回归', detail:'待回归 3 项' }] })
+    await click('核对禅道')
+    expect(root.textContent).toContain('待回归 3 项')
+    expect(transport.mock.calls.at(-1)?.[1]).not.toHaveProperty('context')
+    transport.mockRejectedValueOnce(Error('模型离线'))
+    await click('发送给 AI 复核')
+    expect(root.textContent).toContain('模型离线')
+    expect(button('确认并提交测试').disabled).toBe(false)
+    transport.mockResolvedValueOnce({ token:'round', text:'建议补充边界条件' })
+    await click('发送给 AI 复核')
+    expect(transport).toHaveBeenLastCalledWith('requirements-preflight-ai',
+      expect.objectContaining({ context:'只看表单', token:'round', confirm:true }))
+    expect(JSON.stringify(transport.mock.calls.at(-1))).not.toMatch(/不发送的内容|待回归 3 项/)
+    expect(root.textContent).toContain('建议补充边界条件')
+    await input('.req-check textarea', '查询')
+    expect(root.textContent).not.toContain('建议补充边界条件')
+  })
+
+  it('待协作的设计稿先单独保存，最后一稿才会触发预检', async () => {
+    const tasks = [{ ...task, kind:'ui' }, { ...task, kind:'ui', id:'T2' }]
+    const { transport, input, click, snapshot } = await mount('ui', { tasks })
+    transport.mockResolvedValueOnce({ ...snapshot, tasks:[{ ...tasks[0], status:'done' }, tasks[1]] })
+    await input('input[type=url]', 'https://design.test/r')
+    await click('提交当前设计稿')
+    expect(transport.mock.calls.map(c => c[0])).toEqual(['requirements-list','requirements-task'])
   })
 })

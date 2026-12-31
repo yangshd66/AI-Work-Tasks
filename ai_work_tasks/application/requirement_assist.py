@@ -10,24 +10,30 @@ from ai_work_tasks.domain.requirements import OWNER
 from ai_work_tasks.integrations import workspace_skills
 
 
-STALE = '需求或团队版本已变化，请同步后重新打开助手。'
+STALE = '需求或团队版本已变化，请同步后重试。'
 LIMIT = 12000
 
 
 def _current(service, body):
     local = service.check(bindings=True)
+    data, state, config = service.read()
+    item = service.project(data, state, local, 'requirements-get', body)
+    check_stage(service, body, item, state, config)
+    return item, local.get('defaults', {}).get('skills', {}).get(service.role)
+
+
+def check_stage(service, body, item, state, config):
+    """Read-only assistants and preflight checks belong to the current stage's assignees."""
     if body.get('role') != service.role:
         raise FileExistsError('当前角色已变化，请刷新。')
-    item = service.listing('requirements-get', body)
     req = item['requirement']
     if not body.get('expected_updated_at') or req.get('updated_at') != body['expected_updated_at']:
         raise FileExistsError(STALE)
     if req.get('archived') or req['stage'] == 'done' or OWNER.get(req['stage']) != service.role:
-        raise ValueError('仅当前处理阶段的角色可以使用助手。')
+        raise ValueError('仅当前阶段的处理角色可以执行此操作。')
     if not req['handoff']['can_work']:
         raise ValueError('当前阶段的分工不属于你的账号。')
     if req.get('team_id'):
-        _, state, config = service.read()
         if not state.get('online') or req['team_id'] != config.get('team_id'):
             raise FileExistsError('共享目录离线，请重新同步。')
         try:
@@ -36,7 +42,6 @@ def _current(service, body):
             raise FileExistsError('团队需求暂不可读，请重新同步。') from None
         if revision != req.get('team_revision'):
             raise FileExistsError(STALE)
-    return item, local.get('defaults', {}).get('skills', {}).get(service.role)
 
 
 def _setup(service, item, defaults, name, body):

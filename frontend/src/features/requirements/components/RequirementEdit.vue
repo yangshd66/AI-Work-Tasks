@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownBody from '../../chat/components/MarkdownBody.vue'
 import AiPanel from './AiPanel.vue'
+import PreflightDialog from './PreflightDialog.vue'
 import { useRequirements } from '../context'
 import { DOC_SECTIONS, REQ_STAGES, STAGE_LABEL, missingForSubmit, type Requirement, type RequirementDoc } from '../domain'
 
@@ -25,6 +26,9 @@ const active = ref<keyof RequirementDoc>(DOC_SECTIONS[0]?.key || 'background')
 const saving = ref(false)
 const saveError = ref('')
 const dirty = ref(!!draft.value)
+const checking = ref(false)
+const forward = computed(() => store.live && source.value && !dirty.value && !outdated.value
+  ? store.optionsFor(source.value, store.role).find(o => o.kind !== 'reject') : undefined)
 
 function emptyDoc(): RequirementDoc { return { background: '', goal: '', scenarios: '', features: '', pages: '', rules: '', exceptions: '', acceptance: '', attachments: '' } }
 function pickBasics(r: Requirement | null, d: Partial<Requirement> | null | undefined) {
@@ -104,6 +108,11 @@ async function save(level: 'draft' | 'review' | 'handoff') {
     delete store.drafts[key]
     dirty.value = false
     if (level !== 'draft') {
+      if (store.live) {
+        if (forward.value) checking.value = true
+        else saveError.value = '已保存，请返回详情核对当前阶段。'
+        return
+      }
       const target = level === 'review' ? 'review' : basics.value.needsUi ? 'ui' : 'dev'
       const ok = await store.act({ action: level === 'review' ? '提交评审' : '交接', to: target })
       if (!ok) { saveError.value = store.notice?.text || '已保存，流转未完成。'; return }
@@ -112,6 +121,12 @@ async function save(level: 'draft' | 'review' | 'handoff') {
   } catch (e) { saveError.value = (e as Error).message }
   finally { saving.value = false }
 }
+async function confirmSaved() {
+  checking.value = false
+  if (!store.live || !forward.value || saving.value || store.busy) return
+  if (await store.act(forward.value)) emit('saved')
+  else saveError.value = store.notice?.text || '已保存，流转未完成。'
+}
 function leavePage() {
   if (saving.value || (dirty.value && !confirm('当前修改只在本次会话暂存，确认离开？'))) return
   emit('close')
@@ -119,6 +134,8 @@ function leavePage() {
 </script>
 <template>
   <div class="page req-edit">
+    <PreflightDialog v-if="checking && source && forward" :req="source" :option="forward" saved
+      @close="checking = false" @accept="confirmSaved" />
     <nav class="crumbs" aria-label="面包屑">
       <button type="button" class="link" @click="leavePage">{{ source ? source.code : '新建需求' }}</button><span>/</span><span>编辑</span>
       <span v-if="afterHandoff" class="tag ui">交接后修改 · 将保存为新版本</span>

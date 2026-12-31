@@ -79,6 +79,10 @@ class Collaboration:
     def listing(self, name='requirements-list', body=None):
         data, state, _ = self.read()
         local = self.check()
+        return self.project(data, state, local, name, body)
+
+    def project(self, data, state, local, name, body):
+        """Project a disposable snapshot using the same visibility rules as the workspace."""
         result = merge.response(data, self.scope, state, name, body or {'archived': True}, now().date().isoformat())
         project_response(result, self.role, self.actor)
         if self.role == 'dev':
@@ -339,6 +343,9 @@ class Collaboration:
         return dict(key=key)
 
     def run(self, name, body):
+        if name in ('requirements-preflight', 'requirements-preflight-ai', 'requirements-preflight-quality'):
+            from ai_work_tasks.application import requirement_preflight
+            return requirement_preflight.action(self, name, body)
         if name == 'requirements-receipt':
             return self.receipt(body)
         if name == 'requirements-inbox-advice':

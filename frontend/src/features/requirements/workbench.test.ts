@@ -144,3 +144,16 @@ it('预览测试页和研发详情没有真实读取或任务跳转入口', asyn
   expect(root.textContent).not.toContain('确认接手')
   expect(root.textContent).not.toContain('刷新回执')
 })
+
+it('产品编辑页保存成功后按新版本预检，取消不会提交评审', async () => {
+  const req = { ...draft, owner:'pm', product_id:'p' }
+  const { root, click, transport } = await mount('product', 'edit:r', { ...data, requirements:[req] })
+  transport.mockResolvedValueOnce({ ...data, requirement:{ ...req, updated_at:'t2' } })
+    .mockResolvedValueOnce({ id:'r', updated_at:'t2', stage:'draft', to:'review', token:'one', model:'', preview:'',
+      checks:[{ key:'owner', level:'pass', label:'接收人', detail:'已分工' }] })
+  await click('保存并提交评审')
+  expect(transport).toHaveBeenLastCalledWith('requirements-preflight', expect.objectContaining({ expected_updated_at:'t2', to:'review' }))
+  expect(root.textContent).toContain('已保存修改，确认后才会流转')
+  await click('返回修改')
+  expect(transport.mock.calls.map(c => c[0])).toEqual(['requirements-list','requirements-save','requirements-preflight'])
+})

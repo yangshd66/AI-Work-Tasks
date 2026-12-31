@@ -4,6 +4,7 @@ import RoleAssistant from './RoleAssistant.vue'
 import TeamExperience from './TeamExperience.vue'
 import HandoffBrief from './HandoffBrief.vue'
 import ReceiptPanel from './ReceiptPanel.vue'
+import PreflightDialog from './PreflightDialog.vue'
 import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import DeliverableLink from './DeliverableLink.vue'
@@ -112,11 +113,6 @@ const devReady = computed(() => {
   if (h?.activeBugs) return { ok:false, missing:'还有 ' + h.activeBugs + ' 个 Bug 未解决，请先完成修复。' }
   return tasksReady(tasks.value, 'dev')
 })
-async function submitBuild() {
-  const text = submission.value.trim()
-  if (store.busy || !devReady.value.ok || (store.live && !text)) return
-  if (await store.act({ action:'提交测试', to:'qa', kind:'forward' }, text, '', brief.value)) submission.value = ''
-}
 const qaEditing = computed(() => store.live && (newBug.value || !!caseDraft.value))
 const qaBlock = computed(() => {
   if (qaEditing.value) return '请先保存或取消正在编辑的用例与 Bug。'
@@ -128,25 +124,68 @@ const qaBlock = computed(() => {
   if (testTasks.value.length > 1 && testTasks.value.some(t => t.status !== 'done')) return '请先完成各项测试任务。'
   return ''
 })
+const devBlock = computed(() => {
+  if (!devReady.value.ok) return devReady.value.missing
+  if (activeBugs.value.length) return '请先在「测试验收」中处理未解决的 Bug。'
+  return store.live && !submission.value.trim() ? '请填写本轮提测说明。' : ''
+})
+const checking = ref(false)
+const forward = computed(() => canAssist.value && req.value
+  ? store.optionsFor(req.value, store.role).find(o => o.kind !== 'reject') : undefined)
+const designUrl = computed(() => uiTask.value || !uiTasks.value.length ? designLink.value.trim() : lastDesign.value?.url || '')
+const passSummary = computed(() => `用例 ${cases.value.filter(c => c.status === 'pass').length}/${cases.value.length} 通过`)
+const pendingCount = computed(() => uiTasks.value.filter(t => t.status !== 'done').length)
+// These are proposed writes only. No task status changes while the report is open.
+const planned = computed(() => {
+  if (store.role === 'ui') return {
+    taskId: pendingCount.value === 1 ? uiTask.value?.id : '', note: designVersion.value.trim(), deliverable: designUrl.value,
+    hold: pendingCount.value > 1 || (pendingDesigns.value && !uiTask.value) ? '请先完成其余设计任务。' : ''
+  }
+  if (store.role === 'qa') return {
+    taskId: testTasks.value.length === 1 && testTask.value?.status !== 'done' ? testTask.value?.id : '',
+    deliverable: passSummary.value, hold: qaBlock.value
+  }
+  if (store.role === 'dev') return { note: submission.value.trim(), hold: devBlock.value }
+  return {}
+})
+function openCheck() {
+  if (store.live && !store.busy && !store.loading && forward.value) checking.value = true
+}
+function acceptCheck() {
+  const opt = forward.value
+  checking.value = false
+  if (!store.live || !opt || store.busy || store.loading || planned.value.hold) return
+  if (store.role === 'dev') return submitBuild()
+  if (store.role === 'qa') return submitTest()
+  if (store.role === 'ui') return submitDesign(true)
+  return store.act(opt, '', '', brief.value)
+}
+async function submitBuild() {
+  const text = submission.value.trim()
+  if (store.busy || devBlock.value) return
+  if (await store.act({ action:'提交测试', to:'qa', kind:'forward' }, text, '', brief.value)) submission.value = ''
+}
 const roleLabel = (r: 'product' | 'ui' | 'dev' | 'qa') => ({ product: '产品', ui: 'UI', dev: '研发', qa: '测试' })[r]
 
 function act(opt: TransitionOption) {
   if (!req.value || store.busy) return
   if (opt.needsNote) { rejecting.value = opt; note.value = ''; return }
-  void store.act(opt, '', '', brief.value)
+  if (store.live) return openCheck()
+  void store.act(opt)
 }
 async function confirmReject() {
   if (!rejecting.value || !req.value || store.busy) return
   if (await store.act(rejecting.value, note.value, '', brief.value)) rejecting.value = null
 }
-async function submitDesign() {
+async function submitDesign(confirmed = false) {
   if (!req.value || store.busy) return
   // A failed transition after the task was saved can be retried without duplicating the version.
   const task = uiTask.value
-  const link = task || !uiTasks.value.length ? designLink.value.trim() : lastDesign.value?.url || ''
+  const link = designUrl.value
   const version = designVersion.value.trim()
   if (!link) { store.notice = { text: '请填写设计稿链接。', error: true }; return }
   if (!/^https?:\/\//i.test(link)) { store.notice = { text: '请使用 http 或 https 设计稿链接。', error: true }; return }
+  if (store.live && !confirmed && pendingCount.value <= 1) return openCheck()
   if (task) {
     if (store.live) {
       if (!await store.setTaskStatus(task, 'done', link, version)) return
@@ -171,7 +210,7 @@ async function markDev(t: SplitTask) {
 async function submitTest() {
   if (store.busy || qaBlock.value) return
   if (testTask.value && testTask.value.status !== 'done' && await store.setTaskStatus(testTask.value, 'done', '') === false) return
-  await store.act({ action: '测试通过', to: 'acceptance', kind: 'forward' }, '', `用例 ${cases.value.filter(c => c.status === 'pass').length}/${cases.value.length} 通过`, brief.value)
+  await store.act({ action: '测试通过', to: 'acceptance', kind: 'forward' }, '', passSummary.value, brief.value)
 }
 async function addBugNow() {
   if (!req.value || !bugTitle.value.trim() || store.busy) return
@@ -213,6 +252,7 @@ async function saveCase() {
         <span v-if="req.version > 1" class="muted">v{{ req.version }} · 交接后修改</span>
       </div>
       <div v-if="!blocked" class="row-actions req-actions">
+        <button v-if="store.live && forward" type="button" class="quiet" :disabled="store.busy || store.loading" @click="openCheck">交付检查</button>
         <button v-if="canEdit" type="button" class="quiet" @click="store.open('edit', { kind: 'edit', id: req.id })">{{ '编辑' }}</button>
         <button v-if="canSplit" type="button" class="quiet" @click="store.open('split', { kind: 'split', id: req.id })">{{ '拆分任务' }}</button>
         <button v-if="store.role === 'product' && !req.archived" type="button" class="quiet" :disabled="store.busy" @click="store.archive(req, true)">{{ '归档' }}</button>
@@ -291,7 +331,7 @@ async function saveCase() {
             <label>版本号<input data-vue="1" v-model="designVersion" placeholder="v1.0" /></label>
           </template>
           <div class="row-actions">
-            <button type="button" class="primary" :disabled="store.busy || (pendingDesigns && !uiTask)" @click="submitDesign">{{ uiTasks.filter(t => t.status !== 'done').length > 1 ? '提交当前设计稿' : '提交设计' }}</button>
+            <button type="button" class="primary" :disabled="store.busy || (pendingDesigns && !uiTask)" @click="submitDesign()">{{ pendingCount > 1 ? '提交当前设计稿' : '提交设计' }}</button>
           </div>
         </div>
         <p v-else-if="store.role === 'ui'" class="muted">需求当前处于「{{ STAGE_LABEL[req.stage] }}」。</p>
@@ -333,8 +373,8 @@ async function saveCase() {
         <label v-if="store.live" class="handoff-note">提测说明
           <textarea v-model="submission" data-vue="1" rows="2" maxlength="2000" placeholder="本轮改动、测试环境或版本、验证步骤及重点回归范围"></textarea>
         </label>
-        <p class="muted">{{ !devReady.ok ? devReady.missing : activeBugs.length ? '请先在「测试验收」中处理未解决的 Bug。' : store.live && !submission.trim() ? '请填写本轮提测说明。' : '可以提交测试。' }}</p>
-        <button type="button" class="primary" :disabled="store.busy || !devReady.ok || !!activeBugs.length || (store.live && !submission.trim())" @click="submitBuild">完成并提测</button>
+        <p class="muted">{{ devBlock || '可以提交测试。' }}</p>
+        <button type="button" class="primary" :disabled="store.busy || !!devBlock" @click="store.live ? openCheck() : submitBuild()">完成并提测</button>
       </div>
       <p v-if="!devRows.length" class="muted">尚未单独拆分研发任务。</p>
     </section>
@@ -431,7 +471,7 @@ async function saveCase() {
         <p class="muted">{{ qaBlock || '可以提交产品验收。' }}</p>
         <div class="row-actions">
           <button type="button" class="danger" :disabled="store.busy || qaEditing" @click="act({ action: '退回研发', to: 'dev', needsNote: true, kind: 'reject' })">退回研发</button>
-          <button type="button" class="primary" :disabled="store.busy || !!qaBlock" @click="submitTest">测试通过</button>
+          <button type="button" class="primary" :disabled="store.busy || !!qaBlock" @click="store.live ? openCheck() : submitTest()">测试通过</button>
         </div>
       </div>
     </section>
@@ -449,6 +489,8 @@ async function saveCase() {
       </ol>
     </section>
 
+    <PreflightDialog v-if="checking && forward" :req="req" :option="forward" :brief="brief" v-bind="planned"
+      @close="checking = false" @accept="acceptCheck" />
     <div v-if="rejecting" class="modal-mask" data-vue="1" @click.self="rejecting = null">
       <section class="dialog" role="dialog" aria-modal="true" aria-label="退回">
         <header><h2>{{ rejecting.action }}</h2></header>

@@ -1,0 +1,16 @@
+.dialog.req-check { width:min(650px,100%); min-width:0; overflow-wrap:anywhere; gap:14px; overflow:hidden }
+.req-check header,.req-check .between { flex-wrap:wrap; gap:8px }
+.req-check .check-body { min-height:0; display:grid; gap:12px; overflow:auto; padding-right:4px }
+.req-check .check-list { display:grid; gap:10px; margin:0; padding:0; list-style:none }
+.req-check .check-list li { display:grid; grid-template-columns:60px minmax(0,1fr); align-items:start; gap:8px }
+.req-check .check-list p { margin:0; color:var(--muted); font-size:13px }
+.req-check .check-list span { padding:2px 0; color:var(--muted); font-size:13px; font-weight:600 }
+.req-check .check-list [data-level=block] { color:var(--danger) }
+.req-check .check-list [data-level=warn] { color:var(--warn) }
+.req-check .check-list [data-level=pass] { color:var(--project-green) }
+.req-check details { min-width:0; border-top:1px solid var(--line); padding-top:10px }
+.req-check summary { cursor:pointer; font-weight:550 }
+.req-check details[open] summary { margin-bottom:10px }
+.req-check .ai-input { display:grid; gap:10px; min-width:0 }
+.req-check pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; margin:0; padding:10px; background:var(--surface-muted); border-radius:var(--r-md) }
+.req-check textarea { width:100%; min-width:0; resize:vertical }
