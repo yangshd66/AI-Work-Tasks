@@ -270,9 +270,14 @@ function showRequirements() {
   const content = $('#content');
   content.innerHTML = '<div id="requirements-vue"></div>';
   requirementMount = window.AIWFrontend.mountRequirements($('#requirements-vue'), icons, {
-    role: currentRole(), actor: state.connections?.zentao_user || '', profiles: profileRows()
+    role: currentRole(), actor: state.connections?.zentao_account || state.connections?.zentao_user || '',
+    site: state.connections?.zentao_url || '', profiles: profileRows()
   }, {
     transport: featureTransport,
+    async pickDirectory(start) {
+      const picked = await request('/api/work-tasks/choose-directory', {start});
+      return picked.path || '';
+    },
     select(next, key) {
       if (!usesRequirements(next)) return;
       const leavingForm = /^(edit|split):/.test(requirementKey);
@@ -4308,6 +4313,7 @@ async function afterSyncAll() {
   state = await load();
   board = overview = null;
   syncShellSnapshot();
+  void requirementMount?.refreshBindings();
   if (dashboardMount) { dashboardMount.update(dashboardSeed()); void dashboardMount.refresh(true); }
   if (tasksMount) tasksMount.update(tasksSeed());
   if (bugsMount) { bugsMount.update(bugsSeed()); void bugsMount.refresh(true); }

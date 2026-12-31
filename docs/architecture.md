@@ -115,26 +115,44 @@ Cursor、Claude Code、CodeBuddy 和 DeepSeek Harness 通过工作台续接。�
 
 **测试。** `tests/test_development.py`（解析 / 交付状态 / 人工绑定 / MR 归属 / 记录 / 上下文）、`tests/test_summaries.py`（8 小节来源 / 模型改写 / 缓存 / 日报周报 / 工时估算与锁定 / `Workspace.action` 全链路：建议 → 采纳不重复、锁定不建议、报告工时与状态一致、草稿保存删除）；`frontend/src/legacy/shell.test.ts` 覆盖任务详情挂载 / 卸载研发块与 `#/reports`。
 
-## 多角色工作台与本机需求（8.2）
+## 多角色工作台与需求协作（8.3）
 
 **角色与入口。** 员工端在首次配置后锁定角色。`features/roles/index.ts` 的 `workPages` 定义正式菜单，`pagesOf` 定义示例菜单。壳层用 `usesRequirementPage` 判断页面是否适合绑定角色，越界地址回到该角色首页。管理员沿用原有入口。
 
-| 角色 | 正式页面 | 可操作的本机记录 |
+| 角色 | 正式页面 | 需求操作 |
 |---|---|---|
 | 产品经理 | 工作台、我的需求 `#/mine`、需求池 `#/pool`、项目 | 起草、查询、编辑、复制、归档与恢复、任务拆分、评审、交接、验收和确认发布 |
 | UI 设计 | 工作台、我的设计任务 `#/designs` | 开始任务，提交设计稿链接和版本 |
 | 研发 | 原工作台、我的任务、需求协作 `#/collaboration`、Bug、项目 | 登记交付、标记修复、提交测试 |
 | 测试 | 工作台、我的测试任务 `#/tests`、Bug | 维护用例与执行结果、登记缺陷、退回研发、回归、提交验收 |
 
-各角色保留会话、设置和原有禅道任务入口。产品、UI、测试菜单把原任务页标为「禅道任务」。研发的「需求协作」展示本机需求的研发阶段和相关缺陷，独立于原有禅道任务和 Bug 列表。
+各角色保留会话、设置和原有禅道任务入口。产品、UI、测试菜单把原任务页标为「禅道任务」。研发的「需求协作」展示本机和已共享需求的研发阶段和相关缺陷，独立于原有禅道任务和 Bug 列表。
 
 **正式页面。** `workspace.js` 将本机角色、产品项目目录和已有请求通道交给 `mountRequirements`。详情、编辑和拆分沿用当前列表路径，后缀分别为 `/<id>`、`/edit:<id>`、`/split:<id>`。保存新需求后替换编辑地址。共享组件通过 `requirementContext` 获得正式 Pinia store。切页时卸载应用并忽略迟到的响应，角色或账号变化时清除暂存内容。编辑输入在本次会话内暂存，点击保存才写入磁盘。
 
-**读写边界。** `Workspace.requirement_action` 核对本机绑定角色，`application/requirements.py` 处理动作和关联记录，`domain/requirements.py` 负责阶段校验。数据目录内的 `需求.json` 保存 requirements、tasks、cases、bugs 四组记录。产品和项目使用本机目录 ID。当前没有跨数据目录的交接通道，其他设备不会收到这些记录。需求修改、任务拆分、提测、回归和确认发布均不触发禅道写回、GitLab 操作或实际发布。
+**读写边界。** `Workspace.requirement_action` 通过 `application/requirement_sync.py` 核对绑定角色、连接和本机项目。原有 `application/requirements.py` 和 `domain/requirements.py` 继续处理关联记录和阶段校验。`需求.json` 在 requirements、tasks、cases、bugs 之外按禅道站点和账号保存 sync_states。旧文件首次同步时按需补充。普通草稿仍保存在本机。需求修改、任务拆分、提测、回归和确认发布均不触发禅道写回、GitLab 操作或实际发布。
 
 - `requirements-list/get` 读取需求及其关联记录。写操作包括 `requirements-save/split/archive/transition/task/case/bug`。正式页面提交 `expected_updated_at`，服务端在文件锁内比对版本，冲突时保留原文件。成功后原子写入并返回该需求及其完整子记录。日志中的操作者取自本机配置。
 - 拆分需先预览并确认。校验任务负责人和依赖关系，已有交付、处理中任务、用例或缺陷时禁止整体覆盖。取消 UI 设计前须移除已有设计任务。交接后修改正文会保留旧版本。
 - 退回须填写原因并重新打开对应任务。设计稿使用网页链接。研发提测前须完成研发任务并修复活动缺陷。测试提交验收前须完成测试任务，已有用例全部通过，缺陷全部回归关闭。归档后只允许恢复，确认发布后保留只读记录。
+
+### 跨设备交接与远端确认
+
+1. 各设备从列表用 `requirements-team-set` 选择同一挂载目录。站点摘要区分目录，随机团队标识防止断挂后误连。产品经理用 `requirements-team-share` 逐条确认共享。团队文件只保存允许的业务字段，按禅道产品、项目或执行编号转换本机 ID，不共享本机工作区路径、配置或登录信息。缺少唯一映射时仍保留远端编号，创建任务前要核对本机绑定。
+2. `requirement_team.py` 使用同一文件系统上的排他建目录、版本比对和原子替换。要求共享盘支持这些语义。单条快照含历史最多 8 MB，冲突先刷新，损坏或不可用时保留缓存。停用只隐藏记录，归档和恢复随共享保存。权限由共享目录控制，应用角色约束操作入口。若写入机器异常退出后持续提示正在保存，管理员应先确认无人写入，再检查残留的 `.writing` 目录。
+3. 可见的正式列表打开时先读本机，每 30 秒检查团队更新，每 3 分钟同时读取禅道。编辑、详情、拆分和角色预览不轮询。手动「立即同步」执行 `requirements-sync`，仅刷新团队用 `requirements-team-refresh`。禅道适配器按本人指派和已绑定产品读取，每轮最多 20 个产品、每产品 20 页，另可补查 5 条需求和 20 项关联任务。超限或部分失败时提示并保留旧数据。未返回的记录不会被当作删除。
+4. `requirement_merge.py` 仅更新未编辑的自动导入稿。若团队已有相同禅道需求，优先合并未改动的导入稿，保留有修改的冲突项。远端状态单独显示，不推进本地阶段。手动关联或解除用 `requirements-story-bind`。已创建或待核对的任务锁定需求关联和重新拆分。
+5. `requirement_publish.py` 仅允许产品经理逐项写回。`requirements-publish-preview` 核实归属，生成 5 分钟有效的单次预览票据。`requirements-publish-confirm` 再次校验账号、团队、版本和服务端计划，先持久化待核验标记，再提交创建。未知结果不会重发。`requirements-publish-reconcile` 按编号核对原始任务信息后关联，确实未创建时可在 5 分钟后经二次确认用 `requirements-publish-clear` 解除标记。无需修改团队文件。
+
+### 禅道接口扩展
+
+| 接口变化 | 调整位置 | 必须保留的行为 |
+| --- | --- | --- |
+| 现有接口增加正文或自定义字段 | `integrations/zentao_tasks.py` 的 `ZenTao.STORY_DOCUMENT_FIELDS` 支持别名元组，如 `'goal': ('businessGoal',)`。也接受顶层或 `doc` 下的标准字段 | 只映射 `DOC_SECTIONS` 中的文本字段，去除 HTML，缺失值不清空已有正文 |
+| 更换列表、详情或批量读取接口 | 在应用创建 `Workspace(..., requirement_adapter=...)` 时注入适配器，默认实现为 `application/requirement_zentao.py`。可用 `connect(root)` 替换客户端，保留 `base` 和 `account`。`pull(client, profiles, data, reuse=...)` 返回 stories、tasks、warnings | 禅道编号统一为十进制字符串。只传标准化业务字段，不能把完整响应交给页面或共享盘。账号和站点须与当前连接一致 |
+| 更换建任务接口 | 适配器实现 `task_plan`、`verify_plan`、`create_task`、`verify_created`。只改传输时可复用现有计划和核验 | 不绕过预览、确认、归属和版本校验。若将来支持编辑需求、回写 Bug 或流程，逐项增加独立预览与确认，再开放入口 |
+
+接口适配由应用代码决定。共享文件和前端请求不能指定动态模块或远端地址。使用 `tests/test_requirement_zentao.py` 验证自定义字段及分页，`test_requirement_publish.py` 验证可替换接口、跨设备关联和未知结果恢复，`test_requirement_team*.py` 验证共享盘读写与多角色冲突。
 
 **角色预览。** 左下角角色菜单通过 `aiw:preview` 进入、切换、重置或退出预览。壳层保存进入前的页面、选中项和滚动位置。预览使用独立的 `features/preview/store.ts` 与内存示例，不注入正式需求接口，退出后恢复原页面。AI 产品经理助手仅在预览中提供模拟结果。可以在同一次预览中切换角色演练全流程，实际绑定保持不变。
 

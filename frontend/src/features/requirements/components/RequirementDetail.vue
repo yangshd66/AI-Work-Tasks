@@ -23,14 +23,20 @@ const bugTaskId = ref('')
 const bugSeverity = ref<1 | 2 | 3 | 4>(2)
 const caseDraft = ref<TestCase | null>(null)
 const req = computed(() => store.requirements.find(r => r.id === props.reqId) || null)
-const currentStage = computed(() => !req.value?.archived && req.value?.stage === store.role)
+const tasks = computed(() => store.tasksOf(props.reqId))
+const blocked = computed(() => {
+  if (!store.live) return ''
+  if (req.value?.teamRevision && !store.sync.online) return '团队目录离线，当前只读。请恢复连接后点击「立即同步」。'
+  if (tasks.value.some(t => t.publishId && !t.remoteId)) return '有任务的创建结果待核验，请产品经理在「协作与禅道」中核对禅道任务编号。'
+  return ''
+})
+const currentStage = computed(() => !blocked.value && !req.value?.archived && req.value?.stage === store.role)
 const options = computed(() => {
-  if (!req.value || req.value.archived) return []
+  if (!req.value || req.value.archived || blocked.value) return []
   // Each role's forward action lives in its tab, next to the checks it depends on.
   return store.optionsFor(req.value, store.role).filter(o =>
     store.role === 'product' || (o.kind === 'reject' && store.role !== 'qa'))
 })
-const tasks = computed(() => store.tasksOf(props.reqId))
 const devTasks = computed(() => tasks.value.filter(t => t.kind === 'frontend' || t.kind === 'backend'))
 const cases = computed(() => store.casesOf(props.reqId))
 const bugs = computed(() => store.bugsOf(props.reqId))
@@ -46,9 +52,9 @@ const designVersions = computed(() => uiTasks.value.length
     .reverse().map(l => ({ label: '设计稿', url: l.deliverable || '', version: l.note })))
 const lastDesign = computed(() => designVersions.value[designVersions.value.length - 1])
 const afterHandoff = computed(() => !!req.value && ['ui', 'dev', 'qa', 'acceptance', 'release', 'done'].includes(req.value.stage))
-const canEdit = computed(() => store.role === 'product' && !!req.value && !req.value.archived && req.value.stage !== 'done')
+const canEdit = computed(() => !blocked.value && store.role === 'product' && !!req.value && !req.value.archived && req.value.stage !== 'done')
 const canSplit = computed(() => canEdit.value && (!store.live || (!cases.value.length && !bugs.value.length &&
-  tasks.value.every(t => t.status === 'pending' && !t.deliverables.length))))
+  tasks.value.every(t => !t.remoteId && !t.publishId && t.status === 'pending' && !t.deliverables.length))))
 const devReady = computed(() => tasksReady(tasks.value, 'dev'))
 const qaEditing = computed(() => store.live && (newBug.value || !!caseDraft.value))
 const qaBlock = computed(() => {
@@ -136,18 +142,19 @@ async function saveCase() {
         <span v-if="req.rejected" class="tag rejected">被退回</span>
         <span v-if="req.version > 1" class="muted">v{{ req.version }} · 交接后修改</span>
       </div>
-      <div class="row-actions req-actions">
+      <div v-if="!blocked" class="row-actions req-actions">
         <button v-if="canEdit" type="button" class="quiet" @click="store.open('edit', { kind: 'edit', id: req.id })">{{ '编辑' }}</button>
         <button v-if="canSplit" type="button" class="quiet" @click="store.open('split', { kind: 'split', id: req.id })">{{ '拆分任务' }}</button>
         <button v-if="store.role === 'product' && !req.archived" type="button" class="quiet" :disabled="store.busy" @click="store.archive(req, true)">{{ '归档' }}</button>
         <button v-else-if="store.role === 'product' && req.archived" type="button" class="quiet" :disabled="store.busy" @click="store.archive(req, false)">{{ '恢复' }}</button>
       </div>
     </header>
-    <p v-if="req.archived" class="notice">此需求已归档，恢复后可继续处理。</p>
+    <p v-if="blocked" class="notice" role="status">{{ blocked }}</p>
+    <p v-else-if="req.archived" class="notice">此需求已归档，恢复后可继续处理。</p>
     <section class="req-basics">
       <dl class="facts">
-        <div><dt>所属产品</dt><dd>{{ store.productName(req.productId) }}</dd></div>
-        <div><dt>所属项目</dt><dd>{{ store.projectName(req.projectId) }}</dd></div>
+        <div><dt>所属产品</dt><dd>{{ req.productId ? store.productName(req.productId) : req.remoteProductName || (req.remoteProductId ? '禅道产品 #' + req.remoteProductId : '—') }}</dd></div>
+        <div><dt>所属项目</dt><dd>{{ req.projectId ? store.projectName(req.projectId) : req.remoteProjectName || (req.remoteProjectId ? '禅道项目 #' + req.remoteProjectId : '—') }}</dd></div>
         <div><dt>优先级</dt><dd>{{ PRIORITY_LABEL[req.priority] }}</dd></div>
         <div><dt>负责人</dt><dd>{{ req.owner || '—' }}</dd></div>
         <div><dt>来源</dt><dd>{{ req.source || '—' }}</dd></div>
@@ -258,7 +265,7 @@ async function saveCase() {
               <label>执行结果<select v-model="caseDraft.status" data-vue="1"><option value="pending">未执行</option><option value="pass">通过</option><option value="fail">失败</option></select></label>
               <label>实际结果<input v-model="caseDraft.actual" data-vue="1" /></label>
               <div class="row-actions">
-                <button class="primary" :disabled="store.busy || !caseDraft.title.trim()" type="submit">保存用例</button>
+                <button class="primary" :disabled="!currentStage || store.busy || !caseDraft.title.trim()" type="submit">保存用例</button>
                 <button class="quiet" :disabled="store.busy" type="button" @click="caseDraft = null">取消</button>
               </div>
             </form>
@@ -293,7 +300,7 @@ async function saveCase() {
             </select>
             <textarea v-if="store.live" data-vue="1" v-model="bugSteps" rows="2" placeholder="复现步骤（可选）"></textarea>
             <select data-vue="1" v-model="bugSeverity"><option :value="1">严重 1</option><option :value="2">严重 2</option><option :value="3">严重 3</option><option :value="4">严重 4</option></select>
-            <button type="submit" class="primary" :disabled="store.busy || !bugTitle.trim()">添加</button><button type="button" class="quiet" :disabled="store.busy" @click="resetBug">取消</button>
+            <button type="submit" class="primary" :disabled="!currentStage || store.busy || !bugTitle.trim()">添加</button><button type="button" class="quiet" :disabled="store.busy" @click="resetBug">取消</button>
           </form>
           <ul class="bug-list">
             <li v-for="b in bugs" :key="b.id"><span class="prio" :class="'p' + b.severity">严重{{ b.severity }}</span><strong>{{ b.title }}</strong><span v-if="b.steps">{{ b.steps }}</span>

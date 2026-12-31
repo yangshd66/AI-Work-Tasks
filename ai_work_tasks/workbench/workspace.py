@@ -303,11 +303,13 @@ def requirements_ready(item):
 
 
 class Workspace:
-    def __init__(self, root, runs, app='tasks'):
+    def __init__(self, root, runs, app='tasks', *, requirement_adapter=None):
         self.root = root
         self.path = root / 'workspace.json'
         self.store = TaskStore(root)
         self.runs = runs
+        self.requirement_tickets = {}
+        self.requirement_adapter = requirement_adapter
         self.app = app if app in APP_ROLES else 'tasks'
         self.roles = tuple(r for r in ROLES if r in APP_ROLES[self.app])
 
@@ -1340,7 +1342,7 @@ class Workspace:
         return {'profile_id': node['id'] if node else '', 'created': bool(created_products or created_nodes),
                 'created_products': created_products, 'created_nodes': created_nodes}
 
-    # ---- 本机需求协作。独立于禅道任务和示例数据。 ----
+    # ---- 正式需求协作。预览模式只使用客户端示例数据。 ----
     @property
     def requirements_path(self):
         return self.root / '需求.json'
@@ -1356,27 +1358,8 @@ class Workspace:
         return data
 
     def requirement_action(self, name, body):
-        from ai_work_tasks.application import requirements
-
-        def context():
-            local = self.read()
-            role = local.get('role')
-            if not role or body.get('role') != role:
-                raise FileExistsError('当前角色发生变化，请刷新工作台。')
-            if role not in self.roles or role not in ('product', 'ui', 'dev', 'qa'):
-                raise FileExistsError('需求管理仅对产品 / UI / 研发 / 测试角色开放。')
-            return local
-
-        if name in ('requirements-list', 'requirements-get'):
-            context()
-            return requirements.query(self.requirements_read(), name, body, now().date().isoformat())
-        with disk_lock(self.root, 'requirements.lock'):
-            local = context()
-            data = self.requirements_read()
-            actor = configuration(self.root).get('zentao_account') or local['role']
-            result = requirements.mutate(data, name, body, local, actor, now().isoformat(timespec='microseconds'))
-            atomic(self.requirements_path, json_text(data))
-            return result
+        from ai_work_tasks.application.requirement_sync import Collaboration
+        return Collaboration(self, body).run(name, body)
 
     def record_sync(self, local, **meta):
         """Persist the synchronisation summary shown as「最后更新」across pages. Never touches
@@ -1836,7 +1819,6 @@ class Workspace:
             # checkout is supplied later on the task. Nothing is written to ZenTao.
             return self.node_bind(body)
         if name.startswith('requirements-'):
-            # 正式需求工作台只读写本机数据。
             return self.requirement_action(name, body)
         if name == 'zentao-competence':
             # Company-wide data: admin only, checked here so the handler itself stays read-only.

@@ -367,8 +367,43 @@ describe('8.0 role preview · end-to-end with the real bundle', () => {
   }, 60_000)
 })
 
-describe('8.2 正式角色工作台 · 实际路由和本机数据', () => {
+describe('正式角色工作台 · 实际路由、本机数据和协作', () => {
   const empty = { tasks: [], cases: [], bugs: [], today: TODAY }
+  it('8.3 正式列表自动同步，详情共享需确认，角色预览不再拉取或展示团队数据', async () => {
+    const actions: string[] = []
+    const record = { id: 'r55', code: 'ZT-55', title: '权限变更演练', owner: 'alice', stage: 'draft',
+      updated_at: 'v1', remote_seed: true, story_id: '55', story_status: 'active', product_id: 'p' }
+    const sync = { enabled: true, online: true, directory: '/demo/share', warnings: [] }
+    const { doc, win } = mount((url, body) => {
+      if (url.startsWith('/api/workspace?')) return snapshot({ role: 'product',
+        profiles: [{ id: 'p', name: '测试产品', product_id: '59' }], connections: { zentao_account: 'alice' } })
+      if (url.includes('/requirements-')) actions.push(url.split('/').pop()!)
+      if (url.endsWith('/requirements-list')) return { ...empty, requirements: [], sync }
+      if (url.endsWith('/requirements-sync')) return { ...empty, requirements: [record], sync }
+      if (url.endsWith('/requirements-team-share') && body?.confirm && body.role === 'product' &&
+        body.id === 'r55' && body.expected_updated_at === 'v1') {
+        return { ...empty, requirements: [{ ...record, team_revision: 'shared', updated_at: 'v2' }], sync }
+      }
+      return { ok: true }
+    }, '#/mine')
+    await vi.waitFor(() => expect(hasText(doc, '.req-table tbody tr', record.title)).toBeTruthy())
+    click($(doc, '.req-table tbody tr')); await settle()
+    click(byText(doc, 'button', '协作与禅道')); await settle()
+    win.__t.answer = false
+    click(byText(doc, 'button', '共享这条需求')); await settle()
+    expect(actions).toEqual(['requirements-list', 'requirements-sync'])
+    win.__t.answer = true
+    click(byText(doc, 'button', '共享这条需求')); await settle()
+    expect($(doc, '.req-sync')?.textContent).toContain('已共享')
+    click($(doc, 'button.who')); await settle()
+    click(hasText(doc, '.role-menu button', '产品经理')); await settle()
+    doc.dispatchEvent(new win.Event('visibilitychange')); await settle()
+    expect($(doc, '.preview-strip')).toBeTruthy()
+    expect($(doc, '.req-sync')).toBeNull()
+    expect($(doc, '#content')!.textContent).not.toContain(record.title)
+    expect(actions).toEqual(['requirements-list', 'requirements-sync', 'requirements-team-share'])
+  })
+
   it('未配置需求时也可新建，项目跟随产品，保存后查看详情，预览不带入真实数据', async () => {
     const writes: Record<string, unknown>[] = []
     const records: Record<string, unknown>[] = []
@@ -378,7 +413,7 @@ describe('8.2 正式角色工作台 · 实际路由和本机数据', () => {
     ]
     const { win, doc } = mount((url, body) => {
       if (url.startsWith('/api/workspace?')) return snapshot({ role: 'product', profiles })
-      if (url.endsWith('/requirements-list')) return { ...empty, requirements: records }
+      if (url.endsWith('/requirements-list') || url.endsWith('/requirements-sync')) return { ...empty, requirements: records }
       if (url.endsWith('/requirements-save') && body) {
         writes.push(body)
         const requirement = { ...body, id: 'req123', code: 'R001', stage: 'draft', updated_at: '2026-12-30T09:00:00.123456' }
@@ -419,7 +454,7 @@ describe('8.2 正式角色工作台 · 实际路由和本机数据', () => {
       if (url.includes('/zentao-scores')) return { error: '测试环境不读取评分' }
       if (url.includes('/pipeline-state')) return { rows: [], counts: { active: 0, review: 0 } }
       if (url.includes('/bugs')) return { rows: [] }
-      if (url.endsWith('/requirements-list')) {
+      if (url.endsWith('/requirements-list') || url.endsWith('/requirements-sync')) {
         fetched = body?.role === role
         return { ...empty, requirements: [] }
       }

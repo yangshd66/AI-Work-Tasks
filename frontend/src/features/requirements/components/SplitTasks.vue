@@ -18,7 +18,8 @@ const rows = ref<SplitTask[]>(existing.value.length ? existing.value.map(t => ({
 const preview = ref(false)
 const submitting = ref(false)
 const error = ref('')
-const locked = computed(() => store.live && (props.req.archived || props.req.stage === 'done' ||
+const linked = computed(() => store.live && existing.value.some(t => t.remoteId || t.publishId))
+const locked = computed(() => store.live && (linked.value || props.req.archived || props.req.stage === 'done' ||
   store.bugsOf(props.req.id).length > 0 || store.casesOf(props.req.id).length > 0 ||
   existing.value.some(t => t.status !== 'pending' || t.deliverables.length > 0)))
 
@@ -85,9 +86,10 @@ async function submit() {
     <section class="dialog split-dialog" role="dialog" aria-modal="true" aria-label="拆分任务">
       <header class="between"><h2>拆分任务 · {{ req.code }}</h2>
         <button type="button" class="mini" :disabled="submitting" aria-label="关闭" @click="close"><BaseIcon :path="icons.close || ''" /></button></header>
-      <p class="muted">{{ store.live ? '确认后保存到本机，不会在禅道创建任务。' : '手工调整或参考 AI 建议，提交前可预览。' }}</p>
+      <p class="muted">{{ store.live ? '负责人请填写禅道账号。拆分只保存任务分工，创建禅道任务需在需求详情中另行确认。' : '手工调整或参考 AI 建议，提交前可预览。' }}</p>
       <p v-if="error" class="warning" role="alert">{{ error }}</p>
-      <p v-if="locked" class="warning" role="alert">这条需求已归档、已完成或任务已有进度，无法再拆分。</p>
+      <p v-if="linked" class="warning" role="alert">任务已关联禅道或正在等待核验，无法重新拆分。</p>
+      <p v-else-if="locked" class="warning" role="alert">这条需求已归档、已完成或任务已有进度，无法再拆分。</p>
       <div v-else-if="!preview" class="split-edit">
         <table class="split-table">
           <thead><tr><th>类型</th><th>任务名称</th><th>负责人</th><th>预估(h)</th><th>计划</th><th>依赖</th><th>验收</th><th></th></tr></thead>
@@ -95,7 +97,7 @@ async function submit() {
             <tr v-for="r in rows" :key="r.id" :class="{ dim: r.kind === 'ui' && !req.needsUi }">
               <td><span class="tag" :class="r.kind">{{ TASK_KIND_LABEL[r.kind] }}</span></td>
               <td><input data-vue="1" v-model="r.title" :disabled="r.kind === 'ui' && !req.needsUi" /></td>
-              <td><input v-if="store.live" data-vue="1" v-model="r.owner" placeholder="负责人" :aria-label="TASK_KIND_LABEL[r.kind] + '负责人'" />
+              <td><input v-if="store.live" data-vue="1" v-model="r.owner" placeholder="禅道账号" :aria-label="TASK_KIND_LABEL[r.kind] + '负责人禅道账号'" />
                 <select v-else data-vue="1" v-model="r.owner"><option value="">待定</option><option v-for="p in PEOPLE[r.kind]" :key="p" :value="p">{{ p }}</option></select></td>
               <td><input data-vue="1" type="number" min="0" v-model.number="r.estimate" /></td>
               <td class="range"><input data-vue="1" type="date" v-model="r.start" /><span>→</span><input data-vue="1" type="date" v-model="r.end" /></td>

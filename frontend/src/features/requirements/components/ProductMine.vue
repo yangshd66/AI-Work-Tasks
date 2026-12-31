@@ -11,6 +11,7 @@ const props = defineProps<{ icons: Record<string, string> }>()
 const store = useRequirements()
 const rows = computed(() => (store.filters.archived === '1' ? store.requirements : store.mine).filter(r => {
   const f = store.filters
+  if (store.live && !store.isMine(r)) return false
   if (f.stage && r.stage !== f.stage) return false
   if (f.product && r.productId !== f.product) return false
   if (f.bucket && bucketOf(r, store.today) !== (f.bucket as Bucket)) return false

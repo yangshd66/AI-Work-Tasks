@@ -31,6 +31,21 @@ async function setup(key = 'edit:r1') {
 }
 
 describe('本机需求工作台', () => {
+  it('自动导入的无关记录只进需求池，自己负责或有指派任务的进入我的需求', async () => {
+    const { store, transport } = await setup('')
+    const imported = { ...record, remote_seed: true, owner: 'user-b' }
+    transport.mockResolvedValueOnce({ ...list, requirements: [record, { ...imported, id: 'other' },
+      { ...imported, id: 'owner', owner: seed.actor },
+      { ...imported, id: 'task', remote_tasks: [{ id: '91', owner: seed.actor }] }] })
+    await store.backgroundSync()
+    expect(transport).toHaveBeenLastCalledWith('requirements-sync', { background: true })
+    expect(store.mine.map(r => r.id)).toEqual(['r1', 'owner', 'task'])
+    expect(store.pool.map(r => r.id)).toEqual(['r1', 'other', 'owner', 'task'])
+    store.open('edit', { kind: 'edit', id: 'r1' })
+    await store.backgroundSync(true)
+    expect(transport).toHaveBeenCalledTimes(2)
+  })
+
   it('按本机目录加载产品和项目，已归档仅在完整列表中可查，刷新失败保留上次结果', async () => {
     const { store, transport } = await setup()
     expect(transport).toHaveBeenCalledWith('requirements-list', { archived: true })

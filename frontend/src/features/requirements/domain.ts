@@ -134,6 +134,14 @@ export interface Requirement {
   rejected?: boolean
   archived?: boolean
   storyId?: string
+  storyStatus?: string
+  teamRevision?: string
+  remoteProductId?: string
+  remoteSeed?: boolean
+  remoteProjectId?: string
+  remoteProductName?: string
+  remoteProjectName?: string
+  remoteTasks?: { id: string; title: string; status: string; owner: string }[]
   followed?: boolean
   /** Set on handoff; bumped when key content changes afterwards so downstream re-confirms. */
   version: number
@@ -160,6 +168,8 @@ export interface SplitTask {
   acceptance: string
   status: TaskStatus
   remoteId?: string
+  remoteStatus?: string
+  publishId?: string
   deliverables: { label: string; url: string; version?: string }[]
 }
 

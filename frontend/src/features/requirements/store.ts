@@ -4,21 +4,24 @@ import type { WorkspaceTransport } from '../../api/workspaceClient'
 import type { EmployeeRole } from '../roles'
 import type { PreviewDetail } from '../preview/store'
 import { bucketOf, transitionsFor, type BugRecord, type Requirement, type RequirementDoc, type SplitTask, type TestCase, type TransitionOption } from './domain'
-import { listRequirements, writeRequirement } from './api'
+import { decodeSnapshot, listRequirements, writeRequirement } from './api'
+import { decodeSync } from './sync'
 
 export interface RequirementSeed {
   role: EmployeeRole
   actor: string
-  profiles: { id: string; name: string; parent_id: string }[]
+  site?: string
+  profiles: { id: string; name: string; parent_id: string; product_id?: string; zentao_id?: string }[]
 }
 export interface RequirementRuntime {
   transport: WorkspaceTransport
+  pickDirectory?: (initial: string) => Promise<string>
   select: (page: string, key: string) => void
   navigate: (page: string) => void
 }
 
 const listPage = { product: 'mine', dev: 'collaboration', ui: 'designs', qa: 'tests' }
-const blank = () => ({ requirements: [] as Requirement[], tasks: [] as SplitTask[], cases: [] as TestCase[], bugs: [] as BugRecord[], today: '' })
+const blank = () => ({ requirements: [] as Requirement[], tasks: [] as SplitTask[], cases: [] as TestCase[], bugs: [] as BugRecord[], today: '', sync: decodeSync() })
 
 /** Bound role only. The preview never receives this store, a real snapshot or a request transport. */
 export const useRequirementStore = defineStore('local-requirements', () => {
@@ -36,14 +39,21 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   const notice = ref<{ text: string; error?: boolean } | null>(null)
   let runtime: RequirementRuntime | null = null
   let generation = 0
+  let site = ''
+  let pulling = false
+  let nextRemoteRead = 0
+  const sync = computed(() => snapshot.value.sync)
   let section = 'home'
 
   const requirements = computed(() => snapshot.value.requirements)
   const today = computed(() => snapshot.value.today)
   const requirement = computed(() => requirements.value.find(r => r.id === detail.value?.id) || null)
-  const mine = computed(() => requirements.value.filter(r => !r.archived))
+  const pool = computed(() => requirements.value.filter(r => !r.archived))
+  const isMine = (r: Requirement) => !r.remoteSeed || (!!actor.value &&
+    (r.owner === actor.value || !!r.remoteTasks?.some(t => t.owner === actor.value)))
+  const mine = computed(() => pool.value.filter(isMine))
   const products = computed(() => profiles.value.filter(p => !p.parent_id).map(p => ({
-    id: p.id, name: p.name, executions: profiles.value.filter(e => e.parent_id === p.id)
+    id: p.id, name: p.name, product_id: p.product_id, executions: profiles.value.filter(e => e.parent_id === p.id)
   })))
   const productName = (id: string) => products.value.find(p => p.id === id)?.name || '—'
   const projectName = (id: string) => profiles.value.find(p => p.id === id && p.parent_id)?.name || '—'
@@ -93,7 +103,9 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   function updateProfiles(rows: RequirementSeed['profiles']) { profiles.value = rows }
   function connect(seed: RequirementSeed, rt: RequirementRuntime, route: string, key: string) {
     if (runtime) disconnect()
-    if (role.value !== seed.role || actor.value !== seed.actor) {
+    if (role.value !== seed.role || actor.value !== seed.actor || site !== (seed.site || '')) {
+      site = seed.site || ''
+      nextRemoteRead = 0
       snapshot.value = blank()
       drafts.value = {}
       filters.value = {}
@@ -113,9 +125,65 @@ export const useRequirementStore = defineStore('local-requirements', () => {
         page.value = mode
       }
     }
-    void refresh()
+    return refresh()
   }
-  function disconnect() { generation++; runtime = null; busy.value = loading.value = false }
+  function disconnect() { generation++; runtime = null; pulling = false; busy.value = loading.value = false }
+
+  const pickDirectory = async () => {
+    if (!runtime?.pickDirectory) throw Error('请手动填写已挂载目录的绝对路径。')
+    return runtime.pickDirectory(sync.value.directory)
+  }
+
+  // Poll only a visible list. A late response must not swap out a form, a preview or a newer write.
+  async function backgroundSync(force = false) {
+    if (!runtime || loading.value || busy.value || pulling || detail.value || failure.value) return
+    const remote = force || Date.now() >= nextRemoteRead
+    if (!remote && !sync.value.enabled) return
+    const request = generation
+    const active = runtime
+    pulling = true
+    try {
+      const result = decodeSnapshot(await active.transport(remote ? 'requirements-sync' : 'requirements-team-refresh', { background: true }))
+      if (request === generation && !detail.value) {
+        snapshot.value = result
+        if (remote) nextRemoteRead = Date.now() + 180000
+      }
+    } catch (error) {
+      if (request === generation && !detail.value) notice.value = { error: true, text: (error as Error).message || '同步失败，已保留原数据。' }
+    } finally {
+      if (active === runtime) pulling = false
+    }
+  }
+
+  async function syncAction(action: string, body: Record<string, unknown> = {}) {
+    if (!runtime || busy.value || loading.value) throw Error('操作进行中，请稍后重试。')
+    const request = ++generation
+    const active = runtime
+    const req = requirement.value
+    busy.value = true
+    notice.value = null
+    try {
+      const result = await active.transport('requirements-' + action,
+        { ...body, id: req?.id || '', expected_updated_at: req?.updatedAt || '' })
+      if (request !== generation) return
+      if (action !== 'publish-preview') {
+        snapshot.value = decodeSnapshot(result)
+        if (action === 'sync') nextRemoteRead = Date.now() + 180000
+      }
+      return result
+    } catch (error) {
+      // A timeout can happen after the server has reserved a task. Recover the actual state without another POST to ZenTao.
+      if (action === 'publish-confirm' && request === generation) {
+        try {
+          const state = await listRequirements(active.transport)
+          if (request === generation) snapshot.value = state
+        } catch { /* keep the confirmed preview error */ }
+      }
+      throw error
+    } finally {
+      if (request === generation) busy.value = false
+    }
+  }
 
   async function write(action: Parameters<typeof writeRequirement>[1], req: Requirement | null, body: Record<string, unknown>) {
     if (!runtime || busy.value || loading.value) return null
@@ -185,8 +253,8 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   const resolveBug = (b: BugRecord) => child(b.reqId, 'bug', { op: 'resolve', bug_id: b.id })
   const regressBug = (b: BugRecord, pass: boolean) => child(b.reqId, 'bug', { op: pass ? 'pass' : 'fail', bug_id: b.id })
   return {
-    live: true as const, role, actor, page, detail, filters, drafts, loading, busy, failure, notice,
-    today, requirements, requirement, mine, pool: mine, buckets, recentLogs, products, productName, projectName,
+    live: true as const, sync, syncAction, pickDirectory, backgroundSync, role, actor, page, detail, filters, drafts, loading, busy, failure, notice,
+    today, requirements, requirement, mine, pool, isMine, buckets, recentLogs, products, productName, projectName,
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
     archive, act, applySplit, setTaskStatus, commitCase, addBug, resolveBug, regressBug

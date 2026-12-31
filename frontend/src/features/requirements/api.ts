@@ -1,6 +1,8 @@
 import { workspaceRequest, type WorkspaceTransport } from '../../api/workspaceClient'
 import { DOC_SECTIONS, REQ_STAGES, type Requirement, type RequirementDoc, type SplitTask, type TestCase, type BugRecord } from './domain'
 
+import { decodeSync } from './sync'
+
 type Row = Record<string, unknown>
 function object(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('需求记录格式有误。')
@@ -19,6 +21,11 @@ function requirement(value: unknown): Requirement {
   const doc = object(row.doc ?? {})
   return {
     id, stage, title: text(row.title), code: text(row.code), source: text(row.source), owner: text(row.owner),
+    teamRevision: text(row.team_revision), storyId: text(row.story_id), storyStatus: text(row.story_status),
+    remoteSeed: row.remote_seed === true,
+    remoteProductId: text(row.remote_product_id), remoteProjectId: text(row.remote_project_id),
+    remoteProductName: text(row.remote_product_name), remoteProjectName: text(row.remote_project_name),
+    remoteTasks: rows(row.remote_tasks ?? []).map(t => ({ id: text(t.id), title: text(t.title), status: text(t.status), owner: text(t.owner) })),
     productId: text(row.product_id), projectId: text(row.project_id), due: text(row.due),
     needsUi: row.needs_ui !== false, archived: !!row.archived, rejected: !!row.rejected,
     priority: row.priority === 1 || row.priority === 2 || row.priority === 4 ? row.priority : 3,
@@ -30,7 +37,8 @@ function requirement(value: unknown): Requirement {
 }
 function children(data: Row) {
   const tasks = rows(data.tasks).map(row => ({
-    ...row, reqId: text(row.req_id), dependsOn: Array.isArray(row.depends_on) ? row.depends_on : [],
+    ...row, remoteId: text(row.remote_id), remoteStatus: text(row.remote_status), publishId: text(row.publish_id),
+    reqId: text(row.req_id), dependsOn: Array.isArray(row.depends_on) ? row.depends_on : [],
     deliverables: rows(row.deliverables ?? [])
   })) as unknown as SplitTask[]
   const child = (row: Row) => ({ ...row, reqId: text(row.req_id), taskId: text(row.task_id) })
@@ -41,11 +49,13 @@ function children(data: Row) {
 }
 type WriteAction = 'save' | 'transition' | 'split' | 'archive' | 'task' | 'case' | 'bug'
 
+export function decodeSnapshot(value: unknown) {
+  const data = object(value)
+  return { requirements: rows(data.requirements).map(requirement), today: text(data.today), ...children(data), sync: decodeSync(data.sync) }
+}
+
 export function listRequirements(transport: WorkspaceTransport) {
-  return workspaceRequest(transport, 'requirements-list', { archived: true }, value => {
-    const data = object(value)
-    return { requirements: rows(data.requirements).map(requirement), today: text(data.today), ...children(data) }
-  })
+  return workspaceRequest(transport, 'requirements-list', { archived: true }, decodeSnapshot)
 }
 
 export function writeRequirement(transport: WorkspaceTransport, action: WriteAction, current: Requirement | null, body: Row) {

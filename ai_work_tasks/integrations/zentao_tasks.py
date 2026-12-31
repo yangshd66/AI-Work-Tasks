@@ -15,6 +15,7 @@ from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, bu
 
 
 from ai_work_tasks.runtime import TZ, configuration, local_path, service_hosts, service_url
+from ai_work_tasks.domain.requirements import DOC_SECTIONS
 from ai_work_tasks.domain.work_index import positive_id
 
 
@@ -279,6 +280,7 @@ class ZenTao:
             result['assignee'] = users.get(account, account)
         result.update(
             id=key, url=f'{self.base}/task-view-{key}.html', project=str(project.get('name') or ''),
+            story_id=self.remote_id(task.get('storyID'), task.get('story')),
             project_id=str(project.get('id') or ''),
             business_project_id=self.remote_id(task.get('projectID'), task.get('project'), project.get('id')),
             product_id=self.remote_id(task.get('productID'), task.get('product')),
@@ -420,17 +422,91 @@ class ZenTao:
                 break
         return found
 
+    # Keep the same native story aliases as requirement_fields(). Site extensions
+    # can supply a canonical document key directly on the story or under doc.
+    STORY_DOCUMENT_FIELDS = {'features': ('spec', 'storySpec'), 'acceptance': ('verify', 'storyVerify')}
+
+    def _story_document(self, row):
+        extended = row.get('doc') if isinstance(row.get('doc'), dict) else {}
+        result = {}
+        for key in DOC_SECTIONS:
+            aliases = self.STORY_DOCUMENT_FIELDS.get(key, ()) + (key,)
+            for raw in [row.get(name) for name in aliases] + [extended.get(key)]:
+                if isinstance(raw, str) and raw.strip():
+                    result[key] = plain_text(raw)[:20000]
+                    break
+        return result
+
+    def _story_fields(self, row, product):
+        ident = self.remote_id(row.get('id'), row.get('storyID'))
+        if not ident or str(row.get('deleted')) == '1':
+            return None
+        product_id = self.remote_id(row.get('productID'), row.get('product'))
+        if product_id and product_id != product:
+            raise ZenTaoError('禅道需求与所属产品不一致。')
+        return dict(id=ident, product_id=product, title=plain_text(row.get('title') or row.get('storyTitle'))[:200],
+                    project_id=self.remote_id(row.get('executionID'), row.get('execution'),
+                                              row.get('projectID'), row.get('project')),
+                    status=str(row.get('status') or ''), owner=str(row.get('assignedTo') or '')[:100],
+                    priority=str(row.get('pri') or ''), url=f'{self.base}/story-view-{ident}.html',
+                    doc=self._story_document(row))
+
     def stories(self, product):
-        """Stories of a product: id, title, status. Used to bind a task to its requirement."""
-        data = self.view(f'/product-story-{product}.json')
-        found = []
-        for row in self._rows(data.get('stories') or data.get('productStories')):
-            ident = str(row.get('id') or '')
-            if not ident.isdigit() or str(row.get('deleted')) == '1':
-                continue
-            found.append({'id': ident, 'title': plain_text(row.get('title') or '')[:200],
-                          'status': str(row.get('status') or ''), 'url': f'{self.base}/story-view-{ident}.html'})
-        return found
+        return list(self.iter_stories(product))
+
+    def iter_stories(self, product):
+        """Yield validated pages; a later failure does not discard earlier pages."""
+        product = self.remote_id(product)
+        if not product:
+            raise ZenTaoError('禅道产品编号无效。')
+        path = f'/product-story-{product}.json'
+        seen = set()
+        for page in range(1, 21):
+            data = self.view(path)
+            expected = self.remote_id(data.get('productID'), data.get('product'))
+            rows = data.get('stories')
+            if not rows and 'productStories' in data:
+                rows = data['productStories']
+            pager = data.get('pager') or data
+            if expected and expected != product:
+                raise ZenTaoError('禅道返回了其他产品的需求列表。')
+            if not isinstance(rows, (list, dict)) or not isinstance(pager, dict):
+                raise ZenTaoError('禅道需求列表格式异常。')
+            try:
+                size = int(pager.get('recPerPage') or 20)
+                total = int(pager.get('recTotal') or 0)
+                pages = int(pager.get('pageTotal') or ((total + size - 1) // size))
+                if int(pager.get('pageID', page)) != page or size < 1 or total < 0 or pages < 0:
+                    raise ValueError()
+            except (TypeError, ValueError, ZeroDivisionError):
+                raise ZenTaoError('禅道需求分页信息异常。') from None
+            before = len(seen)
+            for row in self._rows(rows):
+                entry = self._story_fields(row, product)
+                if entry and entry['id'] not in seen:
+                    seen.add(entry['id'])
+                    yield entry
+            if page > 1 and rows and len(seen) == before:
+                raise ZenTaoError('禅道需求页重复，请检查分页配置。')
+            if page >= pages:
+                return
+            path = f'/product-story-{product}-0-0-all-0-id_desc-{total}-{size}-{page + 1}.json'
+        raise ZenTaoError('该产品的禅道需求页数超过同步上限。')
+
+    def story(self, ident):
+        """Verify a single story's current product before writing a task."""
+        ident = self.remote_id(ident)
+        if not ident:
+            raise ZenTaoError('禅道需求编号无效。')
+        data = self.view(f'/story-view-{ident}.json')
+        row = data.get('story')
+        if not isinstance(row, dict) or self.remote_id(row.get('id'), row.get('storyID')) != ident:
+            raise ZenTaoError('禅道未返回指定的需求。')
+        product = self.remote_id(row.get('productID'), row.get('product'), data.get('productID'), data.get('product'))
+        result = self._story_fields(row, product)
+        if not product or not result:
+            raise ZenTaoError('无法确认禅道需求当前的归属。')
+        return result
 
     def details(self, key):
         data = self.view(f'/task-view-{key}.json')
@@ -444,8 +520,9 @@ class ZenTao:
             result['execution_id'] = self.remote_id(result['execution_id'], execution.get('id'))
             result['execution_name'] = result['execution_name'] or plain_text(execution.get('name'))[:200]
         story = data.get('story')
-        if isinstance(story, dict) and not result['story']:
-            result['story'] = plain_text(story.get('title'))
+        if isinstance(story, dict):
+            result['story_id'] = self.remote_id(result['story_id'], story.get('id'))
+            result['story'] = result['story'] or plain_text(story.get('title'))
         result.update(requirement_fields(self.base, task, story if isinstance(story, dict) else {}))
         result['linked_bugs'] = linked_bug_ids(task.get('linkedBug'))
         return result

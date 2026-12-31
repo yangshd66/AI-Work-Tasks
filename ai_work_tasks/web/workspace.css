@@ -2613,6 +2613,24 @@ button.danger { color:var(--accent-text); background:var(--danger); border-color
 button.danger:hover { filter:brightness(1.08); color:var(--accent-text) }
 .requirements-root .requirement-scope { font-size:12px; margin-bottom:10px; min-height:24px; gap:8px; flex-wrap:wrap }
 .requirements-root .notice { margin-bottom:12px; overflow-wrap:anywhere }
+.req-sync { min-width:0; overflow-wrap:anywhere }
+.req-sync-row { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap; min-width:0 }
+.req-sync-row > * { min-width:0; max-width:100% }
+.req-sync-row > .grow { flex:1 1 220px }
+.req-sync-row > input:not(.grow) { flex:0 1 150px }
+.req-sync-row > select,.req-sync-row > input { min-height:32px; font-size:13px; text-overflow:ellipsis }
+.req-sync .requirement-scope strong { color:var(--warn) }
+.req-sync-body { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; font-size:13px; border:1px solid var(--border); background:var(--surface); border-radius:var(--r-card); padding:14px 16px; margin-bottom:14px }
+.req-sync-body p { margin:6px 0 0; line-height:1.6 }
+.req-sync-tasks { padding-top:12px; border-top:1px solid var(--line) }
+.req-sync-tasks .req-sync-row { padding:8px 0 0 }
+.req-sync-tasks .req-sync-row > span:not(.grow) { font-size:12px; color:var(--muted) }
+.req-sync-preview { background:var(--surface-muted); padding:12px; border-radius:var(--r-md) }
+.req-sync-preview dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(176px,100%),1fr)); gap:8px 14px; margin:10px 0 }
+.req-sync-preview dt { font-size:12px; color:var(--muted) }
+.req-sync-preview dd { margin:3px 0 0 }
+.req-sync-preview .req-sync-row { margin-top:10px; justify-content:flex-end }
+.req-sync-text { white-space:pre-wrap; max-height:180px; overflow:auto }
 #requirements-vue, .requirements-root, .preview-host, .preview-root { display:flex; flex-direction:column; min-width:0; width:100% }
 .preview-strip { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:8px 28px; border-bottom:1px solid var(--border); background:var(--accent-bg); color:var(--text); font-size:12px }
 .preview-strip label { display:inline-flex; align-items:center; gap:6px }

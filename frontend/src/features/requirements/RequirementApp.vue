@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useRequirementStore } from './store'
 import EmptyState from '../../shared/components/EmptyState.vue'
+import SyncPanel from './components/SyncPanel.vue'
 import ProductHome from './components/ProductHome.vue'
 import ProductMine from './components/ProductMine.vue'
 import RequirementPool from './components/RequirementPool.vue'
@@ -25,10 +26,7 @@ function showDetail(tab?: string) {
 </script>
 <template>
   <div class="requirements-root" :class="'role-' + store.role">
-    <div class="between muted requirement-scope">
-      <span>需求和交付记录仅保存在本机</span>
-      <button v-if="!store.detail && !store.failure" class="link" type="button" :disabled="store.busy || store.loading" @click="store.refresh()">刷新</button>
-    </div>
+    <SyncPanel v-if="!store.failure && (!store.detail || store.detail.kind === 'requirement')" :store="store" />
     <p v-if="store.notice" class="notice" :class="{ error: store.notice.error }" role="status">{{ store.notice.text }}
       <button type="button" class="link" @click="store.notice = null">关闭</button>
     </p>
@@ -52,8 +50,8 @@ function showDetail(tab?: string) {
       <RequirementPool v-else-if="store.page === 'pool'" :icons="icons" />
       <ProductMine v-else :icons="icons" />
     </template>
-    <EmptyState v-else-if="!store.mine.length && store.page !== 'home'" title="本机还没有待处理的需求"
-      text="当前仅显示本机需求。可以先用示例数据体验各角色的工作流程。">
+    <EmptyState v-else-if="!store.pool.length && store.page !== 'home'" title="还没有待处理的需求"
+      text="可在「协作与禅道」连接团队目录，也可先用示例数据体验各角色的工作流程。">
       <button class="primary" type="button" @click="previewRole">预览示例流程</button>
     </EmptyState>
     <RoleHome v-else-if="store.page === 'home'" :icons="icons" :role="store.role" />
