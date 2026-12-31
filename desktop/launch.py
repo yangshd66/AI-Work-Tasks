@@ -399,7 +399,10 @@ if __name__ == '__main__':
             if sys.stderr:
                 traceback.print_exc()
             os._exit(1)
-        print('自测通过。' if code == 0 else '自测未通过。', flush=True)
+        # A windowed build can inherit a cp1252 null stream from pywebview.
+        # Its parent uses the exit code, so only console users need this message.
+        if sys.stdout and not (sys.platform == 'win32' and getattr(sys, 'frozen', False)):
+            print('自测通过。' if code == 0 else '自测未通过。', flush=True)
         # Skip interpreter shutdown: the GUI toolkit's helper threads need not be joined for a test.
         os._exit(code)
     root = args.data_dir.expanduser().resolve() if args.data_dir else data_dir()
