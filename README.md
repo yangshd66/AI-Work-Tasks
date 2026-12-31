@@ -181,7 +181,9 @@ AI 辅助开发从 [AGENTS.md](AGENTS.md) 进入项目专属技能 [ai-work-dev]
 
 ### Windows 安装与更新
 
-先看 [GitHub 最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 的 Assets。若该版本只有 Mac 附件，可登录 GitHub，在 [Windows 构建记录](https://github.com/yangshd66/AI-Work-Tasks/actions/workflows/windows.yml?query=branch%3A1.0%2Fwindows) 中打开最近一次成功的构建，下载并解压 **AI-Work-Windows-x64**。分支构建供试用，GitHub 会定期清理这些文件。
+从 [Windows 公开预览版](https://github.com/yangshd66/AI-Work-Tasks/releases/tag/windows-v1.0.7-preview.1) 选择对应产品即可免登录下载。后续正式版请看 [GitHub 最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 的 Assets。
+
+测试分支的构建也可登录 GitHub 后，在 [Windows 构建记录](https://github.com/yangshd66/AI-Work-Tasks/actions?query=branch%3A1.0%2Fwindows) 中打开最近一次成功的构建，下载并解压 **AI-Work-Windows-x64**。GitHub 会定期清理这些文件。
 
 | 使用人 | 安装包 | 便携版 |
 | --- | --- | --- |
@@ -233,6 +235,8 @@ python -m pip install -r desktop/requirements.txt
 ```
 
 [Windows 工作流](.github/workflows/windows.yml) 在推送 `1.0/windows` 时构建试用包，在独立的 Windows 环境验证安装、重装、卸载和数据保留。后续发布包含该工作流的正式版 `vX.Y.Z` 时，工作流会将 Windows 附件追加到该 Release，保留 macOS 文件。需允许 GitHub Actions 写入 Release 附件。分支推送及手动构建只生成 Actions 产物。
+
+只有在明确发布 Windows 预览版时才推送 `windows-vX.Y.Z-preview.N` 标签，X.Y.Z 对应基础版本，N 为预览序号。工作流通过后会创建公开预览页，保留现有 Latest。云端以无窗口模式验证打包后的服务、原生依赖和资源，本地构建会打开 WebView2 进行界面自测。
 
 ### macOS 安装与一键更新
 

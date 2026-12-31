@@ -322,10 +322,47 @@ def run(root, test=False, daily=False, update_ticket=''):
             return int(test and not passed.is_set())
 
 
+def test_windows_package(root):
+    """Run the packaged server and load the Windows backend without opening a desktop."""
+    import json
+    from urllib.request import build_opener, ProxyHandler
+    from ai_work_tasks.core.workspace_connections import vault
+
+    app = app_name()
+    if not prepare_windows(app, test=True):
+        raise RuntimeError('WebView2 unavailable')
+    from webview.platforms import winforms  # noqa: F401
+    vault()  # Instantiate the backend without reading any credentials.
+    snapshot = LocalUpdater(app, root).summary()
+    if not snapshot.get('enabled') or snapshot['current'].get('product') != app:
+        raise RuntimeError('Invalid Windows build metadata')
+    with TaskServer(0, root) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        opener = build_opener(ProxyHandler({}))
+
+        def read(route):
+            with opener.open(server.address + route, timeout=10) as response:
+                return response.read()
+
+        try:
+            if json.loads(read('/api/workspace?summary=1'))['app'] != app:
+                raise RuntimeError('Wrong product')
+            if b'/aiw-frontend.js' not in read('/workspace') or b'AIWFrontend' not in read('/aiw-frontend.js'):
+                raise RuntimeError('Missing frontend')
+            for path in ('/vendor/shoelace/shoelace-autoloader.js', '/vendor/flatpickr/flatpickr.min.js'):
+                if not read(path):
+                    raise RuntimeError('Missing ' + path)
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--headless', action='store_true', help='仅 Windows 打包自测，不打开原生窗口')
     parser.add_argument('--update-ticket', default='', help=argparse.SUPPRESS)
     parser.add_argument('--app', choices=('tasks', 'manage'), default=None,
                         help='启动哪个产品：tasks（员工工作台）或 manage（管理员）。不填则按包内 app.env')
@@ -339,8 +376,22 @@ if __name__ == '__main__':
     if args.app and not (sys.platform == 'win32' and getattr(sys, 'frozen', False)):
         os.environ['AI_WORK_APP'] = args.app
     if args.self_test:
-        with tempfile.TemporaryDirectory(prefix='ai-work-test-') as tmp:
-            code = run(Path(tmp).resolve(), test=True, daily=args.daily)
+        try:
+            with tempfile.TemporaryDirectory(prefix='ai-work-test-') as tmp:
+                if args.headless and sys.platform == 'win32' and getattr(sys, 'frozen', False):
+                    test_windows_package(Path(tmp))
+                    code = 0
+                else:
+                    code = run(Path(tmp).resolve(), test=True, daily=args.daily)
+        except Exception:
+            # A windowed PyInstaller exception dialog would block an unattended runner.
+            import traceback
+            if sys.stderr:
+                traceback.print_exc()
+            elif os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_TEMP'):
+                (Path(os.environ['RUNNER_TEMP']) / 'ai-work-self-test.log').write_text(
+                    traceback.format_exc(), encoding='utf-8')
+            os._exit(1)
         print('自测通过。' if code == 0 else '自测未通过。', flush=True)
         # Skip interpreter shutdown: the GUI toolkit's helper threads need not be joined for a test.
         os._exit(code)

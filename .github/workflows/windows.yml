@@ -2,6 +2,7 @@ name: Windows installers
 on:
   push:
     branches: ['1.0/windows']
+    tags: ['windows-v*.*.*-preview.*']
   workflow_dispatch:
   release:
     types: [published]
@@ -11,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -49,11 +51,21 @@ jobs:
           if ($env:GITHUB_EVENT_NAME -eq 'release') {
             if ($env:GITHUB_REF_NAME -notmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') { throw 'Expected vX.Y.Z' }
             ./desktop/windows/build.ps1 -Version $Matches[1]
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^windows-v([0-9]+\.[0-9]+\.[0-9]+)-preview\.[0-9]+$') {
+              throw 'Expected windows-vX.Y.Z-preview.N'
+            }
+            ./desktop/windows/build.ps1 -Version $Matches[1]
           } else {
             ./desktop/windows/build.ps1
           }
       - name: Verify install, reinstall, uninstall and data preservation
         run: ./desktop/windows/test-installer.ps1
+      - name: Show packaged test errors
+        if: failure()
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ai-work-self-test.log'
+          if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 18 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: AI-Work-Windows-x64
@@ -66,7 +78,7 @@ jobs:
 
   attach:
     needs: build
-    if: github.event_name == 'release' && !github.event.release.prerelease
+    if: github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -74,10 +86,31 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: AI-Work-Windows-x64
-      - name: Add verified Windows assets to this release
+      - name: Publish verified Windows assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check Windows-SHA256SUMS.txt
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            AI-Work-{Tasks,Manage}-Windows-x64-Setup.exe AI-Work-{Tasks,Manage}-Windows.zip Windows-SHA256SUMS.txt
+          tr -d '\r' < Windows-SHA256SUMS.txt | sha256sum --check
+          files=(AI-Work-{Tasks,Manage}-Windows-x64-Setup.exe AI-Work-{Tasks,Manage}-Windows.zip Windows-SHA256SUMS.txt)
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${files[@]}"
+          else
+            [[ "$GITHUB_REF_NAME" =~ ^windows-v([0-9]+\.[0-9]+\.[0-9]+)-preview\.([0-9]+)$ ]] || exit 1
+            title="AI Work Windows x64 预览版 ${BASH_REMATCH[2]} · 基于 v${BASH_REMATCH[1]}"
+            base="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --prerelease --latest=false --title "$title" --notes-file - "${files[@]}" <<EOF
+          适用于 Windows 10 / 11 x64。选一个产品下载，运行安装包后从开始菜单打开。
+
+          | 产品 | 安装包 | 便携版 |
+          | --- | --- | --- |
+          | 员工端 AI Work Tasks | [下载安装包]($base/AI-Work-Tasks-Windows-x64-Setup.exe) | [下载 ZIP]($base/AI-Work-Tasks-Windows.zip) |
+          | 管理端 AI Work Manage | [下载安装包]($base/AI-Work-Manage-Windows-x64-Setup.exe) | [下载 ZIP]($base/AI-Work-Manage-Windows.zip) |
+
+          已内置 Python 和网页资源。便携版请完整解压后运行。若缺少 [Microsoft WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download-section)，请按提示安装。
+
+          安装包尚无 Windows 代码签名，可用 PowerShell 的 Get-FileHash 与 [校验清单]($base/Windows-SHA256SUMS.txt) 核对。试用前建议备份本机数据。
+
+          「设置 → 关于」检查后续正式版。下载更新后先退出工作台，再运行安装包。员工端与管理端的数据分开保存，覆盖安装会保留数据。
+          EOF
+          fi

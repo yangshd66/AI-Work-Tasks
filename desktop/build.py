@@ -207,7 +207,9 @@ def build(output, product='tasks', publish_only=False, version=None, smoke=False
             os.replace(temporary_image, final_image)
         else:
             if smoke:
-                subprocess.run([str(output / name / (name + '.exe')), '--self-test'], check=True, timeout=110)
+                options = ['--headless'] if os.environ.get('GITHUB_ACTIONS') == 'true' else []
+                subprocess.run([str(output / name / (name + '.exe')), '--self-test', *options],
+                               check=True, timeout=110)
             shutil.make_archive(str(output / (spec['slug'] + '-Windows')), 'zip', output, name)
             if iscc:
                 subprocess.run([str(iscc), '/Qp', f'/DProduct={product}', f'/DAppVersion={version}',

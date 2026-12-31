@@ -73,7 +73,7 @@ foreach ($app in $apps) {
             -not (Test-Path -LiteralPath $app.Registration)) {
             throw "Wrong product or incomplete installation of $($app.Name)"
         }
-        Invoke-AiWorkBinary $app.Exe @('--self-test')
+        Invoke-AiWorkBinary $app.Exe @('--self-test', '--headless')
     }
 }
 
