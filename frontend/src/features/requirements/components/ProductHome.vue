@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import BaseIcon from '../../../shared/components/BaseIcon.vue'
-import { usePreviewStore } from '../../preview/store'
+import { useRequirements } from '../context'
 import { BUCKET_LABEL, STAGE_LABEL, type Bucket } from '../domain'
 
 /* Product-manager dashboard: only the things that need action. Each number is a link into the
  * filtered 我的需求 list; below it the current requirement list and the recent flow. No decorative
  * charts. */
 const props = defineProps<{ icons: Record<string, string> }>()
-const store = usePreviewStore()
+const store = useRequirements()
 const ORDER: Bucket[] = ['incomplete', 'review', 'handoff', 'rejected', 'acceptance', 'due']
 const tiles = computed(() => ORDER.map(b => ({ key: b, label: BUCKET_LABEL[b], count: store.buckets[b]?.length || 0 })))
 function jump(bucket: Bucket) {
@@ -25,7 +25,7 @@ function jump(bucket: Bucket) {
     </section>
     <section class="pm-cols">
       <div class="pm-col">
-        <header class="between"><h2>我的需求</h2><button type="button" class="quiet" @click="store.open('mine')">全部<BaseIcon :path="icons.arrow || ''" /></button></header>
+        <header class="between"><h2>我的需求</h2><button type="button" class="quiet" @click="store.filters = {}; store.open('mine')">全部<BaseIcon :path="icons.arrow || ''" /></button></header>
         <ul class="pm-list">
           <li v-for="r in store.mine.slice(0, 6)" :key="r.id">
             <button type="button" class="pm-row" @click="store.open('requirement', { kind: 'requirement', id: r.id })">
@@ -33,7 +33,7 @@ function jump(bucket: Bucket) {
               <span class="tag" :class="r.stage">{{ STAGE_LABEL[r.stage] }}</span>
             </button>
           </li>
-          <li v-if="!store.mine.length" class="empty-line">还没有需求。</li>
+          <li v-if="!store.mine.length" class="empty-line">还没有需求。<button v-if="store.live" type="button" class="link" @click="store.open('edit', { kind: 'edit', id: 'new' })">新建需求</button></li>
         </ul>
       </div>
       <div class="pm-col">

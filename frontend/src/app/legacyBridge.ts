@@ -42,4 +42,5 @@ export { buildWorkIndexView } from '../features/work-index/selectors'
  * its own pages until the user exits the preview. */
 export { mountPreview, type PreviewMount } from '../features/preview/mount'
 export type { PreviewPending } from '../features/preview/store'
-export { isEmployeeRole } from '../features/roles'
+export { isEmployeeRole, isRequirementPage, usesRequirementPage } from '../features/roles'
+export { mountRequirements } from '../features/requirements/mount'

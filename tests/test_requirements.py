@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from ai_work_tasks.domain import requirements as rules
 from ai_work_tasks.integrations.workspace_ai import Runs
+from ai_work_tasks.runtime import atomic, json_text
 from ai_work_tasks.workbench.workspace import Workspace
 
 
@@ -18,6 +19,7 @@ class RequirementRulesTests(unittest.TestCase):
         self.assertEqual([o['to'] for o in rules.transitions_for('handoff', 'product', needs_ui=False)], ['dev'])
         self.assertEqual(rules.transitions_for('handoff', 'product', needs_ui=True)[0]['kind'], 'forward')
         self.assertEqual(rules.transitions_for('ui', 'dev'), [])
+        self.assertNotIn('ui', [o['to'] for o in rules.transitions_for('acceptance', 'product', needs_ui=False)])
         self.assertEqual([o['action'] for o in rules.transitions_for('acceptance', 'product')],
                          ['验收通过', '退回 UI', '退回研发', '退回测试'])
         self.assertTrue(all(o['needs_note'] for o in rules.transitions_for('qa', 'qa') if o['kind'] == 'reject'))
@@ -91,18 +93,146 @@ class RequirementActionTests(unittest.TestCase):
         self.addCleanup(self.ws.runs.cancel)
         self.ws.action('role', {'role': 'product'})
         # First-run gate: both services configured through external credential files (no keyring).
-        from ai_work_tasks.runtime import atomic, json_text
         (self.root / 'login.md').write_text('## 登录地址\nhttp://zentao.example.test\n\n## 账号\nalice\n\n## 密码\nsecret\n', encoding='utf-8')
         (self.root / 'token.txt').write_text('mock-token\n', encoding='utf-8')
         atomic(self.root / 'local.json', json_text({'zentao_url': 'http://zentao.example.test', 'zentao_account': 'alice', 'zentao_login_file': 'login.md',
                                                    'gitlab_url': 'http://gitlab.example.test:6883', 'gitlab_account': 'alice', 'gitlab_token_file': 'token.txt'}))
 
     def call(self, action, **params):
-        return self.ws.action(action, dict(role='product', **params))
+        return self.ws.action(action, {'role': 'product', **params})
 
     def doc(self, **extra):
         return {**rules.new_document(), 'background': 'b', 'goal': 'g', 'scenarios': 's', 'features': 'f', 'pages': 'p',
                 'rules': 'r', 'exceptions': 'e', 'acceptance': 'a', 'attachments': 'https://www.figma.com/design/x', **extra}
+
+    def workstation(self, role, **extra):
+        # A new operator receives the same fixture. Never change role via a client-side preview.
+        atomic(self.root / 'workspace.json', json_text(dict(self.ws.read(), role=role, **extra)))
+
+    def test_locked_roles_work_through_design_bug_return_regression_and_acceptance(self):
+        req = self.call('requirements-save', title='地图', owner='张三', product_id='p', doc=self.doc())['requirement']
+        rid = req['id']
+
+        def write(role, action, **params):
+            nonlocal req
+            before = req['updated_at']
+            snapshot = self.call('requirements-' + action, role=role, id=rid, actor='伪造姓名',
+                                 expected_updated_at=before, **params)
+            req = snapshot['requirement']
+            self.assertNotEqual(before, req['updated_at'])
+            self.assertEqual(req['logs'][0]['actor'], 'alice')
+            self.assertEqual(snapshot, self.call('requirements-get', role=role, id=rid))
+            return snapshot
+
+        tasks = [dict(id=kind, kind=kind, title=kind, owner='小张') for kind in ('ui', 'frontend', 'test')]
+        write('product', 'split', tasks=tasks)
+        for stage in ('review', 'handoff', 'ui'):
+            write('product', 'transition', to=stage)
+        self.workstation('ui')
+        with self.assertRaises(ValueError):
+            write('ui', 'task', task_id='frontend', status='done')
+        for link in ('', 'javascript:alert(1)', 'https://user:secret@demo.test/'):
+            with self.assertRaises(ValueError):
+                write('ui', 'task', task_id='ui', status='done', deliverable=link)
+        write('ui', 'task', task_id='ui', status='doing')
+        design = write('ui', 'task', task_id='ui', status='done', deliverable='https://design.test/map', version='v2')
+        self.assertEqual(design['tasks'][0]['deliverables'][0]['version'], 'v2')
+        write('ui', 'transition', to='dev')
+        self.workstation('dev')
+        write('dev', 'task', task_id='frontend', status='done')
+        write('dev', 'transition', to='qa')
+        self.workstation('qa')
+        case = write('qa', 'case', task_id='test', title='缩放', status='fail', expected='可缩放')['cases'][0]
+        write('qa', 'task', task_id='test', status='done')
+        with self.assertRaisesRegex(ValueError, '用例'):
+            write('qa', 'transition', to='acceptance')
+        bug = write('qa', 'bug', op='add', title='缩放失败', task_id='test', severity=2)['bugs'][0]
+        with self.assertRaises(ValueError):
+            write('qa', 'bug', op='resolve', bug_id=bug['id'])
+        for passed in (False, True):
+            result = write('qa', 'transition', to='dev', note='缩放仍有异常')
+            self.assertEqual(result['tasks'][1]['status'], 'reopened')
+            self.workstation('dev')
+            write('dev', 'task', task_id='frontend', status='done')
+            with self.assertRaisesRegex(ValueError, '修复'):
+                write('dev', 'transition', to='qa')
+            write('dev', 'bug', op='resolve', bug_id=bug['id'])
+            write('dev', 'transition', to='qa')
+            self.workstation('qa')
+            saved = write('qa', 'case', case_id=case['id'], status='pass' if passed else 'fail', actual='已执行')
+            self.assertEqual(saved['cases'][0]['expected'], '可缩放')
+            write('qa', 'task', task_id='test', status='done')
+            with self.assertRaisesRegex(ValueError, 'Bug'):
+                write('qa', 'transition', to='acceptance')
+            result = write('qa', 'bug', op='pass' if passed else 'fail', bug_id=bug['id'])
+            self.assertEqual(result['bugs'][0]['status'], 'closed' if passed else 'active')
+        write('qa', 'transition', to='acceptance')
+        self.workstation('product')
+        write('product', 'transition', to='release')
+        write('product', 'transition', to='done')
+
+    def test_optimistic_conflict_role_gate_and_archived_children(self):
+        record = dict(title='缓存', product_id='p', owner='张三', needs_ui=False, doc=self.doc())
+        created = self.call('requirements-save', **record)['requirement']
+        ident = created['id']
+        row = dict(kind='frontend', owner='张三', title='列表', id='fe')
+        self.call('requirements-split', id=ident, tasks=[row], expected_updated_at=created['updated_at'])
+        with self.assertRaises(FileExistsError):
+            self.call('requirements-save', id=ident, expected_updated_at=created['updated_at'], **record)
+        self.call('requirements-archive', id=ident, archived=True)
+        self.assertFalse(self.call('requirements-list')['tasks'])
+        self.assertEqual(self.call('requirements-list', archived=True)['tasks'][0]['id'], 'fe')
+        with self.assertRaisesRegex(ValueError, '归档'):
+            self.call('requirements-save', id=ident, **record)
+        self.call('requirements-archive', id=ident, archived=False)
+        original = self.ws.requirements_path.read_bytes()
+        for role in ('ui', 'dev', 'qa'):
+            self.workstation(role)
+            for op in ('save', 'split', 'archive'):
+                with self.assertRaisesRegex(ValueError, '产品经理'):
+                    self.call('requirements-' + op, role=role, id=ident, tasks=[row], **record)
+            with self.assertRaises(FileExistsError):
+                self.call('requirements-save', id=ident, **record)
+            with self.assertRaises(ValueError):
+                self.call('requirements-task', id=ident, role=role, task_id='fe', status='done')
+        self.workstation('admin')
+        with self.assertRaises(FileExistsError):
+            self.call('requirements-list', role='admin')
+        self.assertEqual(self.ws.requirements_path.read_bytes(), original)
+
+    def test_profile_hierarchy_legacy_records_and_no_cross_requirement_changes(self):
+        self.workstation('product', profiles={'p': {'id': 'p'}, 'x': {'id': 'x'}, 's': {'id': 's', 'parent_id': 'p'}})
+        atomic(self.ws.requirements_path, json_text({'requirements': [], 'other': '保留'}))
+        with self.assertRaisesRegex(ValueError, '产品下'):
+            self.call('requirements-save', title='列表', product_id='x', project_id='s')
+        ids = []
+        for title in ('列表', '地图'):
+            row = self.call('requirements-save', title=title, owner='张三', doc=self.doc(), product_id='p',
+                            project_id='s', needs_ui=False)['requirement']
+            ident = row['id']
+            ids.append(ident)
+            self.call('requirements-split', id=ident, tasks=[dict(id='fe', title=title, kind='frontend', owner='张三')])
+            for to in ('review', 'handoff', 'dev'):
+                self.call('requirements-transition', id=ident, to=to)
+        self.workstation('dev')
+        self.call('requirements-task', id=ids[0], role='dev', task_id='fe', status='done')
+        self.assertEqual(self.call('requirements-get', role='dev', id=ids[1])['tasks'][0]['status'], 'pending')
+        self.workstation('product')
+        with self.assertRaisesRegex(ValueError, '已有处理记录'):
+            self.call('requirements-split', id=ids[0], tasks=[])
+        self.assertEqual(self.ws.requirements_read()['other'], '保留')
+
+    def test_split_cycle_or_disabling_existing_design_preserves_previous_work(self):
+        req = self.call('requirements-save', title='迭代', needs_ui=True)['requirement']
+        design = dict(id='u', kind='ui', title='设计', owner='a')
+        frontend = dict(id='f', kind='frontend', title='研发', owner='b', depends_on=['u'])
+        self.call('requirements-split', id=req['id'], tasks=[design, frontend])
+        before = self.ws.requirements_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, '循环依赖'):
+            self.call('requirements-split', id=req['id'], tasks=[dict(design, depends_on=['f']), frontend])
+        with self.assertRaisesRegex(ValueError, '移除 UI'):
+            self.call('requirements-save', id=req['id'], title='迭代', needs_ui=False)
+        self.assertEqual(self.ws.requirements_path.read_bytes(), before)
 
     def test_save_split_and_walk_the_whole_flow(self):
         saved = self.call('requirements-save', id='', title='告警列表支持按级别筛选', owner='林晓', product_id='gridview', project_id='v16',
@@ -147,7 +277,6 @@ class RequirementActionTests(unittest.TestCase):
                                                 deliverable='https://www.figma.com/design/x')
         data['requirements'] = [updated if r['id'] == rid else r for r in data['requirements']]
         data['tasks'] = [t for t in data['tasks'] if t.get('req_id') != rid] + tasks
-        from ai_work_tasks.runtime import atomic, json_text
         atomic(self.root / '需求.json', json_text(data))
         req = self.call('requirements-get', id=rid)['requirement']
         self.assertEqual(req['stage'], 'dev')

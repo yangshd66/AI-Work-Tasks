@@ -87,7 +87,7 @@ export function mountApp(el: Element, icons: IconTable, snapshot: ShellSnapshot)
     return guard(target)
   })
   // Confirmed navigations (any source) are reported to the shell, which mounts the matching page.
-  router.afterEach(to => { onRouteChanged?.(routeTarget(to), to) })
+  router.afterEach((to, _from, failure) => { if (!failure) onRouteChanged?.(routeTarget(to), to) })
   /** Set by the shell through ``afterEach``; called after every navigation that was not vetoed. */
   let onRouteChanged: ((target: { page: PageKey; key: string }, to: { fullPath: string }) => void) | null = null
 

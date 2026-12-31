@@ -10,7 +10,7 @@ import { STAGE_LABEL, type Requirement } from '../domain'
  * and 需求池 (same data source, different default filter). Names are resolved by the parent so the
  * list never guesses a product from a title. */
 const props = defineProps<{
-  icons: Record<string, string>; rows: Requirement[]; loading?: boolean; error?: string; selectedId?: string; mode: 'mine' | 'pool'
+  icons: Record<string, string>; rows: Requirement[]; readonly?: boolean; busy?: boolean; loading?: boolean; error?: string; selectedId?: string; mode: 'mine' | 'pool'
   productName: (id: string) => string; projectName: (id: string) => string
 }>()
 const emit = defineEmits<{ open: [id: string]; edit: [id: string]; duplicate: [id: string]; archive: [id: string, value: boolean]; follow: [id: string]; retry: [] }>()
@@ -30,7 +30,7 @@ const arrow = (key: SortKey) => (sort.value.key === key ? (sort.value.dir === 1 
   <div class="req-list-wrap">
     <p v-if="error" class="warning" role="alert">{{ error }} <button type="button" class="text" @click="emit('retry')">重试</button></p>
     <div v-if="loading" class="blank loading"><div class="loading-line"><span class="spinner"></span><span>正在读取需求…</span></div></div>
-    <EmptyState v-else-if="!sorted.length" :title="mode === 'mine' ? '没有匹配的需求' : '需求池为空'" :text="mode === 'mine' ? '调整筛选条件，或新建一条需求。' : '当前账号有权限的禅道需求会显示在这里。'">
+    <EmptyState v-else-if="!sorted.length" :title="mode === 'mine' ? '没有匹配的需求' : '需求池为空'" :text="readonly ? '调整筛选条件，或等待上游交接。' : '调整筛选条件，或新建一条需求。'">
       <slot name="empty" />
     </EmptyState>
     <div v-else class="table-scroll">
@@ -56,11 +56,11 @@ const arrow = (key: SortKey) => (sort.value.key === key ? (sort.value.dir === 1 
             <td class="mono">{{ r.due || '—' }}</td>
             <td class="row-actions" @click.stop>
               <button type="button" class="mini" title="查看需求" @click="emit('open', r.id)"><BaseIcon :path="icons.notes || ''" /></button>
-              <button v-if="mode === 'mine'" type="button" class="mini" title="编辑" @click="emit('edit', r.id)"><BaseIcon :path="icons.edit || ''" /></button>
-              <button type="button" class="mini" title="复制需求" @click="emit('duplicate', r.id)"><BaseIcon :path="icons.copy || ''" /></button>
-              <button v-if="mode === 'mine' && !r.archived" type="button" class="mini" title="归档" @click="emit('archive', r.id, true)"><BaseIcon :path="icons.archive || ''" /></button>
-              <button v-else-if="mode === 'mine'" type="button" class="mini" title="恢复" @click="emit('archive', r.id, false)"><BaseIcon :path="icons.back || ''" /></button>
-              <button v-if="mode === 'pool'" type="button" class="mini" :title="r.followed ? '取消关注' : '关注'" @click="emit('follow', r.id)"><BaseIcon :path="r.followed ? (icons.check || '') : (icons.plus || '')" /></button>
+              <button v-if="!readonly && mode === 'mine' && !r.archived && r.stage !== 'done'" type="button" class="mini" :disabled="busy" title="编辑" @click="emit('edit', r.id)"><BaseIcon :path="icons.edit || ''" /></button>
+              <button v-if="!readonly" type="button" class="mini" :disabled="busy" title="复制需求" @click="emit('duplicate', r.id)"><BaseIcon :path="icons.copy || ''" /></button>
+              <button v-if="!readonly && mode === 'mine' && !r.archived" :disabled="busy" type="button" class="mini" title="归档" @click="emit('archive', r.id, true)"><BaseIcon :path="icons.archive || ''" /></button>
+              <button v-else-if="!readonly && mode === 'mine'" :disabled="busy" type="button" class="mini" title="恢复" @click="emit('archive', r.id, false)"><BaseIcon :path="icons.back || ''" /></button>
+              <button v-if="!readonly && mode === 'pool'" type="button" class="mini" :title="r.followed ? '取消关注' : '关注'" @click="emit('follow', r.id)"><BaseIcon :path="r.followed ? (icons.check || '') : (icons.plus || '')" /></button>
             </td>
           </tr>
         </tbody>

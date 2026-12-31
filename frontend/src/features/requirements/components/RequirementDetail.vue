@@ -1,93 +1,134 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import BaseIcon from '../../../shared/components/BaseIcon.vue'
 import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
-import SplitTasks from './SplitTasks.vue'
-import { usePreviewStore } from '../../preview/store'
-import { DEMO_PRODUCTS } from '../../preview/demo'
-import { DOC_SECTIONS, PRIORITY_LABEL, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL, tasksReady, type SplitTask, type TransitionOption } from '../domain'
+import DeliverableLink from './DeliverableLink.vue'
+import { useRequirements } from '../context'
+import { DOC_SECTIONS, PRIORITY_LABEL, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL, tasksReady, type SplitTask, type TransitionOption, type TestCase } from '../domain'
 
-/* 需求详情: the basics on top, five tabs below. Every tab is a real view over the shared demo data:
- * UI 设计 shows the design task and its deliverable versions, 研发任务 the dev tasks with the
- * requirement's design links, 测试验收 the cases and Bugs, 流转记录 the full history (including
- * task-level entries). Transitions render as buttons for the current preview role; a rejection
- * asks for a note first. The preview store is passed in (same Pinia instance for every page). */
 const props = defineProps<{ icons: Record<string, string>; reqId: string; initialTab?: string }>()
-const store = usePreviewStore()
+const store = useRequirements()
 const TABS = ['需求详情', 'UI 设计', '研发任务', '测试验收', '流转记录'] as const
 type Tab = typeof TABS[number]
-const tab = ref<Tab>((TABS as readonly string[]).includes(props.initialTab || '') ? (props.initialTab as Tab) : '需求详情')
+const tab = ref<Tab>(TABS.find(t => t === props.initialTab) || '需求详情')
 const rejecting = ref<TransitionOption | null>(null)
 const note = ref('')
-const deliverable = ref('')
+const delivery = ref<Record<string, string>>({})
 const designLink = ref('')
 const designVersion = ref('')
 const newBug = ref(false)
 const bugTitle = ref('')
+const bugSteps = ref('')
+const bugTaskId = ref('')
 const bugSeverity = ref<1 | 2 | 3 | 4>(2)
-
+const caseDraft = ref<TestCase | null>(null)
 const req = computed(() => store.requirements.find(r => r.id === props.reqId) || null)
+const currentStage = computed(() => !req.value?.archived && req.value?.stage === store.role)
 const options = computed(() => {
-  // The role's own "finish my stage" action lives in its tab (UI: 提交设计 insists on a design
-  // link; QA: 测试通过 is blocked by open Bugs) — the header box only offers the remaining
-  // transitions so the same action is never available twice with different rules.
-  const all = req.value ? store.optionsFor(req.value, store.role) : []
-  return all.filter(o => !((store.role === 'ui' && o.to === 'dev' && o.kind === 'forward') || (store.role === 'qa' && o.to === 'acceptance')))
+  if (!req.value || req.value.archived) return []
+  // Each role's forward action lives in its tab, next to the checks it depends on.
+  return store.optionsFor(req.value, store.role).filter(o =>
+    store.role === 'product' || (o.kind === 'reject' && store.role !== 'qa'))
 })
-const tasks = computed(() => (req.value ? store.tasksOf(req.value.id) : []))
+const tasks = computed(() => store.tasksOf(props.reqId))
 const devTasks = computed(() => tasks.value.filter(t => t.kind === 'frontend' || t.kind === 'backend'))
-const cases = computed(() => (req.value ? store.casesOf(req.value.id) : []))
-const bugs = computed(() => (req.value ? store.bugsOf(req.value.id) : []))
+const cases = computed(() => store.casesOf(props.reqId))
+const bugs = computed(() => store.bugsOf(props.reqId))
 const activeBugs = computed(() => bugs.value.filter(b => b.status === 'active'))
-const uiTask = computed(() => tasks.value.find(t => t.kind === 'ui') || null)
-const testTask = computed(() => tasks.value.find(t => t.kind === 'test') || null)
+const uiTasks = computed(() => tasks.value.filter(t => t.kind === 'ui'))
+const uiTask = computed(() => uiTasks.value.find(t => t.status !== 'done'))
+const testTasks = computed(() => tasks.value.filter(t => t.kind === 'test'))
+const testTask = computed(() => testTasks.value[0])
 const revisions = computed(() => req.value?.revisions || [])
-const designVersions = computed(() => uiTask.value?.deliverables || [])
+const designVersions = computed(() => uiTasks.value.length
+  ? uiTasks.value.flatMap(t => t.deliverables)
+  : (req.value?.logs || []).filter(l => l.role === 'ui' && l.to === 'dev' && l.deliverable)
+    .reverse().map(l => ({ label: '设计稿', url: l.deliverable || '', version: l.note })))
+const lastDesign = computed(() => designVersions.value[designVersions.value.length - 1])
 const afterHandoff = computed(() => !!req.value && ['ui', 'dev', 'qa', 'acceptance', 'release', 'done'].includes(req.value.stage))
-const canEdit = computed(() => store.role === 'product' && !!req.value && req.value.stage !== 'done')
+const canEdit = computed(() => store.role === 'product' && !!req.value && !req.value.archived && req.value.stage !== 'done')
+const canSplit = computed(() => canEdit.value && (!store.live || (!cases.value.length && !bugs.value.length &&
+  tasks.value.every(t => t.status === 'pending' && !t.deliverables.length))))
 const devReady = computed(() => tasksReady(tasks.value, 'dev'))
-const roleLabel = (r: 'product' | 'ui' | 'dev' | 'qa') => (r === 'product' ? '产品' : r === 'ui' ? 'UI' : r === 'dev' ? '研发' : '测试')
+const qaEditing = computed(() => store.live && (newBug.value || !!caseDraft.value))
+const qaBlock = computed(() => {
+  if (qaEditing.value) return '请先保存或取消正在编辑的用例与 Bug。'
+  if (activeBugs.value.length) return '仍有未解决的 Bug，请退回研发修复。'
+  if (!store.live) return ''
+  if (bugs.value.some(b => b.status !== 'closed')) return '请先完成所有 Bug 的回归验证。'
+  if (cases.value.some(c => c.status !== 'pass')) return '还有未通过或未执行的用例。'
+  if (testTasks.value.length > 1 && testTasks.value.some(t => t.status !== 'done')) return '请先完成各项测试任务。'
+  return ''
+})
+const roleLabel = (r: 'product' | 'ui' | 'dev' | 'qa') => ({ product: '产品', ui: 'UI', dev: '研发', qa: '测试' })[r]
 
 function act(opt: TransitionOption) {
-  if (!req.value) return
+  if (!req.value || store.busy) return
   if (opt.needsNote) { rejecting.value = opt; note.value = ''; return }
-  store.act(opt, '')
+  void store.act(opt, '')
 }
-function confirmReject() {
-  if (!rejecting.value || !req.value) return
-  if (store.act(rejecting.value, note.value)) rejecting.value = null
+async function confirmReject() {
+  if (!rejecting.value || !req.value || store.busy) return
+  if (await store.act(rejecting.value, note.value)) rejecting.value = null
 }
-function submitDesign() {
-  if (!uiTask.value || !req.value) return
-  const link = designLink.value.trim()
+async function submitDesign() {
+  if (!req.value || store.busy) return
+  // A failed transition after the task was saved can be retried without duplicating the version.
+  const task = uiTask.value
+  const link = task || !uiTasks.value.length ? designLink.value.trim() : lastDesign.value?.url || ''
+  const version = designVersion.value.trim()
   if (!link) { store.notice = { text: '请填写设计稿链接。', error: true }; return }
-  // Record the deliverable with its version on the design task, then hand the requirement to dev.
-  store.setTaskStatus(uiTask.value, 'done', link)
-  const updated = store.tasksOf(req.value.id).find(t => t.id === uiTask.value?.id)
-  if (updated && designVersion.value.trim()) {
-    const deliverables = updated.deliverables.map((d, i) => (i === updated.deliverables.length - 1 ? { ...d, version: designVersion.value.trim() } : d))
-    store.setSplit(req.value.id, store.tasksOf(req.value.id).map(t => (t.id === updated.id ? { ...t, deliverables } : t)))
+  if (!/^https?:\/\//i.test(link)) { store.notice = { text: '请使用 http 或 https 设计稿链接。', error: true }; return }
+  if (task) {
+    if (store.live) {
+      if (!await store.setTaskStatus(task, 'done', link, version)) return
+    } else {
+      store.setTaskStatus(task, 'done', link)
+      const updated = store.tasksOf(req.value.id).find(t => t.id === task.id)
+      if (updated && version) {
+        const deliverables = updated.deliverables.map((d, i) => i === updated.deliverables.length - 1 ? { ...d, version } : d)
+        store.setSplit(req.value.id, tasks.value.map(t => t.id === task.id ? { ...t, deliverables } : t))
+      }
+    }
   }
-  store.act({ action: '提交设计', to: 'dev', kind: 'forward' }, '', link)
+  if (!uiTask.value && !await store.act({ action: '提交设计', to: 'dev', kind: 'forward' }, version, link)) return
   designLink.value = ''; designVersion.value = ''
 }
-function markDev(t: SplitTask) { store.setTaskStatus(t, 'done', 'https://gitlab.example.test/mr/' + t.id) }
-function submitTest() {
-  if (testTask.value) store.setTaskStatus(testTask.value, 'done', '')
-  store.act({ action: '测试通过', to: 'acceptance', kind: 'forward' }, '', `用例 ${cases.value.filter(c => c.status === 'pass').length}/${cases.value.length} 通过`)
+async function markDev(t: SplitTask) {
+  if (store.busy) return
+  const material = store.live ? delivery.value[t.id]?.trim() : 'https://gitlab.example.test/mr/' + t.id
+  await store.setTaskStatus(t, 'done', material)
 }
-function addBugNow() {
-  if (!req.value || !bugTitle.value.trim()) return
-  store.addBug(req.value.id, testTask.value?.id || devTasks.value[0]?.id || '', bugTitle.value.trim(), bugSeverity.value)
-  bugTitle.value = ''; newBug.value = false
+async function submitTest() {
+  if (store.busy || qaBlock.value) return
+  if (testTask.value && testTask.value.status !== 'done' && await store.setTaskStatus(testTask.value, 'done', '') === false) return
+  await store.act({ action: '测试通过', to: 'acceptance', kind: 'forward' }, '', `用例 ${cases.value.filter(c => c.status === 'pass').length}/${cases.value.length} 通过`)
 }
-function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) { store.setCase(c as never, { status: value as 'pending' | 'pass' | 'fail' }) }
+async function addBugNow() {
+  if (!req.value || !bugTitle.value.trim() || store.busy) return
+  const reqId = req.value.id, taskId = bugTaskId.value || testTask.value?.id || ''
+  if (store.live) {
+    if (!await store.addBug(reqId, taskId, bugTitle.value.trim(), bugSeverity.value, bugSteps.value.trim())) return
+  } else store.addBug(reqId, taskId || devTasks.value[0]?.id || '', bugTitle.value.trim(), bugSeverity.value)
+  resetBug()
+}
+function resetBug() {
+  bugTitle.value = ''; bugSteps.value = ''; bugSeverity.value = 2
+  bugTaskId.value = ''; newBug.value = false
+}
+function editCase(c?: TestCase) {
+  if (!req.value) return
+  if (!store.live) return store.addCase(req.value.id, testTask.value?.id || '')
+  caseDraft.value = c ? { ...c } : { id: '', reqId: props.reqId, taskId: testTask.value?.id || '', title: '', precondition: '', steps: '', expected: '', status: 'pending', actual: '' }
+}
+async function saveCase() {
+  if (store.live && !store.busy && caseDraft.value && await store.commitCase(caseDraft.value)) caseDraft.value = null
+}
 </script>
 <template>
-  <div v-if="!req" class="page"><EmptyState title="需求不存在" text="它可能已被删除，或者链接有误。" /></div>
+  <div v-if="!req" class="page"><button type="button" class="link" @click="store.goBack()">返回列表</button><EmptyState title="需求不存在" text="它可能已被删除，或者链接有误。" /></div>
   <div v-else class="page req-detail">
-    <nav class="crumbs" aria-label="面包屑"><button type="button" class="link" @click="store.goBack()">{{ store.role === 'product' ? '我的需求' : '工作台' }}</button><span>/</span><span class="mono">{{ req.code }}</span></nav>
+    <nav class="crumbs" aria-label="面包屑"><button type="button" class="link" @click="store.goBack()">{{ store.live ? '返回列表' : store.role === 'product' ? '我的需求' : '工作台' }}</button><span>/</span><span class="mono">{{ req.code }}</span></nav>
     <header class="req-head">
       <div class="req-title">
         <PriorityTag :value="req.priority" /><span class="tag" :class="req.stage">{{ STAGE_LABEL[req.stage] }}</span>
@@ -97,11 +138,12 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
       </div>
       <div class="row-actions req-actions">
         <button v-if="canEdit" type="button" class="quiet" @click="store.open('edit', { kind: 'edit', id: req.id })">{{ '编辑' }}</button>
-        <button v-if="canEdit" type="button" class="quiet" @click="store.open('split', { kind: 'split', id: req.id })">{{ '拆分任务' }}</button>
-        <button v-if="store.role === 'product' && !req.archived && req.stage !== 'done'" type="button" class="quiet" @click="store.archive(req, true)">{{ '归档' }}</button>
-        <button v-else-if="store.role === 'product' && req.archived" type="button" class="quiet" @click="store.archive(req, false)">{{ '恢复' }}</button>
+        <button v-if="canSplit" type="button" class="quiet" @click="store.open('split', { kind: 'split', id: req.id })">{{ '拆分任务' }}</button>
+        <button v-if="store.role === 'product' && !req.archived" type="button" class="quiet" :disabled="store.busy" @click="store.archive(req, true)">{{ '归档' }}</button>
+        <button v-else-if="store.role === 'product' && req.archived" type="button" class="quiet" :disabled="store.busy" @click="store.archive(req, false)">{{ '恢复' }}</button>
       </div>
     </header>
+    <p v-if="req.archived" class="notice">此需求已归档，恢复后可继续处理。</p>
     <section class="req-basics">
       <dl class="facts">
         <div><dt>所属产品</dt><dd>{{ store.productName(req.productId) }}</dd></div>
@@ -115,7 +157,7 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
       </dl>
       <div v-if="options.length" class="transition-box">
         <strong>下一步</strong>
-        <button v-for="o in options" :key="o.action" type="button" :class="o.kind === 'reject' ? 'danger' : 'primary'" @click="act(o)">{{ o.action }}</button>
+        <button v-for="o in options" :key="o.action" type="button" :class="o.kind === 'reject' ? 'danger' : 'primary'" @click="act(o)" :disabled="store.busy">{{ o.action }}</button>
         <p v-if="req.stage === 'handoff' && !req.needsUi" class="muted">纯后端需求：直接进入研发，不创建 UI 设计任务。</p>
         <p v-if="req.stage === 'dev' && store.role === 'dev' && !devReady.ok" class="muted">{{ devReady.missing }}后可提测。</p>
       </div>
@@ -130,7 +172,7 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
         <h3>{{ s.label }}</h3>
         <pre v-if="req.doc[s.key]" class="doc-text">{{ req.doc[s.key] }}</pre><p v-else class="muted">{{ s.hint }}（待补充）</p>
         <ul v-if="s.key === 'attachments' && req.doc.attachments" class="links">
-          <li v-for="l in req.doc.attachments.split('\n').filter(Boolean)" :key="l"><a v-if="l.startsWith('http')" :href="l" target="_blank" rel="noopener">{{ l }}</a><span v-else>{{ l }}</span></li>
+          <li v-for="l in req.doc.attachments.split('\n').filter(Boolean)" :key="l"><DeliverableLink :url="l" /></li>
         </ul>
       </section>
       <section v-if="revisions.length" class="doc-sec"><h3>历史版本</h3>
@@ -140,89 +182,136 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
 
     <section v-else-if="tab === 'UI 设计'" class="tab-body">
       <EmptyState v-if="!req.needsUi" title="该需求不需要 UI 设计" text="纯后端需求已跳过设计环节，直接进入研发。" />
-      <template v-else-if="uiTask">
-        <div class="between"><h3>{{ uiTask.title }}</h3><span class="tag" :class="uiTask.status">{{ TASK_STATUS_LABEL[uiTask.status] }}</span></div>
-        <p class="muted">负责人 {{ uiTask.owner || '待定' }} · 预估 {{ uiTask.estimate }}h · 截止 {{ uiTask.end || '—' }}</p>
+      <template v-else>
+        <div v-for="t in uiTasks" :key="t.id" class="task-card">
+          <div class="between"><strong>{{ t.title }}</strong><span class="tag" :class="t.status">{{ TASK_STATUS_LABEL[t.status] }}</span></div>
+          <p class="muted">负责人 {{ t.owner || '待定' }} · 预估 {{ t.estimate }}h · 截止 {{ t.end || '—' }}</p>
+          <button v-if="store.live && currentStage && store.role === 'ui' && t.status === 'pending'" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'doing')">开始设计</button>
+        </div>
         <h4>设计稿版本</h4>
         <ul class="design-versions">
-          <li v-for="(d, i) in designVersions" :key="i"><a :href="d.url" target="_blank" rel="noopener">{{ d.label }}</a><span class="tag">{{ d.version || 'v?' }}</span></li>
+          <li v-for="(d, i) in designVersions" :key="i"><DeliverableLink :url="d.url" :label="d.label" /><span v-if="d.version" class="tag">{{ d.version }}</span></li>
           <li v-if="!designVersions.length" class="muted">设计稿尚未提交。</li>
         </ul>
         <h4>页面及交互说明（来自需求）</h4><pre class="doc-text">{{ req.doc.pages || '（待补充）' }}</pre>
-        <div v-if="store.role === 'ui' && req.stage === 'ui'" class="ui-actions">
-          <label>设计稿链接<input data-vue="1" v-model="designLink" placeholder="https://www.figma.com/design/…" /></label>
-          <label>版本号<input data-vue="1" v-model="designVersion" placeholder="v1.0" /></label>
+        <div v-if="store.role === 'ui' && currentStage" class="ui-actions">
+          <template v-if="uiTask || !uiTasks.length">
+            <strong v-if="uiTask && uiTasks.length > 1">本次交付 · {{ uiTask.title }}</strong>
+            <label>设计稿链接<input data-vue="1" type="url" v-model="designLink" placeholder="粘贴设计稿的共享链接" /></label>
+            <label>版本号<input data-vue="1" v-model="designVersion" placeholder="v1.0" /></label>
+          </template>
           <div class="row-actions">
-            <button type="button" class="primary" @click="submitDesign">提交设计</button>
-            <button type="button" class="danger" @click="rejecting = { action: '退回需求补充', to: 'handoff', needsNote: true, kind: 'reject' }; note = ''">退回需求</button>
+            <button type="button" class="primary" :disabled="store.busy" @click="submitDesign">{{ uiTasks.filter(t => t.status !== 'done').length > 1 ? '提交当前设计稿' : '提交设计' }}</button>
+            <button v-if="!store.live" type="button" class="danger" @click="rejecting = { action: '退回需求补充', to: 'handoff', needsNote: true, kind: 'reject' }; note = ''">退回需求</button>
           </div>
         </div>
-        <p v-else-if="store.role === 'ui'" class="muted">需求当前处于「{{ STAGE_LABEL[req.stage] }}」，{{ req.stage === 'handoff' ? '等待产品经理交接设计。' : '设计环节已结束。' }}</p>
+        <p v-else-if="store.role === 'ui'" class="muted">需求当前处于「{{ STAGE_LABEL[req.stage] }}」。</p>
       </template>
-      <EmptyState v-else title="尚未拆分设计任务" text="回到需求详情，由产品经理在「拆分任务」中创建 UI 设计任务。" />
     </section>
 
     <section v-else-if="tab === '研发任务'" class="tab-body">
-      <p class="muted">共 {{ devTasks.length }} 个研发任务 · 设计稿 {{ designVersions.length ? designVersions.length + ' 个版本' : '无' }}<template v-if="designVersions.length">：<a :href="designVersions[designVersions.length - 1]?.url" target="_blank" rel="noopener">{{ designVersions[designVersions.length - 1]?.label }}</a></template></p>
+      <p class="muted">共 {{ devTasks.length }} 个研发任务 · 设计稿 {{ designVersions.length ? designVersions.length + ' 个版本' : '无' }}<template v-if="lastDesign"> · <DeliverableLink v-bind="lastDesign" /></template></p>
       <ul class="task-cards">
         <li v-for="t in devTasks" :key="t.id" class="task-card">
           <div class="between"><strong>{{ t.title }}</strong><span class="tag" :class="t.status">{{ TASK_STATUS_LABEL[t.status] }}</span></div>
           <p class="muted">{{ TASK_KIND_LABEL[t.kind] }} · {{ t.owner || '待定' }} · {{ t.estimate }}h · {{ t.start || '?' }} → {{ t.end || '?' }}<template v-if="t.dependsOn.length"> · 依赖 {{ t.dependsOn.length }} 项</template></p>
           <p>{{ t.note }}</p>
-          <details v-if="t.deliverables.length" class="deliv"><summary>交付物 {{ t.deliverables.length }}</summary><a v-for="d in t.deliverables" :key="d.url + d.label" :href="d.url" target="_blank" rel="noopener">{{ d.label }}<em v-if="d.version">{{ d.version }}</em></a></details>
-          <div v-if="store.role === 'dev' && req.stage === 'dev' && t.status !== 'done'" class="row-actions">
-            <button type="button" class="primary" @click="markDev(t)">标记完成</button>
+          <details v-if="t.deliverables.length" class="deliv"><summary>交付物 {{ t.deliverables.length }}</summary><DeliverableLink v-for="(d, i) in t.deliverables" :key="i" v-bind="d" /></details>
+          <div v-if="store.role === 'dev' && currentStage && t.status !== 'done'" class="row-actions">
+            <template v-if="store.live">
+              <input data-vue="1" v-model="delivery[t.id]" aria-label="交付链接或说明" placeholder="交付链接或说明（可选）" />
+              <button v-if="t.status === 'pending'" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'doing')">开始研发</button>
+            </template>
+            <button type="button" class="primary" :disabled="store.busy" @click="markDev(t)">标记完成</button>
             <span v-if="t.status === 'reopened'" class="tag rejected">被退回，需修复后重新完成</span>
           </div>
         </li>
       </ul>
-      <div v-if="store.role === 'dev' && req.stage === 'dev'" class="between dev-submit">
-        <p class="muted">{{ devReady.ok ? '研发任务全部完成，可以提测。' : devReady.missing + '后可提测。' }}</p>
-        <button type="button" class="primary" :disabled="!devReady.ok" @click="act({ action: '提交测试', to: 'qa', kind: 'forward' })">完成并提测</button>
+      <div v-if="store.role === 'dev' && currentStage" class="between dev-submit">
+        <p class="muted">{{ !devReady.ok ? devReady.missing : activeBugs.length ? '请先在「测试验收」中处理未解决的 Bug。' : '可以提交测试。' }}</p>
+        <button type="button" class="primary" :disabled="store.busy || !devReady.ok || !!activeBugs.length" @click="act({ action: '提交测试', to: 'qa', kind: 'forward' })">完成并提测</button>
       </div>
-      <EmptyState v-if="!devTasks.length" title="尚未拆分研发任务" text="由产品经理在「拆分任务」中创建。" />
+      <p v-if="!devTasks.length" class="muted">尚未单独拆分研发任务。</p>
     </section>
 
     <section v-else-if="tab === '测试验收'" class="tab-body">
+      <ul v-if="store.live && testTasks.length" class="task-cards">
+        <li v-for="t in testTasks" :key="t.id" class="task-card">
+          <div class="between"><strong>{{ t.title }}</strong><span class="tag" :class="t.status">{{ TASK_STATUS_LABEL[t.status] }}</span></div>
+          <div v-if="store.role === 'qa' && currentStage && t.status !== 'done'" class="row-actions">
+            <button v-if="t.status === 'pending'" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'doing')">开始测试</button>
+            <button v-if="testTasks.length > 1" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'done')">标记完成</button>
+          </div>
+        </li>
+      </ul>
       <div class="qa-cols">
         <div>
           <div class="between"><h3>测试用例 <span class="muted">{{ cases.filter(c => c.status === 'pass').length }}/{{ cases.length }} 通过</span></h3>
-            <button v-if="store.role === 'qa' && req.stage === 'qa'" type="button" class="quiet" @click="store.addCase(req.id, testTask?.id || '')">新增用例</button></div>
-          <table class="case-table"><thead><tr><th>用例</th><th>步骤</th><th>预期</th><th>结果</th><th>实际</th></tr></thead>
+            <button v-if="store.role === 'qa' && currentStage" type="button" class="quiet" :disabled="!!caseDraft || store.busy" @click="editCase()">新增用例</button></div>
+          <template v-if="store.live">
+            <form v-if="caseDraft" class="ui-actions" data-vue="1" @submit.prevent="saveCase">
+              <label>用例名称<input v-model="caseDraft.title" data-vue="1" required /></label>
+              <label v-if="testTasks.length > 1">测试任务<select v-model="caseDraft.taskId" data-vue="1"><option v-for="t in testTasks" :key="t.id" :value="t.id">{{ t.title }}</option></select></label>
+              <label>前置条件<input v-model="caseDraft.precondition" data-vue="1" /></label>
+              <label>操作步骤<textarea v-model="caseDraft.steps" rows="2" data-vue="1"></textarea></label>
+              <label>预期结果<textarea v-model="caseDraft.expected" rows="2" data-vue="1"></textarea></label>
+              <label>执行结果<select v-model="caseDraft.status" data-vue="1"><option value="pending">未执行</option><option value="pass">通过</option><option value="fail">失败</option></select></label>
+              <label>实际结果<input v-model="caseDraft.actual" data-vue="1" /></label>
+              <div class="row-actions">
+                <button class="primary" :disabled="store.busy || !caseDraft.title.trim()" type="submit">保存用例</button>
+                <button class="quiet" :disabled="store.busy" type="button" @click="caseDraft = null">取消</button>
+              </div>
+            </form>
+            <ul class="task-cards">
+              <li v-for="c in cases" :key="c.id" class="task-card">
+                <div class="between"><strong>{{ c.title }}</strong><span class="tag" :class="c.status">{{ c.status === 'pending' ? '未执行' : c.status === 'pass' ? '通过' : '失败' }}</span></div>
+                <p v-if="c.precondition">前置条件　{{ c.precondition }}</p>
+                <p v-if="c.steps">步骤　{{ c.steps }}</p>
+                <p v-if="c.expected">预期　{{ c.expected }}</p>
+                <p v-if="c.actual">实际　{{ c.actual }}</p>
+                <button v-if="store.role === 'qa' && currentStage" type="button" class="link" :disabled="!!caseDraft || store.busy" @click="editCase(c)">编辑用例</button>
+              </li>
+            </ul>
+          </template>
+          <table v-else class="case-table"><thead><tr><th>用例</th><th>步骤</th><th>预期</th><th>结果</th><th>实际</th></tr></thead>
             <tbody><tr v-for="c in cases" :key="c.id">
               <td><input data-vue="1" v-model="c.title" :disabled="store.role !== 'qa'" placeholder="用例名称" /><small class="muted">{{ c.precondition }}</small></td>
               <td><textarea data-vue="1" rows="2" v-model="c.steps" :disabled="store.role !== 'qa'"></textarea></td>
               <td><textarea data-vue="1" rows="2" v-model="c.expected" :disabled="store.role !== 'qa'"></textarea></td>
-              <td><select data-vue="1" :value="c.status" :disabled="store.role !== 'qa'" @change="caseStatus(c, ($event.target as HTMLSelectElement).value)"><option value="pending">未执行</option><option value="pass">通过</option><option value="fail">失败</option></select></td>
+              <td><select data-vue="1" v-model="c.status" :disabled="store.role !== 'qa'"><option value="pending">未执行</option><option value="pass">通过</option><option value="fail">失败</option></select></td>
               <td><input data-vue="1" v-model="c.actual" :disabled="store.role !== 'qa'" placeholder="实际结果" /></td>
             </tr></tbody></table>
           <p v-if="!cases.length" class="muted">还没有用例。</p>
         </div>
         <div>
           <div class="between"><h3>Bug <span class="muted">{{ activeBugs.length }} 未解决</span></h3>
-            <button v-if="store.role === 'qa' && req.stage === 'qa'" type="button" class="quiet" @click="newBug = !newBug">登记 Bug</button></div>
+            <button v-if="store.role === 'qa' && currentStage" type="button" class="quiet" :disabled="store.busy || newBug" @click="newBug = true">登记 Bug</button></div>
           <form v-if="newBug" class="bug-form" data-vue="1" @submit.prevent="addBugNow">
             <input data-vue="1" v-model="bugTitle" placeholder="Bug 标题" required />
+            <select v-if="store.live && testTasks.length > 1" data-vue="1" aria-label="关联测试任务" :value="bugTaskId || testTask?.id" @change="bugTaskId = ($event.target as HTMLSelectElement).value">
+              <option v-for="t in testTasks" :key="t.id" :value="t.id">{{ t.title }}</option>
+            </select>
+            <textarea v-if="store.live" data-vue="1" v-model="bugSteps" rows="2" placeholder="复现步骤（可选）"></textarea>
             <select data-vue="1" v-model="bugSeverity"><option :value="1">严重 1</option><option :value="2">严重 2</option><option :value="3">严重 3</option><option :value="4">严重 4</option></select>
-            <button type="submit" class="primary">添加</button><button type="button" class="quiet" @click="newBug = false">取消</button>
+            <button type="submit" class="primary" :disabled="store.busy || !bugTitle.trim()">添加</button><button type="button" class="quiet" :disabled="store.busy" @click="resetBug">取消</button>
           </form>
           <ul class="bug-list">
-            <li v-for="b in bugs" :key="b.id"><span class="prio" :class="'p' + b.severity">严重{{ b.severity }}</span><strong>{{ b.title }}</strong>
+            <li v-for="b in bugs" :key="b.id"><span class="prio" :class="'p' + b.severity">严重{{ b.severity }}</span><strong>{{ b.title }}</strong><span v-if="b.steps">{{ b.steps }}</span>
               <span class="tag" :class="b.status === 'active' ? 'rejected' : b.status">{{ b.status === 'active' ? '未解决' : b.status === 'resolved' ? '已修复' : '已关闭' }}</span>
               <span v-if="b.regression && b.regression !== 'pending'" class="tag" :class="b.regression === 'pass' ? 'done' : 'rejected'">回归{{ b.regression === 'pass' ? '通过' : '失败' }}</span>
-              <span v-if="store.role === 'dev' && b.status === 'active' && req.stage === 'dev'" class="row-actions"><button type="button" class="quiet" @click="store.resolveBug(b)">标记已修复</button></span>
-              <span v-if="store.role === 'qa' && b.status === 'resolved' && req.stage === 'qa'" class="row-actions">
-                <button type="button" class="quiet" @click="store.regressBug(b, true)">回归通过</button><button type="button" class="danger" @click="store.regressBug(b, false)">回归失败</button></span>
+              <span v-if="store.role === 'dev' && b.status === 'active' && currentStage" class="row-actions"><button type="button" class="quiet" :disabled="store.busy" @click="store.resolveBug(b)">标记已修复</button></span>
+              <span v-if="store.role === 'qa' && b.status === 'resolved' && currentStage" class="row-actions">
+                <button type="button" class="quiet" :disabled="store.busy" @click="store.regressBug(b, true)">回归通过</button><button type="button" class="danger" :disabled="store.busy" @click="store.regressBug(b, false)">回归失败</button></span>
             </li>
             <li v-if="!bugs.length" class="muted">还没有 Bug。</li>
           </ul>
         </div>
       </div>
-      <div v-if="store.role === 'qa' && req.stage === 'qa'" class="between qa-actions">
-        <p class="muted">测试任务：{{ testTask ? TASK_STATUS_LABEL[testTask.status] : '未拆分' }} · 未解决 Bug {{ activeBugs.length }} 个<template v-if="activeBugs.length">（存在未解决 Bug 时不能判定通过）</template></p>
+      <div v-if="store.role === 'qa' && currentStage" class="between qa-actions">
+        <p class="muted">{{ qaBlock || '可以提交产品验收。' }}</p>
         <div class="row-actions">
-          <button type="button" class="danger" @click="rejecting = { action: '退回研发', to: 'dev', needsNote: true, kind: 'reject' }; note = ''">退回研发</button>
-          <button type="button" class="primary" :disabled="!!activeBugs.length" @click="submitTest">测试通过</button>
+          <button type="button" class="danger" :disabled="store.busy || qaEditing" @click="rejecting = { action: '退回研发', to: 'dev', needsNote: true, kind: 'reject' }; note = ''">退回研发</button>
+          <button type="button" class="primary" :disabled="store.busy || !!qaBlock" @click="submitTest">测试通过</button>
         </div>
       </div>
     </section>
@@ -234,7 +323,7 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
           <div><strong>{{ l.actor }}</strong><span class="muted">{{ l.time.replace('T', ' ') }}</span>
             <p v-if="l.from !== l.to">{{ STAGE_LABEL[l.from] }} → {{ STAGE_LABEL[l.to] }}<template v-if="l.note"> · {{ l.note }}</template></p>
             <p v-else class="muted">{{ l.note }}</p>
-            <a v-if="l.deliverable" :href="l.deliverable" target="_blank" rel="noopener">{{ l.deliverable }}</a></div>
+            <DeliverableLink v-if="l.deliverable" :url="l.deliverable" /></div>
         </li>
       </ol>
     </section>
@@ -244,8 +333,9 @@ function caseStatus(c: { status: 'pending' | 'pass' | 'fail' }, value: string) {
         <header><h2>{{ rejecting.action }}</h2></header>
         <p class="muted">退回后相关任务将重新打开，需求回到「{{ STAGE_LABEL[rejecting.to] }}」。请说明原因，便于上游处理。</p>
         <label>退回原因 / 待补充内容<textarea data-vue="1" rows="4" v-model="note" placeholder="例：缺少异常场景说明"></textarea></label>
+        <p v-if="store.notice?.error" class="warning" role="alert">{{ store.notice.text }}</p>
         <div class="between"><button type="button" class="quiet" @click="rejecting = null">取消</button>
-          <button type="button" class="danger" :disabled="!note.trim()" @click="confirmReject">确认退回</button></div>
+          <button type="button" class="danger" :disabled="store.busy || !note.trim()" @click="confirmReject">确认退回</button></div>
       </section>
     </div>
   </div>

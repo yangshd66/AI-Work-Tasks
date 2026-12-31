@@ -59,7 +59,7 @@ export function transitionsFor(stage: ReqStage, role: 'product' | 'ui' | 'dev' |
       if (role !== 'product') return []
       return [
         { action: '验收通过', to: 'release', kind: 'forward' },
-        { action: '退回 UI', to: 'ui', needsNote: true, kind: 'reject' },
+        ...(skip ? [] : [{ action: '退回 UI', to: 'ui', needsNote: true, kind: 'reject' } as const]),
         { action: '退回研发', to: 'dev', needsNote: true, kind: 'reject' },
         { action: '退回测试', to: 'qa', needsNote: true, kind: 'reject' }
       ]

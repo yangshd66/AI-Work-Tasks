@@ -115,25 +115,30 @@ Cursor、Claude Code、CodeBuddy 和 DeepSeek Harness 通过工作台续接。�
 
 **测试。** `tests/test_development.py`（解析 / 交付状态 / 人工绑定 / MR 归属 / 记录 / 上下文）、`tests/test_summaries.py`（8 小节来源 / 模型改写 / 缓存 / 日报周报 / 工时估算与锁定 / `Workspace.action` 全链路：建议 → 采纳不重复、锁定不建议、报告工时与状态一致、草稿保存删除）；`frontend/src/legacy/shell.test.ts` 覆盖任务详情挂载 / 卸载研发块与 `#/reports`。
 
-## 多角色工作台与产品经理流程（8.0 / 8.1）
+## 多角色工作台与本机需求（8.2）
 
-**角色菜单统一配置。** `frontend/src/features/roles/index.ts` 是五个角色（product / ui / dev / qa / admin）菜单与页面的唯一来源：`EMPLOYEE_ROLES`、`ROLE_META`（名称、首页、工作台标题）、`ROLE_PAGES`（每个角色侧栏可见的页面）、`SHARED_PAGES`（工作空间 / 会话 / 设置）。`shellStore.workNav` 据此计算当前导航，`MainLayout.vue` 渲染；管理员的菜单仍由旧壳层提供（管理员不参与预览）。
+**角色与入口。** 员工端在首次配置后锁定角色。`features/roles/index.ts` 的 `workPages` 定义正式菜单，`pagesOf` 定义示例菜单。壳层用 `usesRequirementPage` 判断页面是否适合绑定角色，越界地址回到该角色首页。管理员沿用原有入口。
 
-**角色预览是一层覆盖，不是路由。** 左下角「研发 · 角色已锁定」是可点击菜单（`button.who`，`aria-haspopup`）；选择员工角色后，壳层 `previewEnter(role)` 记住 `{page, key, scroll}`、卸载当前页面模块、把 `#content` 交给 `mountPreview()`，预览期间 `navigate()` 短路到 `appMount.setPage`，不触碰真实页面。`dispatch('nav')` 同样转发给 `previewMount.open(id)`。预览数据在独立的 Pinia store（`features/preview/store.ts`）里，与真实工作台共享同一个 Pinia 实例但**不读不写任何后端动作**：所有流转、拆分、Bug、用例都是内存操作，`fetch` 不会出现 `requirements-*`。Vue 布局 → 壳层的唯一通道是 `document` 上的 `aiw:preview` CustomEvent（`{role}` 切换 / `{exit:true}` 退出 / `{reset:true}` 重置）。退出时 `navigate(back.page, back.key)` 回到原页面并恢复滚动位置、筛选与草稿。顶部「角色预览 · 示例数据」条可直接切换其他角色或重置示例数据。
-
-**产品经理业务链（预览内为模拟，后端有真实实现）。**
-
-| 能力 | 前端 | 真实禅道 |
+| 角色 | 正式页面 | 可操作的本机记录 |
 |---|---|---|
-| 我的需求 / 需求池 / 新建 / 编辑（9 段正文、Markdown 预览、草稿自动保存、交接后修改版本 +1 保留 revisions） | `features/requirements/components/*`，规则在 `domain.ts` | **不写禅道**。后端 `Workspace.requirement_action` 把需求存到数据目录 `需求.json`（`requirements-save/list/get/split/transition/archive`，`disk_lock` 内写入，`domain/requirements.py` 纯规则镜像前端）；真实禅道需求写回仍需人工确认，未实现 |
-| AI 产品经理助手（整理 / 场景 / 遗漏 / 验收标准 / 设计提示词 / 拆分建议 / 用例 / 进度） | `AiPanel.vue`，结果按 `## 标题` 切分，支持局部采纳 | **模拟**：`store.runAi` 用确定性模板生成，不调用模型、不消耗额度；接入真实模型时复用 `workspace_ai.Runs` |
-| 需求拆分分派（UI / 前端 / 后端 / 测试，两步提交预览） | `SplitTasks.vue`，`validate_split` 校验名称与负责人 | 任务只存在预览 / `需求.json`；**不创建禅道任务**（禅道新增任务向导仍走 7.3 的 `task-new` 流程） |
-| 跨角色流转（提交 → 评审 → 交接 → UI → 研发 → 测试 → 验收 → 发布；退回需备注并 reopen 下游任务；`needsUi=false` 跳过 UI） | `RequirementDetail.vue` 5 tab；`applyTransition` 纯函数 | 阶段与流转记录只在 `需求.json`；**不同步禅道需求状态** |
-| UI 提交设计（链接必填，版本号）/ 研发完成提测 / QA 登记 Bug → 退回 → 修复 → 回归 → 通过 | 同上；研发「标记已修复」自动完成本轮 reopened 的研发任务，只需再「完成并提测」送回测试；QA 工作台另有「研发修复中」区块 | Bug 只在预览 / `需求.json`；真实禅道 Bug 流程见上文「Bug 处理流程」 |
+| 产品经理 | 工作台、我的需求 `#/mine`、需求池 `#/pool`、项目 | 起草、查询、编辑、复制、归档与恢复、任务拆分、评审、交接、验收和确认发布 |
+| UI 设计 | 工作台、我的设计任务 `#/designs` | 开始任务，提交设计稿链接和版本 |
+| 研发 | 原工作台、我的任务、需求协作 `#/collaboration`、Bug、项目 | 登记交付、标记修复、提交测试 |
+| 测试 | 工作台、我的测试任务 `#/tests`、Bug | 维护用例与执行结果、登记缺陷、退回研发、回归、提交验收 |
 
-**禅道接口现状（截至 8.1）。** 真实读写：登录、任务同步、任务详情 / 需求 / 验收信息读取、个人工时写入、Bug 读取与解决 / 关闭（人工触发）。**只读或未接入**：需求（`ZenTao.stories` 读取、`story-save` 沿用旧路径）、需求状态写回、从拆分任务批量创建禅道任务、设计稿 / MR 关联到禅道需求。以上均在文档与界面标注为「示例数据」或「模拟」。
+各角色保留会话、设置和原有禅道任务入口。产品、UI、测试菜单把原任务页标为「禅道任务」。研发的「需求协作」展示本机需求的研发阶段和相关缺陷，独立于原有禅道任务和 Bug 列表。
 
-**测试。** `frontend/src/legacy/preview.e2e.test.ts` 用真实构建的 bundle + 真实 `workspace.js` 在 jsdom 里跑完整演示链（研发绑定 → 我的任务 → 预览产品经理 → bucket → 新建 → 保存 → 拆分 → 交接 → UI 提交设计 → 研发提测 → QA 登记 Bug / 退回 → 研发修复 / 提测 → 回归 → 测试通过 → 验收 → 发布 → 流转记录 9 条 → 退出恢复 `#/tasks`），并断言全程未触发 `/workspace/role` 或确认框。`features/preview/{store,mount}.test.ts` 覆盖纯后端跳过 UI、AI 局部采纳不覆盖原文、草稿保存。后端 `tests/test_requirements.py`（7 用例）覆盖规则与 `Workspace` 动作、角色门禁。
+**正式页面。** `workspace.js` 将本机角色、产品项目目录和已有请求通道交给 `mountRequirements`。详情、编辑和拆分沿用当前列表路径，后缀分别为 `/<id>`、`/edit:<id>`、`/split:<id>`。保存新需求后替换编辑地址。共享组件通过 `requirementContext` 获得正式 Pinia store。切页时卸载应用并忽略迟到的响应，角色或账号变化时清除暂存内容。编辑输入在本次会话内暂存，点击保存才写入磁盘。
+
+**读写边界。** `Workspace.requirement_action` 核对本机绑定角色，`application/requirements.py` 处理动作和关联记录，`domain/requirements.py` 负责阶段校验。数据目录内的 `需求.json` 保存 requirements、tasks、cases、bugs 四组记录。产品和项目使用本机目录 ID。当前没有跨数据目录的交接通道，其他设备不会收到这些记录。需求修改、任务拆分、提测、回归和确认发布均不触发禅道写回、GitLab 操作或实际发布。
+
+- `requirements-list/get` 读取需求及其关联记录。写操作包括 `requirements-save/split/archive/transition/task/case/bug`。正式页面提交 `expected_updated_at`，服务端在文件锁内比对版本，冲突时保留原文件。成功后原子写入并返回该需求及其完整子记录。日志中的操作者取自本机配置。
+- 拆分需先预览并确认。校验任务负责人和依赖关系，已有交付、处理中任务、用例或缺陷时禁止整体覆盖。取消 UI 设计前须移除已有设计任务。交接后修改正文会保留旧版本。
+- 退回须填写原因并重新打开对应任务。设计稿使用网页链接。研发提测前须完成研发任务并修复活动缺陷。测试提交验收前须完成测试任务，已有用例全部通过，缺陷全部回归关闭。归档后只允许恢复，确认发布后保留只读记录。
+
+**角色预览。** 左下角角色菜单通过 `aiw:preview` 进入、切换、重置或退出预览。壳层保存进入前的页面、选中项和滚动位置。预览使用独立的 `features/preview/store.ts` 与内存示例，不注入正式需求接口，退出后恢复原页面。AI 产品经理助手仅在预览中提供模拟结果。可以在同一次预览中切换角色演练全流程，实际绑定保持不变。
+
+**验证。** `tests/test_requirements.py` 覆盖规则、角色和阶段、关联数据保存、版本冲突与回归。`frontend/src/features/requirements/{store,detail}.test.ts` 覆盖异步切页、提交失败重试、用例及缺陷操作。`frontend/src/legacy/preview.e2e.test.ts` 加载构建后的 Vue 产物和实际壳层，验证正式菜单、保存后跳转、预览隔离与退出恢复。运行前先在 `frontend/` 构建。
 
 ## 迁移顺序及验收门槛
 

@@ -54,6 +54,32 @@ export function pagesOf(role: EmployeeRole): RolePage[] {
   return [...ROLE_PAGES[role], ...SHARED_PAGES]
 }
 
+export const REQUIREMENT_PAGES = ['mine', 'pool', 'designs', 'tests', 'collaboration'] as const
+export type RequirementPage = typeof REQUIREMENT_PAGES[number]
+
+/** The preview calls the project list "projects". In the real app it has an existing profiles route.
+ * Preserve the personal ZenTao inbox for every employee alongside local requirement work. */
+export function workPages(role: EmployeeRole): RolePage[] {
+  const pages = ROLE_PAGES[role].map(p => p.key === 'projects' ? { ...p, key: 'profiles' } : p)
+  if (role === 'dev') pages.splice(2, 0, { key: 'collaboration', label: '需求协作', icon: 'notes', group: 'work' })
+  else {
+    const tasks = ROLE_PAGES.dev.find(p => p.key === 'tasks')!
+    pages.push({ ...tasks, label: '禅道任务' })
+    if (role === 'qa') pages.push(ROLE_PAGES.dev.find(p => p.key === 'bugs')!)
+  }
+  return [...pages, ...SHARED_PAGES]
+}
+
+export function isRequirementPage(page: string): page is RequirementPage {
+  return REQUIREMENT_PAGES.some(name => name === page)
+}
+
+export function usesRequirementPage(role: unknown, page: string): boolean {
+  if (!isEmployeeRole(role)) return false
+  if (page === 'home') return role !== 'dev'
+  return isRequirementPage(page) && workPages(role).some(item => item.key === page)
+}
+
 export function isEmployeeRole(value: unknown): value is EmployeeRole {
   return typeof value === 'string' && (EMPLOYEE_ROLES as string[]).includes(value)
 }

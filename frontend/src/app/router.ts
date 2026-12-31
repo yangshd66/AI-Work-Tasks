@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory, type RouterHistory } from 'vue-router'
 import type { PageKey } from './shellStore'
+import { REQUIREMENT_PAGES, isRequirementPage } from '../features/roles'
 
 /** Hash routing for the local workbench. The Python server serves one ``/workspace`` page for every
  * screen, so the hash is the only part of the URL the client owns; ``createWebHashHistory`` keeps
@@ -14,10 +15,15 @@ import type { PageKey } from './shellStore'
 /** ``score`` (能力评分明细) is a workbench sub page reached from the dashboard's score card; it has
  * no nav entry of its own but must be a real route so the card click, a refresh on ``#score`` and
  * Back / Forward all resolve to it instead of falling through to the catch-all redirect. */
-export type AppRouteName = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports' | 'score'
+export type AppRouteName = PageKey
 
 export const WORK_PAGES: { name: AppRouteName; path: string; label: string }[] = [
   { name: 'home', path: '/', label: '工作台' },
+  { name: 'mine', path: '/mine', label: '我的需求' },
+  { name: 'pool', path: '/pool', label: '需求池' },
+  { name: 'designs', path: '/designs', label: '我的设计任务' },
+  { name: 'tests', path: '/tests', label: '我的测试任务' },
+  { name: 'collaboration', path: '/collaboration', label: '需求协作' },
   { name: 'tasks', path: '/tasks', label: '我的任务' },
   { name: 'bugs', path: '/bugs', label: 'Bug' },
   { name: 'profiles', path: '/profiles', label: '项目' },
@@ -34,6 +40,7 @@ export function createAppRouter(history?: RouterHistory) {
     history: history || createWebHashHistory(),
     routes: [
       { name: 'home', path: '/', component: PassThrough },
+      ...REQUIREMENT_PAGES.map(name => ({ name, path: '/' + name + '/:id?', component: PassThrough })),
       { name: 'tasks', path: '/tasks', component: PassThrough },
       // ``new`` and ``<key>`` are the same route: the page decides which one the param means.
       { name: 'task', path: '/tasks/:key', component: PassThrough },
@@ -75,6 +82,7 @@ export function locationFor(page: AppRouteName | 'task' | 'profile' | 'session' 
   if (page === 'tasks' && key) return { name: 'task', params: { key } }
   if (page === 'profiles' && key) return { name: 'profile', params: { id: key } }
   if (page === 'sessions' && key) return { name: 'session', params: { id: key } }
+  if (isRequirementPage(page)) return { name: page, params: { id: key } }
   if (page === 'settings') return key ? { name: 'settings-section', params: { section: key } } : { name: 'settings' }
   return { name: page }
 }

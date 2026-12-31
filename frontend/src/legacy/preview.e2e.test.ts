@@ -366,3 +366,78 @@ describe('8.0 role preview · end-to-end with the real bundle', () => {
     expect(win.__t.confirms).toBe(0)
   }, 60_000)
 })
+
+describe('8.2 正式角色工作台 · 实际路由和本机数据', () => {
+  const empty = { tasks: [], cases: [], bugs: [], today: TODAY }
+  it('未配置需求时也可新建，项目跟随产品，保存后查看详情，预览不带入真实数据', async () => {
+    const writes: Record<string, unknown>[] = []
+    const records: Record<string, unknown>[] = []
+    const profiles = [
+      { id: 'p1', name: '演练产品' }, { id: 'v1', name: '演练迭代', parent_id: 'p1' },
+      { id: 'v2', name: '另一迭代', parent_id: 'p2' }
+    ]
+    const { win, doc } = mount((url, body) => {
+      if (url.startsWith('/api/workspace?')) return snapshot({ role: 'product', profiles })
+      if (url.endsWith('/requirements-list')) return { ...empty, requirements: records }
+      if (url.endsWith('/requirements-save') && body) {
+        writes.push(body)
+        const requirement = { ...body, id: 'req123', code: 'R001', stage: 'draft', updated_at: '2026-12-30T09:00:00.123456' }
+        records.push(requirement)
+        return { ...empty, requirement }
+      }
+      return { ok: true }
+    }, '#/mine')
+    await vi.waitFor(() => expect(byText(doc, 'button', '新建需求')).toBeTruthy())
+    expect($(doc, '.preview-strip')).toBeNull()
+    click(byText(doc, 'button', '新建需求')); await settle()
+    const title = $(doc, '.req-edit input[placeholder^="例：告警列表"]') as HTMLInputElement
+    title.value = '本机开发演练'; title.dispatchEvent(new win.Event('input', { bubbles: true }))
+    const [product, project] = $$(doc, '.req-edit .form-grid select') as HTMLSelectElement[]
+    product!.value = 'p1'; product!.dispatchEvent(new win.Event('change', { bubbles: true })); await settle()
+    expect(project!.textContent).toContain('演练迭代')
+    expect(project!.textContent).not.toContain('另一迭代')
+    project!.value = 'v1'; project!.dispatchEvent(new win.Event('change', { bubbles: true }))
+    click(byText(doc, 'button', '保存草稿')); await settle()
+    expect(writes).toMatchObject([{ role: 'product', title: '本机开发演练', product_id: 'p1', project_id: 'v1' }])
+    expect(win.location.hash).toBe('#/mine/req123')
+    expect($$(doc, 'nav.tabs button')).toHaveLength(5)
+    click($(doc, 'button.who')); await settle()
+    click(hasText(doc, '.role-menu button', '产品经理')); await settle()
+    expect($(doc, '.preview-strip')).toBeTruthy()
+    expect($(doc, '#content')!.textContent).not.toContain('本机开发演练')
+    click(byText(doc, '.preview-strip button', '退出预览')); await settle()
+    expect($(doc, '#requirements-vue')!.textContent).toContain('本机开发演练')
+    expect(writes).toHaveLength(1)
+    click($(doc, '[data-action=nav][data-id=pool]')); await settle()
+    expect($(doc, '#content')!.textContent).toContain('本机开发演练')
+  })
+
+  it.each([['dev', 'collaboration'], ['ui', 'designs'], ['qa', 'tests']])('%s 只能通过本角色入口访问本机工作台', async (role, id) => {
+    let fetched = false
+    const { doc, win } = mount((url, body) => {
+      if (url.startsWith('/api/workspace?')) return snapshot({ role })
+      if (url.includes('/zentao-scores')) return { error: '测试环境不读取评分' }
+      if (url.includes('/pipeline-state')) return { rows: [], counts: { active: 0, review: 0 } }
+      if (url.includes('/bugs')) return { rows: [] }
+      if (url.endsWith('/requirements-list')) {
+        fetched = body?.role === role
+        return { ...empty, requirements: [] }
+      }
+      return { ok: true }
+    }, '#/mine/edit:new')
+    await vi.waitFor(() => expect($(doc, '[data-action=nav][data-id=' + id + ']'), doc.body.textContent?.trim().slice(0,125)).toBeTruthy())
+    expect($(doc, '.req-edit')).toBeNull()
+    expect($(doc, '[data-action=nav][data-id=mine]')).toBeNull()
+    click($(doc, '[data-action=nav][data-id=' + id + ']')); await settle()
+    expect(fetched).toBe(true)
+    expect(win.location.hash).toBe('#/' + id)
+    expect($(doc, '#requirements-vue')).toBeTruthy()
+    expect($(doc, '.req-edit')).toBeNull()
+    click(byText(doc, 'button', '预览示例流程')); await settle()
+    expect($(doc, '.preview-strip')).toBeTruthy()
+    expect($(doc, '#requirements-vue')).toBeNull()
+    click(byText(doc, '.preview-strip button', '退出预览')); await settle()
+    expect(win.location.hash).toBe('#/' + id)
+    expect($(doc, '#requirements-vue')).toBeTruthy()
+  })
+})

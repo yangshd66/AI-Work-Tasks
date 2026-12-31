@@ -55,7 +55,7 @@ def transitions_for(stage, role, needs_ui=True):
         'release': {'product': [forward('确认已发布', 'done')]},
         'done': {},
     }
-    return table[stage].get(role, [])
+    return [o for o in table[stage].get(role, []) if needs_ui or o['to'] != 'ui']
 
 
 def missing_for_submit(requirement, level):
@@ -104,9 +104,13 @@ def apply_transition(requirement, tasks, option, *, role, actor, time, note='', 
             names = '、'.join(sorted({'UI 设计' if t['kind'] == 'ui' else '测试' if t['kind'] == 'test' else '研发'
                                      for t in open_}))
             raise Rejected(f'{names}任务尚未完成，不能进入下一步。')
-    # QA may not pass with an open Bug (the caller passes ``open_bugs`` through ``option``).
-    if rule['kind'] != 'reject' and stage == 'qa' and option.get('open_bugs'):
-        raise Rejected('存在未解决 Bug，不能判定测试通过。')
+    if stage == 'dev' and target == 'qa' and option.get('active_bugs'):
+        raise Rejected('请先修复未解决的 Bug，再提交测试。')
+    if rule['kind'] != 'reject' and stage == 'qa':
+        if option.get('open_bugs'):
+            raise Rejected('仍有未处理或待回归的 Bug，不能判定测试通过。')
+        if option.get('open_cases'):
+            raise Rejected('请先执行并通过全部测试用例。')
     logs = [{'time': time, 'role': role, 'actor': actor, 'from': stage, 'to': target, 'note': note,
              'deliverable': deliverable}] + list(requirement.get('logs') or [])
     next_tasks = [dict(t) for t in tasks]
@@ -181,6 +185,8 @@ def next_code(existing, prefix='REQ'):
 def validate_split(tasks, needs_ui):
     """Normalise the split rows sent by the browser: known kind, non-empty title, owner, numbers."""
     rows = []
+    if not isinstance(tasks, list):
+        raise Rejected('请检查拆分任务列表。')
     for raw in tasks:
         if not isinstance(raw, dict) or raw.get('kind') not in TASK_KINDS:
             raise Rejected('任务类型无效。')
@@ -193,11 +199,47 @@ def validate_split(tasks, needs_ui):
             raise Rejected('每个任务都需要名称和负责人。')
         try:
             estimate = max(0, min(1000, int(raw.get('estimate') or 0)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise Rejected('预估工时需要是数字。')
-        depends = [d for d in (raw.get('dependsOn') or raw.get('depends_on') or []) if isinstance(d, str)]
+        depends = raw.get('dependsOn') or raw.get('depends_on') or []
+        if not isinstance(depends, list) or any(not isinstance(d, str) for d in depends):
+            raise Rejected('请检查任务依赖。')
         rows.append({'id': str(raw.get('id') or ''), 'kind': kind, 'title': title[:200], 'note': str(raw.get('note') or '')[:2000],
                      'owner': owner[:100], 'estimate': estimate, 'start': str(raw.get('start') or '')[:10],
                      'end': str(raw.get('end') or '')[:10], 'depends_on': depends, 'acceptance': str(raw.get('acceptance') or '')[:2000],
                      'status': 'pending', 'deliverables': []})
     return rows
+
+
+def require_stage(requirement, role, stage):
+    if role != stage or requirement['stage'] != stage:
+        raise Rejected('当前阶段不允许该操作，或当前角色无权执行。')
+
+
+def task_progress(requirement, role, task, status, delivery):
+    """Child work and the parent's handoff are separate actions."""
+    if role != requirement['stage'] or task['kind'] not in STAGE_TASKS.get(role, ()):
+        raise Rejected('当前角色不能修改此任务。')
+    if status not in ('doing', 'done') or task.get('status') == 'done':
+        raise Rejected('请检查任务状态，已完成的任务需退回后再处理。')
+    if role == 'ui' and status == 'done' and not delivery:
+        raise Rejected('请填写设计稿链接。')
+    if delivery:
+        task.setdefault('deliverables', []).append(delivery)
+    task['status'] = status
+    return task['title'] + (' 已完成' if status == 'done' else ' 进行中')
+
+
+def bug_progress(requirement, role, bug, op):
+    """A fix and its regression check are performed by different roles."""
+    if op == 'resolve':
+        require_stage(requirement, role, 'dev')
+        if bug['status'] != 'active':
+            raise Rejected('该 Bug 不在待修复状态。')
+        bug.update(status='resolved', regression='pending')
+        return '修复 Bug ' + bug['title']
+    require_stage(requirement, role, 'qa')
+    if op not in ('pass', 'fail') or bug['status'] != 'resolved':
+        raise Rejected('请对已修复的 Bug 进行回归。')
+    bug.update(status='closed' if op == 'pass' else 'active', regression=op)
+    return ('回归通过 ' if op == 'pass' else '回归失败 ') + bug['title']

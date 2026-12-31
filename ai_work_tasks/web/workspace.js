@@ -36,7 +36,7 @@ function knownPaths() {
   return roots;
 }
 /* Page titles. ``profiles`` reads differently per product: the workbench says 项目, the admin console says 产品. */
-const pages = {home:'工作台', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
+const pages = {home:'工作台', mine:'我的需求', pool:'需求池', designs:'我的设计任务', tests:'我的测试任务', collaboration:'需求协作', tasks:'我的任务', archive:'已归档', bugs:'Bug', sessions:'会话', profiles:'项目', settings:'设置', overview:'工作流', company:'公司设置', score:'能力评分', competence:'能力视图'};
 /* 外观：五套配色（与 workspace.css 的 [data-palette] 对应）× 浅/深/跟随系统。第一项为默认的靛蓝。 */
 const palettes = [
   ['indigo', '靛蓝', '冷灰与一点靛蓝'],
@@ -264,6 +264,27 @@ let dashboardMount = null, tasksMount = null, bugsMount = null;
    自己的页面，直到用户退出。实际绑定角色（currentRole()）不变；预览数据只在内存里。
    previewPending 记住进入前的页面 / 路由 key / 滚动位置，退出时 navigate() 回去即可恢复。 */
 let previewMount = null;
+let requirementMount = null, requirementKey = '';
+const usesRequirements = next => window.AIWFrontend?.usesRequirementPage?.(currentRole(), next);
+function showRequirements() {
+  const content = $('#content');
+  content.innerHTML = '<div id="requirements-vue"></div>';
+  requirementMount = window.AIWFrontend.mountRequirements($('#requirements-vue'), icons, {
+    role: currentRole(), actor: state.connections?.zentao_user || '', profiles: profileRows()
+  }, {
+    transport: featureTransport,
+    select(next, key) {
+      if (!usesRequirements(next)) return;
+      const leavingForm = /^(edit|split):/.test(requirementKey);
+      page = next;
+      requirementKey = key;
+      appMount.setPage(page, key);
+      syncRoute(!leavingForm);
+      content.scrollTop = 0;
+    },
+    navigate(next) { if (leave()) void navigate(next); }
+  }, page, requirementKey);
+}
 function unmountPreview() { if (previewMount) { try { previewMount.unmount(); } catch {} previewMount = null; } }
 async function previewEnter(role) {
   if (!window.AIWFrontend?.mountPreview) return notice('前端资源缺失，无法打开角色预览。', true);
@@ -326,7 +347,11 @@ async function startAiDevelop(taskKey, payload) {
   // The chat mount reads the draft asynchronously; wait a tick before prefilling the composer.
   setTimeout(() => { try { chatMount?.prefill?.(payload.text); } catch {} }, 60);
 }
-function unmountFeaturePages() { unmountDashboard(); unmountTasks(); unmountBugs(); unmountDevPanel(); unmountReports(); }
+function unmountFeaturePages() {
+  requirementMount?.unmount();
+  requirementMount = null;
+  unmountDashboard(); unmountTasks(); unmountBugs(); unmountDevPanel(); unmountReports();
+}
 /* 旧壳层 ``post`` 带角色与 CSRF；Vue 各模块通过这个 transport 复用它，``day-state`` 转发到工时 GET。 */
 function featureTransport(action, body) {
   if (action === 'day-state') return request('/api/work-tasks');
@@ -643,6 +668,7 @@ function markDirty(value=true) {
   if (label) label.textContent = value ? '有未保存的修改' : '已保存在本机';
 }
 function leave() {
+  if (requirementMount?.busy()) { notice('正在保存需求，请稍候。'); return false; }
   return !dirty || confirm('有未保存的修改，确认放弃并离开？');
 }
 function rolePicker() {
@@ -728,6 +754,7 @@ function taskHoursList(rows) {
 }
 /* 工作台：Vue 挂载（frontend/src/features/dashboard）。``scoresOnly`` 只刷新 Vue 能力评分卡里的 ``#score-slot``。 */
 function showHome({scoresOnly=false}={}) {
+  if (previewIsOn() || page !== 'home' || usesRequirements(page)) return;
   const content = $('#content');
   if (!content || !window.AIWFrontend?.mountDashboard) {
     if (content && !scoresOnly) content.innerHTML = blank('前端资源缺失', 'aiw-frontend.js 未加载，请重新打包或刷新页面。');
@@ -996,6 +1023,7 @@ function shellSnapshot() {
   };
 }
 function headerActionsHTML() {
+  if (usesRequirements(page)) return '';
   return {
     home: isAdmin() ? button('admin-refresh','刷新总览','sync','quiet') : button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('nav','进入我的任务','tasks','primary',data('tasks')),
     tasks: button('import','导入任务','enter','quiet') + button('sync',syncing?'同步中…':'同步禅道','sync','',syncing?'disabled':'') + button('day-open','今日工时','clock','quiet',data(state.today)) + button('new','新建任务','plus','primary'),
@@ -1018,6 +1046,7 @@ function syncShellProgress() {
 function syncShellSnapshot() {
   if (!appMount || !state) return;
   appMount.update(shellSnapshot());
+  requirementMount?.update(profileRows());
   appMount.setPage(page, currentRouteKey());
 }
 async function shell() {
@@ -1034,7 +1063,7 @@ async function shell() {
     } else {
       appMount.update(shellSnapshot());
     }
-    appMount.setPage(page, page === 'settings' ? settingsSection : (page === 'tasks' ? (task?.key || '') : ''));
+    appMount.setPage(page, currentRouteKey());
     // The frame must exist before the page functions fill #content / #page-actions.
     await appMount.rendered();
     const actions = $('#page-actions');
@@ -1136,6 +1165,7 @@ function routeKey(next, key) {
 }
 /* The current selection of the page, as the URL should carry it. */
 function currentRouteKey() {
+  if (usesRequirements(page)) return requirementKey;
   if (page === 'settings') return settingsSection;
   if (page === 'tasks') return task?.key || tasksPendingKey || '';
   if (page === 'sessions') return chatMount?.currentKey?.() || chatPendingKey || '';
@@ -1153,7 +1183,7 @@ function syncRoute(push) {
 /* Browser Back / Forward (or a hash typed by hand) ask the guard before leaving; once the change
    went through, bring the shell in step with it. */
 function routeGuard(target) {
-  if (!target.page) return false;
+  if (!target.page || previewIsOn()) return false;
   if (target.page === page && target.key === currentRouteKey()) return true;
   return leave();
 }
@@ -1165,6 +1195,10 @@ async function onRouteChanged(target) {
 async function navigate(next, key='', creating=false) {
   // 8.0 角色预览期间壳层不切换页面：侧栏按钮由 Vue 布局直接驱动预览 store（见 dispatch 'nav'）。
   if (previewIsOn() && !creating) { appMount?.setPage(next, key); return; }
+  if (window.AIWFrontend?.isRequirementPage?.(next) && !usesRequirements(next)) {
+    next = 'home'; key = '';
+  }
+  requirementKey = usesRequirements(next) && next !== 'home' ? key : '';
   clearTimeout(searchTimer);
   generation++;
   const previous = page;
@@ -1192,6 +1226,7 @@ async function navigate(next, key='', creating=false) {
   // Before the first-run setup is complete there is nothing to navigate to.
   if (!currentRole() || page === 'roles' || !state.setup?.ready) return;
   if (creating) return;
+  if (usesRequirements(page)) return showRequirements();
   if (isList()) return showList(key);
   if (page === 'home' || page === 'overview') {
     if (isAdmin()) {
@@ -4129,6 +4164,7 @@ async function synchronize(links, {background=false}={}) {
     }
     const next = await load();
     state.tasks = next.tasks;
+    state.profiles = next.profiles || state.profiles;
     state.week = next.week;
     state.usage = next.usage;
     state.sync = next.sync;
@@ -4143,7 +4179,7 @@ async function synchronize(links, {background=false}={}) {
       if (version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
         if (explicit && result.keys[0]) { tasksPendingKey = result.keys[0]; tasksMount.select(result.keys[0]); void openTask(result.keys[0]); }
       }
-    } else if (page === 'home') { await loadBoard(); showHome(); }
+    } else if (page === 'home' && !previewIsOn() && !usesRequirements(page)) { await loadBoard(); showHome(); }
     else if (page==='tasks' && version===generation && !dirty && !modal.open && !busy && (!task || (task.key && task.key===id))) {
       if (explicit) resetFilters();
       await showList(explicit ? result.keys[0] : id);
@@ -5308,7 +5344,10 @@ async function initialize() {
 
     // #tasks/new opens a fresh local task directly (also handy as a bookmark).
     // #tasks/<key> and #profiles/<id> deep-link into a task / a sub project (also handy as bookmarks).
-    const [raw, ...rest] = location.hash.slice(1).split('/');
+    const [raw, ...rest] = location.hash.replace(/^#\/?/, '').split('/');
+    if (rest[0]) {
+      try { rest[0] = decodeURIComponent(rest[0]); } catch { rest[0] = ''; }
+    }
     // 旧深链兼容：#defaults / #skills 已并入设置中心，跳到对应子页。
     const legacy = {defaults:'workspace', skills:'skills'}[raw];
     const destination = legacy ? 'settings' : raw;

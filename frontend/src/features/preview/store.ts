@@ -184,6 +184,7 @@ export const usePreviewStore = defineStore('preview', () => {
   function discardAi() { ai.value = { running: false, kind: '', text: '', error: '' } }
 
   return {
+    live: false as const, busy: false, actor: computed(() => DEMO_PEOPLE[role.value]),
     active, role, page, detail, pending, requirements, tasks, cases, bugs, filters, drafts, ai, notice,
     meta, today, requirement, products, productName, projectName, mine, pool, buckets, recentLogs, designTasks, testTasks, devTasks,
     enter, switchTo, exit, reset, open, goBack, pageFromRole, tasksOf, casesOf, bugsOf, optionsFor, act,

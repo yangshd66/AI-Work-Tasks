@@ -49,7 +49,7 @@ describe('role preview · layout', () => {
   it('entering a preview swaps the menu, shows the strip, and leaving restores the real nav', async () => {
     const el = mountLayout('dev')
     await nextTick()
-    expect(navLabels(el)).toEqual(['工作台', '我的任务', 'Bug', '项目', '会话'])
+    expect(navLabels(el)).toEqual(['工作台', '我的任务', '需求协作', 'Bug', '项目', '会话'])
     const preview = usePreviewStore()
     preview.enter('product')
     await nextTick()
@@ -62,7 +62,7 @@ describe('role preview · layout', () => {
     preview.switchTo('qa'); await nextTick()
     expect(navLabels(el)).toEqual(['工作台', '我的测试任务', '会话'])
     preview.exit(); await nextTick()
-    expect(navLabels(el)).toEqual(['工作台', '我的任务', 'Bug', '项目', '会话'])
+    expect(navLabels(el)).toEqual(['工作台', '我的任务', '需求协作', 'Bug', '项目', '会话'])
     expect(text(el)).not.toContain('角色预览 · 示例数据')
   })
 })

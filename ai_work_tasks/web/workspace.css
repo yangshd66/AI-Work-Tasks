@@ -2611,7 +2611,9 @@ h1.md-h { font-size:1.45em } h2.md-h { font-size:1.3em } h3.md-h { font-size:1.1
    令牌全部沿用上方语义变量；阶段标签按角色色区分，不新增硬编码色值。 */
 button.danger { color:var(--accent-text); background:var(--danger); border-color:transparent }
 button.danger:hover { filter:brightness(1.08); color:var(--accent-text) }
-.preview-host, .preview-root { display:flex; flex-direction:column; min-width:0; width:100% }
+.requirements-root .requirement-scope { font-size:12px; margin-bottom:10px; min-height:24px; gap:8px; flex-wrap:wrap }
+.requirements-root .notice { margin-bottom:12px; overflow-wrap:anywhere }
+#requirements-vue, .requirements-root, .preview-host, .preview-root { display:flex; flex-direction:column; min-width:0; width:100% }
 .preview-strip { display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:8px 28px; border-bottom:1px solid var(--border); background:var(--accent-bg); color:var(--text); font-size:12px }
 .preview-strip label { display:inline-flex; align-items:center; gap:6px }
 .preview-strip select { min-height:28px; font-size:12px }

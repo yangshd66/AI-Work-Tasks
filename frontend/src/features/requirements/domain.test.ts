@@ -14,6 +14,7 @@ describe('requirement transitions', () => {
     expect(transitionsFor('ui', 'ui', { needsUi: true })).toEqual([{ action: '提交设计', to: 'dev', kind: 'forward' }])
     expect(transitionsFor('ui', 'dev', { needsUi: true })).toEqual([])
     expect(transitionsFor('qa', 'qa', { needsUi: true }).find(t => t.kind === 'reject')?.needsNote).toBe(true)
+    expect(transitionsFor('acceptance', 'product', { needsUi: false }).map(t => t.to)).toEqual(['release', 'dev', 'qa'])
     expect(transitionsFor('acceptance', 'product', { needsUi: true }).map(t => t.to)).toEqual(['release', 'ui', 'dev', 'qa'])
   })
   it('records the flow and reopens downstream tasks on rejection without completing the requirement', () => {

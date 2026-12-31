@@ -1,69 +1,66 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import BaseIcon from '../../../shared/components/BaseIcon.vue'
-import PriorityTag from '../../../shared/components/PriorityTag.vue'
+import MarkdownBody from '../../chat/components/MarkdownBody.vue'
 import AiPanel from './AiPanel.vue'
-import { usePreviewStore } from '../../preview/store'
-import { DEMO_PEOPLE, DEMO_PRODUCTS } from '../../preview/demo'
+import { useRequirements } from '../context'
 import { DOC_SECTIONS, REQ_STAGES, STAGE_LABEL, missingForSubmit, type Requirement, type RequirementDoc } from '../domain'
 
 /* 独立的需求编辑页. Basics (8 fields) + the nine document sections with a Markdown side-by-side
- * preview. Drafts autosave into the preview store every change (in memory); leaving with unsaved
+ * preview. Drafts autosave into the current store on change (in memory); leaving with unsaved
  * changes asks first; a failed save keeps the input. After handoff the save bumps the version and
  * records the previous document so downstream roles see a「请重新确认」entry. */
 const props = defineProps<{ icons: Record<string, string>; reqId: string }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
-const store = usePreviewStore()
+const store = useRequirements()
 const source = computed(() => store.requirements.find(r => r.id === props.reqId) || null)
 const draft = computed(() => store.drafts[props.reqId] || null)
-const isNew = computed(() => props.reqId === 'new' || (!!source.value && !source.value.title && !Object.values(source.value.doc || {}).some(Boolean)))
+const revision = ref(draft.value?.updatedAt ?? source.value?.updatedAt)
+const locked = computed(() => store.live && (source.value?.archived || source.value?.stage === 'done'))
+const outdated = computed(() => store.live && !!source.value && revision.value !== source.value.updatedAt)
 
 /* Local editable copies seeded from the requirement or the stored draft. */
 const basics = ref(pickBasics(source.value, draft.value))
 const doc = ref<RequirementDoc>({ ...(draft.value?.doc || source.value?.doc || emptyDoc()) })
-const active = ref<string>(DOC_SECTIONS[0]?.key || 'background')
+const active = ref<keyof RequirementDoc>(DOC_SECTIONS[0]?.key || 'background')
 const saving = ref(false)
 const saveError = ref('')
-const dirty = ref(false)
+const dirty = ref(!!draft.value)
 
 function emptyDoc(): RequirementDoc { return { background: '', goal: '', scenarios: '', features: '', pages: '', rules: '', exceptions: '', acceptance: '', attachments: '' } }
 function pickBasics(r: Requirement | null, d: Partial<Requirement> | null | undefined) {
+  const initial = store.live ? store.products.find(p => p.id === store.filters.product) : store.products[0]
   return {
-    title: d?.title ?? r?.title ?? '', productId: d?.productId ?? r?.productId ?? 'gridview', projectId: d?.projectId ?? r?.projectId ?? 'v16',
-    source: d?.source ?? r?.source ?? '客户反馈', priority: d?.priority ?? r?.priority ?? 3, owner: d?.owner ?? r?.owner ?? DEMO_PEOPLE.product,
+    title: d?.title ?? r?.title ?? '', productId: d?.productId ?? r?.productId ?? initial?.id ?? '',
+    projectId: d?.projectId ?? r?.projectId ?? (store.live ? '' : initial?.executions[0]?.id || ''),
+    source: d?.source ?? r?.source ?? '客户反馈', priority: d?.priority ?? r?.priority ?? 3, owner: d?.owner ?? r?.owner ?? store.actor,
     due: d?.due ?? r?.due ?? '', needsUi: d?.needsUi ?? r?.needsUi ?? true, stage: d?.stage ?? r?.stage ?? 'draft'
   }
 }
-watch(source, () => { if (!dirty.value) { basics.value = pickBasics(source.value, draft.value); doc.value = draft.value?.doc || source.value?.doc || emptyDoc() } })
-const executions = computed(() => DEMO_PRODUCTS.find(p => p.id === basics.value.productId)?.executions || [])
-watch(() => basics.value.productId, id => { if (!executions.value.some(e => e.id === basics.value.projectId)) basics.value.projectId = executions.value[0]?.id || '' })
-
-/* Minimal Markdown → HTML (headings, bold, lists, links, paragraphs). Enough for previews of PRD-style text. */
-function md(text: string): string {
-  const esc = (s: string) => s.replace(/[&<>]/g, c => (c === '&' ? '&amp;' : '&lt;'))
-  const inline = (s: string) => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/`(.+?)`/g, '<code>$1</code>')
-    .replace(/\[(.+?)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|\s)(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
-  return text.split(/\n{2,}/).map(block => {
-    const lines = block.split('\n')
-    if (lines.every(l => /^\s*[-*]\s+/.test(l)) && lines.length) return '<ul>' + lines.map(l => `<li>${inline(l.replace(/^\s*[-*]\s+/, ''))}</li>`).join('') + '</ul>'
-    if (lines.every(l => /^\s*\d+\.\s+/.test(l)) && lines.length) return '<ol>' + lines.map(l => `<li>${inline(l.replace(/^\s*\d+\.\s+/, ''))}</li>`).join('') + '</ol>'
-    if (lines.length === 1 && /^#{1,6}\s+/.test(lines[0] || '')) { const m = /^(#{1,6})\s+(.*)$/.exec(lines[0] || ''); return m ? `<h4>${inline(m[2] || '')}</h4>` : `<p>${inline(lines[0] || '')}</p>` }
-    return `<p>${lines.map(inline).join('<br>')}</p>`
-  }).join('')
+function restore() {
+  delete store.drafts[props.reqId]
+  revision.value = source.value?.updatedAt
+  basics.value = pickBasics(source.value, null)
+  doc.value = { ...(source.value?.doc || emptyDoc()) }
+  dirty.value = false
+  saveError.value = ''
 }
-const previewHtml = computed(() => md(doc.value[active.value as keyof RequirementDoc] || ''))
+function discard() {
+  if (confirm('放弃当前未保存的修改，重新读取已保存的内容？')) restore()
+}
+watch(source, () => { if (!saving.value && !dirty.value) restore() })
+const executions = computed(() => store.products.find(p => p.id === basics.value.productId)?.executions || [])
+function changeProduct() {
+  basics.value.projectId = store.live ? '' : executions.value[0]?.id || ''
+  touch()
+}
 
-/* Autosave draft (debounced) into the store so a failed save or an accidental leave never loses input. */
-let timer: ReturnType<typeof setTimeout> | null = null
 function touch() {
   dirty.value = true
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => { store.drafts[props.reqId] = { ...basics.value, doc: { ...doc.value } } }, 300)
+  store.drafts[props.reqId] = { ...basics.value, doc: { ...doc.value }, updatedAt: revision.value }
 }
 function onBeforeUnload(e: BeforeUnloadEvent) { if (dirty.value) { e.preventDefault(); e.returnValue = '' } }
 onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
-onBeforeUnmount(() => { window.removeEventListener('beforeunload', onBeforeUnload); if (timer) clearTimeout(timer) })
+onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
 
 const missingReview = computed(() => missingForSubmit({ ...(source.value || ({} as Requirement)), ...basics.value, title: basics.value.title, owner: basics.value.owner, doc: doc.value }, 'review'))
 const afterHandoff = computed(() => !!source.value && ['ui', 'dev', 'qa', 'acceptance', 'release', 'done'].includes(source.value.stage))
@@ -87,29 +84,38 @@ function adoptAll(text: string) {
   touch()
 }
 async function save(level: 'draft' | 'review' | 'handoff') {
+  if (saving.value || store.busy || locked.value || outdated.value) return
   saveError.value = ''
   const missing = level === 'draft' ? [] : level === 'review' ? missingReview.value : missingHandoff.value
   if (missing.length) { saveError.value = `还不能${level === 'review' ? '提交评审' : '交接'}：缺少 ${missing.join('、')}。`; return }
   saving.value = true
   try {
-    // Simulate a round trip; failures keep the input and surface the reason.
-    await new Promise(r => setTimeout(r, 350))
-    if (level === 'handoff' && !afterHandoff.value && Math.random() < 0) throw new Error('模拟：保存失败，输入已保留')
-    const next: Requirement = source.value
-      ? { ...source.value, ...basics.value, doc: { ...doc.value }, priority: basics.value.priority as Requirement['priority'] }
-      : store.create()
-    store.save(next, { ...doc.value }, { ...basics.value, priority: basics.value.priority as Requirement['priority'] })
-    dirty.value = false
-    if (level !== 'draft' && next) {
-      const ok = store.act({ action: level === 'review' ? '提交评审' : level === 'handoff' ? (basics.value.needsUi ? '交接 UI 设计' : '无需设计，直接进入研发') : '', to: level === 'review' ? 'review' : level === 'handoff' ? (basics.value.needsUi ? 'ui' : 'dev') : 'draft', kind: level === 'handoff' && !basics.value.needsUi ? 'skip' : 'forward' })
-      if (!ok) saveError.value = store.notice?.text || '流转未完成。'
+    const key = props.reqId
+    const document = { ...doc.value }
+    if (store.live) {
+      const previous = source.value
+      if (key !== 'new' && !previous) { saveError.value = '需求已不存在，请返回列表刷新。'; return }
+      const saved = await store.save(previous, document, { ...basics.value })
+      if (!saved) { saveError.value = store.notice?.text || '保存失败，输入已保留。'; return }
+      revision.value = saved.updatedAt
+    } else {
+      store.save(source.value || store.create(), document, { ...basics.value })
     }
-    store.notice = { text: level === 'draft' ? '草稿已保存。' : level === 'review' ? '已提交评审。' : '已交接，下游任务已就绪。' }
+    delete store.drafts[key]
+    dirty.value = false
+    if (level !== 'draft') {
+      const target = level === 'review' ? 'review' : basics.value.needsUi ? 'ui' : 'dev'
+      const ok = await store.act({ action: level === 'review' ? '提交评审' : '交接', to: target })
+      if (!ok) { saveError.value = store.notice?.text || '已保存，流转未完成。'; return }
+    }
     emit('saved')
   } catch (e) { saveError.value = (e as Error).message }
   finally { saving.value = false }
 }
-function leavePage() { if (dirty.value && !confirm('有未保存的修改，离开将丢失本轮编辑（草稿已自动暂存）。确认离开？')) return; emit('close') }
+function leavePage() {
+  if (saving.value || (dirty.value && !confirm('当前修改只在本次会话暂存，确认离开？'))) return
+  emit('close')
+}
 </script>
 <template>
   <div class="page req-edit">
@@ -120,27 +126,31 @@ function leavePage() { if (dirty.value && !confirm('有未保存的修改，离�
     <header class="between edit-head">
       <h1>{{ source?.title || '新建需求' }} <small v-if="source" class="muted">{{ STAGE_LABEL[source.stage] }}</small></h1>
       <div class="row-actions">
-        <span v-if="dirty" class="muted">有未保存的修改 · 草稿自动暂存</span>
-        <button type="button" class="quiet" :disabled="saving" @click="save('draft')">保存草稿</button>
-        <button v-if="source?.stage === 'draft'" type="button" class="primary" :disabled="saving" @click="save('review')">保存并提交评审</button>
-        <button v-if="source?.stage === 'handoff'" type="button" class="primary" :disabled="saving" @click="save('handoff')">{{ basics.needsUi ? '保存并交接 UI' : '保存并进入研发' }}</button>
+        <span v-if="dirty" class="muted">有未保存的修改 · 已暂存</span>
+        <button v-if="dirty" type="button" class="quiet" :disabled="saving" @click="discard">放弃修改</button>
+        <button type="button" class="quiet" :disabled="saving || store.busy || locked || outdated" @click="save('draft')">{{ source && source.stage !== 'draft' ? '保存修改' : '保存草稿' }}</button>
+        <button v-if="source?.stage === 'draft'" type="button" class="primary" :disabled="saving || store.busy || locked || outdated" @click="save('review')">保存并提交评审</button>
+        <button v-if="source?.stage === 'handoff'" type="button" class="primary" :disabled="saving || store.busy || locked || outdated" @click="save('handoff')">{{ basics.needsUi ? '保存并交接 UI' : '保存并进入研发' }}</button>
         <button type="button" class="quiet" @click="leavePage">返回</button>
       </div>
     </header>
     <p v-if="saveError" class="warning" role="alert">{{ saveError }}</p>
-    <div class="edit-layout">
+    <p v-if="locked" class="warning" role="alert">该需求已归档或完成，不能继续编辑。</p>
+    <p v-if="outdated" class="warning" role="alert">这条需求已更新。请先复制需要保留的修改，再点击「放弃修改」读取已保存的内容。</p>
+    <div v-if="!locked" :class="{ 'edit-layout': !store.live }">
       <div class="edit-main">
         <section class="edit-sec">
           <h2>基础信息</h2>
+          <p v-if="store.live && !store.products.length" class="muted">本机还没有产品。可先保存草稿，再到<button type="button" class="link" :disabled="saving" @click="store.open('projects')">项目</button>同步禅道产品和项目。</p>
           <div class="form-grid">
-            <label class="span2">需求名称<input data-vue="1" v-model="basics.title" @input="touch" placeholder="例：告警列表支持按级别筛选" /></label>
-            <label>所属产品<select data-vue="1" v-model="basics.productId" @change="touch"><option v-for="p in DEMO_PRODUCTS" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-            <label>所属项目<select data-vue="1" v-model="basics.projectId" @change="touch"><option v-for="e in executions" :key="e.id" :value="e.id">{{ e.name }}</option></select></label>
-            <label>优先级<select data-vue="1" v-model.number="basics.priority" @change="touch"><option :value="1">P1 · 最高</option><option :value="2">P2 · 较高</option><option :value="3">P3 · 普通</option><option :value="4">P4 · 较低</option></select></label>
-            <label>负责人<input data-vue="1" v-model="basics.owner" @input="touch" /></label>
-            <label>需求来源<select data-vue="1" v-model="basics.source" @change="touch"><option>客户反馈</option><option>内部规划</option><option>运维反馈</option><option>竞品分析</option></select></label>
-            <label>计划完成<input data-vue="1" type="date" v-model="basics.due" @input="touch" /></label>
-            <label class="check"><input type="checkbox" data-vue="1" v-model="basics.needsUi" @change="touch" /><span>需要 UI 设计</span></label>
+            <label class="span2">需求名称<input :disabled="saving" data-vue="1" v-model="basics.title" @input="touch" placeholder="例：告警列表支持按级别筛选" /></label>
+            <label>所属产品<select :disabled="saving" data-vue="1" v-model="basics.productId" @change="changeProduct"><option value="">请选择产品</option><option v-if="basics.productId && !store.products.some(p => p.id === basics.productId)" :value="basics.productId">原产品（已移出目录）</option><option v-for="p in store.products" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+            <label>所属项目<select data-vue="1" v-model="basics.projectId" :disabled="saving || (!executions.length && !basics.projectId)" @change="touch"><option value="">{{ basics.productId ? '请选择项目' : '请先选择产品' }}</option><option v-if="basics.projectId && !executions.some(e => e.id === basics.projectId)" :value="basics.projectId">原项目（已移出目录）</option><option v-for="e in executions" :key="e.id" :value="e.id">{{ e.name }}</option></select></label>
+            <label>优先级<select :disabled="saving" data-vue="1" v-model.number="basics.priority" @change="touch"><option :value="1">P1 · 最高</option><option :value="2">P2 · 较高</option><option :value="3">P3 · 普通</option><option :value="4">P4 · 较低</option></select></label>
+            <label>负责人<input :disabled="saving" data-vue="1" v-model="basics.owner" @input="touch" /></label>
+            <label>需求来源<input v-if="store.live" :disabled="saving" data-vue="1" v-model="basics.source" @input="touch" /><select v-else data-vue="1" v-model="basics.source" @change="touch"><option>客户反馈</option><option>内部规划</option><option>运维反馈</option><option>竞品分析</option></select></label>
+            <label>计划完成<input :disabled="saving" data-vue="1" type="date" v-model="basics.due" @input="touch" /></label>
+            <label class="check"><input type="checkbox" data-vue="1" v-model="basics.needsUi" :disabled="saving || (store.live && afterHandoff)" @change="touch" /><span>需要 UI 设计</span></label>
             <label>当前阶段<select data-vue="1" v-model="basics.stage" disabled><option v-for="s in REQ_STAGES" :key="s.key" :value="s.key">{{ s.label }}</option></select></label>
           </div>
         </section>
@@ -152,16 +162,16 @@ function leavePage() { if (dirty.value && !confirm('有未保存的修改，离�
             </nav>
             <div class="doc-pane">
               <div class="between"><h3>{{ DOC_SECTIONS.find(s => s.key === active)?.label }}<small class="muted"> {{ DOC_SECTIONS.find(s => s.key === active)?.hint }}</small></h3>
-                <span class="muted">{{ (doc[active as keyof RequirementDoc] || '').length }} 字</span></div>
+                <span class="muted">{{ (doc[active] || '').length }} 字</span></div>
               <div class="doc-split">
-                <textarea data-vue="1" :value="doc[active as keyof RequirementDoc]" @input="(doc as unknown as Record<string,string>)[active] = ($event.target as HTMLTextAreaElement).value; touch()" rows="16" placeholder="在此输入 Markdown…"></textarea>
-                <div class="doc-preview markdown" v-html="previewHtml || '<p class=\'muted\'>预览区域</p>'"></div>
+                <textarea :disabled="saving" data-vue="1" v-model="doc[active]" @input="touch" rows="16" placeholder="在此输入 Markdown…"></textarea>
+                <div class="doc-preview markdown"><MarkdownBody v-if="doc[active]" :source="doc[active]" /><p v-else class="muted">预览区域</p></div>
               </div>
             </div>
           </div>
         </section>
       </div>
-      <AiPanel :icons="icons" :req="{ ...(source || {}), doc, title: basics.title } as Requirement" :kinds="['organize', 'scenarios', 'missing', 'acceptance']" @adopt="adopt" @adopt-all="adoptAll" />
+      <AiPanel v-if="!store.live" :icons="icons" :req="{ ...(source || {}), doc, title: basics.title } as Requirement" :kinds="['organize', 'scenarios', 'missing', 'acceptance']" @adopt="adopt" @adopt-all="adoptAll" />
     </div>
   </div>
 </template>

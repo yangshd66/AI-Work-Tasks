@@ -1,14 +1,14 @@
 import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { usePreviewStore } from '../features/preview/store'
-import { ROLE_META, ROLE_PAGES, SHARED_PAGES, type RolePage } from '../features/roles'
+import { ROLE_META, pagesOf, workPages, isEmployeeRole, type RolePage, type RequirementPage } from '../features/roles'
 
 /** Global shell state the Vue root application owns in 6.0. The legacy ``workspace.js`` hands over
  * its snapshot (role, setup gate, connections, usage, nav badge) and the current page; the layout,
  * the status bar and the settings center read from here instead of re-parsing the DOM. */
 
 export type Role = 'product' | 'ui' | 'dev' | 'qa' | 'admin' | ''
-export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports' | 'score'
+export type PageKey = 'home' | 'tasks' | 'bugs' | 'profiles' | 'sessions' | 'settings' | 'reports' | 'score' | RequirementPage
 
 export interface ShellConnections {
   zentao_ready?: boolean
@@ -39,6 +39,7 @@ export const ROLE_NAMES: Record<Exclude<Role, ''>, string> = { product: '产品'
 export const PAGE_NAMES: Record<PageKey | 'overview' | 'competence' | 'company' | 'archive', string> = {
   home: '工作台', tasks: '我的任务', bugs: 'Bug', profiles: '项目', sessions: '会话', settings: '设置', reports: '日报周报',
   score: '能力评分',
+  mine: '我的需求', pool: '需求池', designs: '我的设计任务', tests: '我的测试任务', collaboration: '需求协作',
   overview: '工作流', competence: '能力视图', company: '公司设置', archive: '已归档'
 }
 
@@ -108,8 +109,8 @@ export const useShellStore = defineStore('shell', () => {
   const previewMeta = computed(() => ROLE_META[preview.role])
   /** Menu entries to show right now: the previewed role's pages, or the real workbench nav. */
   const workNav = computed<RolePage[]>(() => preview.active
-    ? [...ROLE_PAGES[preview.role], ...SHARED_PAGES]
-    : [{ key: 'home', label: PAGE_NAMES.home, icon: 'home', group: 'work' }, { key: 'tasks', label: PAGE_NAMES.tasks, icon: 'tasks', group: 'work' }, { key: 'bugs', label: PAGE_NAMES.bugs, icon: 'bug', group: 'work' }, { key: 'profiles', label: PAGE_NAMES.profiles, icon: 'folder', group: 'work' }, { key: 'sessions', label: PAGE_NAMES.sessions, icon: 'terminal', group: 'space' }])
+    ? pagesOf(preview.role)
+    : isEmployeeRole(role.value) ? workPages(role.value) : [])
 
   return {
     snapshot, page, pageKey, settingsSection, returnTo, folded, syncing, openTasks,

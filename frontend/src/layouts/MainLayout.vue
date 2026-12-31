@@ -34,7 +34,7 @@ const ROLE_ICONS: Record<string, string> = { product: 'notes', ui: 'pen', dev: '
 const roleIcon = computed(() => ROLE_ICONS[shell.role] || 'code')
 const pageTitle = computed(() => {
   if (shell.previewActive) return shell.page === 'settings' ? shell.settingsTitle : (shell.workNav.find(p => p.key === shell.page)?.label || ROLE_META[shell.previewRole].name + '工作台')
-  return shell.page === 'settings' ? shell.settingsTitle : PAGE_NAMES[shell.page as PageKey] || '工作台'
+  return shell.page === 'settings' ? shell.settingsTitle : shell.workNav.find(p => p.key === shell.page)?.label || PAGE_NAMES[shell.page as PageKey] || '工作台'
 })
 const contentClass = computed(() => (shell.page === 'tasks' ? 'split' : shell.page === 'sessions' ? 'chat-host' : 'scroll'))
 const settingsDot = computed(() => {
@@ -42,13 +42,6 @@ const settingsDot = computed(() => {
   return !!c && !shell.isAdmin && (!c.zentao_ready || !c.gitlab_ready)
 })
 const path = (name: string) => props.icons[name] || ''
-const navLabel = (key: string) => (shell.previewActive ? (shell.workNav.find(p => p.key === key)?.label || key) : PAGE_NAMES[key as PageKey] || key)
-/* Page key → icon name. The icon table names the Bug page ``bug`` (singular) and the chat page
- * ``terminal``; preview roles carry their own icon on each page entry. */
-const navIcon = (key: string) => {
-  if (shell.previewActive) return shell.workNav.find(p => p.key === key)?.icon || 'home'
-  return key === 'bugs' ? 'bug' : key === 'sessions' ? 'terminal' : key === 'profiles' ? 'folder' : key
-}
 const roleMenu = ref(false)
 /* The shell owns mounting the preview on #content; the layout only announces the user's choice. */
 const announce = (detail: Record<string, unknown>) => document.dispatchEvent(new CustomEvent('aiw:preview', { detail }))
@@ -68,13 +61,13 @@ function pickRole(r: string) { roleMenu.value = false; announce({ role: r }) }
       <nav v-else>
         <small>工作台</small>
         <button v-for="item in shell.workNav.filter(x => x.group === 'work')" :key="item.key" type="button" class="nav" :class="{ active: shell.page === item.key || (shell.previewActive && item.key === 'mine' && ['requirement', 'edit', 'split'].includes(shell.page)) }"
-          data-action="nav" :data-id="item.key" :aria-current="shell.page === item.key ? 'page' : undefined" :title="navLabel(item.key)">
-          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(navIcon(item.key))" /></svg><span>{{ navLabel(item.key) }}</span>
+          data-action="nav" :data-id="item.key" :aria-current="shell.page === item.key ? 'page' : undefined" :title="item.label">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(item.icon)" /></svg><span>{{ item.label }}</span>
           <b v-if="!shell.previewActive && item.key === 'tasks'" id="task-count">{{ shell.openTasks || '' }}</b></button>
         <small>工作空间</small>
         <button v-for="item in shell.workNav.filter(x => x.group === 'space')" :key="item.key" type="button" class="nav" :class="{ active: shell.page === item.key }"
-          data-action="nav" :data-id="item.key" :aria-current="shell.page === item.key ? 'page' : undefined" :title="navLabel(item.key)">
-          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(navIcon(item.key))" /></svg><span>{{ navLabel(item.key) }}</span><b v-if="item.key === 'sessions'" id="chat-count"></b></button>
+          data-action="nav" :data-id="item.key" :aria-current="shell.page === item.key ? 'page' : undefined" :title="item.label">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path :d="path(item.icon)" /></svg><span>{{ item.label }}</span><b v-if="item.key === 'sessions'" id="chat-count"></b></button>
       </nav>
       <div class="bottom">
         <button type="button" class="nav" :class="{ active: shell.page === 'settings' }" data-action="nav" data-id="settings"
