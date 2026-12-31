@@ -1,6 +1,9 @@
 'use strict';
 
-let openedProject = '';
+let openedProject = '', openedScope = '';
+const personalScopes = {active:'进行中', paused:'暂停', history:'历史', pending:'待确认'};
+const personalProjects = () => currentRole()==='dev' && state.tasks.some(t=>t.personal_scope);
+const scopedRows = (rows, scope) => scope ? rows.filter(t=>t.personal_scope===scope) : rows;
 /* 设置中心「本机工作区」里尚未保存的本机级改动（代码目录、AI 工具优先级），保存时一并提交。 */
 let pending = {};
 const projectById = id => state.profiles.find(p => p.id === id);
@@ -339,7 +342,7 @@ function folderSuggestions() {
    missing the legacy markup below still renders, so the page never goes blank. */
 let projectsMount = null;
 function projectsSnapshot() {
-  return {profiles:state.profiles, tasks:state.tasks, defaults:state.defaults || {},
+  return {personalView:currentRole()==='dev', profiles:state.profiles, tasks:state.tasks, defaults:state.defaults || {},
     toolOrder:(state.connections?.tool_order || Object.keys(tools)), week:state.week, role:currentRole(), tools};
 }
 function showProfiles() {
@@ -429,16 +432,17 @@ function projectList() {
   const needle=query.trim().toLowerCase();
   const matches = p => [p.project,p.release,p.stack].join(' ').toLowerCase().includes(needle);
   const hit = p => matches(p) || subProjects(p.id).some(matches);
-  const active=mainProjects().filter(p=>p.status!=='archived').filter(hit);
-  const archived=mainProjects().filter(p=>p.status==='archived').filter(hit);
+  const related = p => currentRole()!=='dev' || projectTasks(p,true).some(t=>!t.personal_scope || t.personal_scope==='active');
+  const active=mainProjects().filter(p=>p.status!=='archived' && related(p)).filter(hit);
+  const archived=currentRole()==='dev' ? [] : mainProjects().filter(p=>p.status==='archived').filter(hit);
   const unbound=[...unmatched.values()].filter(t => [t.project].join(' ').toLowerCase().includes(needle));
   // Only an admin maintains products / nodes here; developers get the read-only list.
   const empty=active.length?'':blank(query?'未找到产品':'绑定第一个产品',
     '产品对应禅道的产品（如 Gridview、SACP、Fabricview）。在这里绑定一次仓库和技术栈，下面的节点和任务全部继承。',
     isAdmin() ? button('profile','新建产品','plus','primary') : '','dev');
   const group = p => {
-    const subs=subProjects(p.id).filter(matches);
-    const all=subProjects(p.id), open=!collapsed.has(p.id);
+    const all=subProjects(p.id).filter(related), open=!collapsed.has(p.id);
+    const subs=all.filter(matches);
     return `<div class="project-group" data-project="${h(p.id)}">${projectCard(p)}
       ${all.length?`<div class="sub-projects" ${open?'':'hidden'}>${timelineMarkup(p,subs)}
         <div class="between sub-foot">${isAdmin() ? button('profile-sub','＋ 新建节点','plus','text',data(p.id)) : ''}
@@ -467,14 +471,15 @@ function projectSummary(p, cfg) {
   return `<div class="project-summary">${chips}<span>${h(parts.filter(Boolean).join(' ｜ ') || '未填写技术栈')}</span>
     <small>${h([tools[cfg.tool], cfg.model].filter(Boolean).join(' · '))}</small></div>`;
 }
-function showProject(id) {
+function showProject(id, scope='active') {
   const p=projectById(id);
   if (!p) return showProfiles();
   // The list below is a Vue app; drop it before this function rewrites #content.
   unmountProjects();
   openedProject=id;
-  projectRowFilter = 'current';
-  projectStatusFilter = 'open';
+  openedScope = personalProjects() ? (Object.hasOwn(personalScopes, scope) ? scope : 'active') : '';
+  projectRowFilter = openedScope ? '' : 'current';
+  projectStatusFilter = openedScope ? 'all' : 'open';
   projectOpenPeriods = [];
   projectPeriodsTouched = false;
   const cfg=inherited(p);
@@ -489,16 +494,17 @@ function showProject(id) {
     : button('profile-archive','归档项目','archive','',data(id));
   // Same task set as the project list: a main project counts its own tasks plus those of its sub
   // projects (de-duplicated by key); a sub project counts its own. Filters below apply on top.
-  const rows=projectTasks(p, !parent);
+  const rows=scopedRows(projectTasks(p, !parent), openedScope);
   $('.page-head h1').textContent=parent?`${parent.project} · 节点`:'产品';
   $('.page-head .actions').innerHTML=button('project-list','全部项目','back','quiet')+
     (admin ? button('profile','项目设置','settings','',data(id)) : '')+
     (admin && !parent && status!=='archived' ? button('profile-sub','新建节点','plus','',data(id)) : '')+
     (admin ? statusAction : '')+
     (status==='archived'?'':button('project-task','新建任务','plus','primary'));
-  const stories=p.stories || [];
+  const stories=(p.stories || []).filter(s=>!openedScope || rows.some(t=>t.story_id===s.id));
   const weeks=[...new Set(rows.flatMap(t=>t.weeks || [taskWeek(t)]).filter(Boolean))].sort().reverse();
-  const remote=[...new Set(rows.filter(t=>t.week && !t.story_id && t.story).map(t=>t.story))];
+  const remote=[...new Map(rows.filter(t=>t.week && !t.story_id && (t.remote_story_id || t.story))
+    .map(t=>[t.remote_story_id || t.key, t])).values()];
   const banner={archived:'该项目已归档，不再出现在项目列表中。恢复后可继续新建任务。',
     done:'该子项目已完结。重新开启后可继续新建任务。'}[status];
   $('#content').innerHTML=`<div class="page project-page">
@@ -506,17 +512,19 @@ function showProject(id) {
     <section class="settings stack small-gap"><div class="between"><h2>${h(projectLabel(p))} ${zentaoBadge(p)}</h2>
       <small>${h(p.start || p.end ? projectPeriod(p) : '')}</small></div>
       ${parent?`<p class="parent-line">${icon('folder')}所属主项目
-        <button type="button" class="link" data-action="project-open" ${data(parent.id)}>${h(parent.project)}</button> ${zentaoBadge(parent)}</p>`:''}
+        <button type="button" class="link" data-action="project-open" data-scope="${openedScope}" ${data(parent.id)}>${h(parent.project)}</button> ${zentaoBadge(parent)}</p>`:''}
       ${projectSummary(p, cfg)}</section>
-    <section class="settings stack small-gap"><div class="between"><h2>任务 · ${rows.length}</h2>
+    <section class="settings stack small-gap"><div class="between"><h2>${openedScope ? personalScopes[openedScope] : ''}任务 · ${rows.length}</h2>
        <div class="actions">${button('project-task','新建任务','plus','primary')}<select id="project-status-filter" aria-label="按任务状态查看"><option value="open">未完成</option><option value="done">已完成</option><option value="cancelled">已取消</option><option value="all">全部</option></select><select id="week-filter" aria-label="按周期查看任务"><option value="current">当前周期</option><option value="">全部周期</option>${weeks.map(w=>`<option value="${h(w)}">${h(weekLabel(w))}</option>`).join('')}</select></div></div>
        <div id="project-rows"></div></section>
-    ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length}${remote.length?'（含禅道关联）':''}</summary>
+    ${stories.length||remote.length?`<details class="settings stack small-gap stories"><summary>需求 · ${stories.length+remote.length}${remote.length?'（含禅道关联）':''}</summary>
       <div class="between"><h2>需求</h2>${admin ? button('story','新建需求','plus','text') : ''}</div>
       ${stories.map(s=>`<div class="between project-line">
         <div><strong>${h(s.title)}</strong><p>${rows.filter(t=>t.story_id===s.id).length} 项任务</p></div>
         <div class="actions">${button('project-task','建任务','plus','',data(s.id))}${admin ? mini('story','编辑需求','pen',data(s.id))+mini('story-delete','移除需求','trash',data(s.id)) : ''}</div></div>`).join('')}
-      ${remote.map(title=>`<div class="between project-line"><span>${h(title)}</span>${button('remote-story','查看关联任务','chevron','text',data(title))}</div>`).join('')}</details>`:''}</div>`;
+      ${remote.map(t=>`<div class="between project-line"><span>${t.remote_story_id?'#'+h(t.remote_story_id)+' ':''}${h(t.story)}</span>${button('remote-story','查看关联任务','chevron','text',data(t.key))}</div>`).join('')}</details>`:''}</div>`;
+  $('#project-status-filter').value = projectStatusFilter;
+  $('#week-filter').value = projectRowFilter;
   projectRows();
 }
 /* Project task list, grouped by period (a Monday..Sunday week). Each group can be collapsed;
@@ -527,14 +535,18 @@ let projectOpenPeriods = [];
 let projectPeriodsTouched = false;
 function projectRows(week, story='') {
   const opened = projectById(openedProject);
-  const all = projectTasks(opened, !opened?.parent_id).filter(t => (!story || t.story === story)
-    && (projectStatusFilter === 'all' || TaskScope.scopeOf(t) === projectStatusFilter));
+  const all = scopedRows(projectTasks(opened, !opened?.parent_id), openedScope).filter(t => (!story || t.story === story)
+    && (projectStatusFilter === 'all' || projectTaskStatus(t) === projectStatusFilter));
   // week === undefined → use the dropdown; '' (全部周期) must not fall back to the stored filter.
   const scope = week === undefined ? projectRowFilter : week;
   const periodOf = t => taskWeek(t);
   const rows = scope === 'current'
     ? all.filter(t => periodOf(t) === state.week || TaskScope.scopeOf(t) === 'open')
     : scope ? all.filter(t => periodOf(t) === scope || t.weeks?.includes(scope)) : all;
+  if (openedScope) {
+    $('#project-rows').innerHTML = rows.map(taskRowHTML).join('') || '<p class="empty-line">当前筛选下没有任务。</p>';
+    return;
+  }
   // A task listed in several weeks appears once per period it touched.
   const expanded = new Set(projectOpenPeriods);
   const periods = [...new Set(rows.flatMap(t => t.weeks?.length ? t.weeks : [periodOf(t)]))].sort().reverse();
@@ -557,15 +569,19 @@ function projectRows(week, story='') {
   };
   $('#project-rows').innerHTML = periods.map(group).join('');
 }
+function projectTaskStatus(t) {
+  const status = TaskScope.scopeOf(t);
+  return t.personal_scope === 'history' && status === 'open' ? 'done' : status;
+}
 function taskRowHTML(t) {
-  const s = TaskScope.scopeOf(t);
+  const s = projectTaskStatus(t);
   const label = {open: statusNames[t.status] || '未完成', done: '已完成', cancelled: '已取消', removed: '已归档'}[s];
   const period = weekLabel(taskWeek(t));
   const deadline = t.deadline && !t.deadline.startsWith('0000') ? t.deadline.slice(5) : '';
   const late = deadline && t.deadline < state.today && s === 'open';
   return `<button type="button" class="project-row ${h(t.status)}${s === 'done' || s === 'cancelled' ? ' finished' : ''}" data-action="project-detail" ${data(t.key)}>
     <span class="status ${h(t.status)}">${h(label)}</span>
-    <span class="project-row-main">${h(t.name)}<small>${h(t.story || (t.week ? '禅道 #' + t.id : '本机任务'))}</small></span>
+    <span class="project-row-main">${h(t.name)}<small>${h([t.week ? '禅道 #' + t.id : '本机任务',t.story].filter(Boolean).join(' · '))}</small></span>
     <span class="project-row-time"><small>${h(period.split(' · ')[1] || period)}</small>
       ${deadline ? `<small class="${late ? 'late' : ''}">${h(deadline)} 截止${late ? ' · 已逾期' : ''}</small>` : ''}</span>
     ${hoursCell(t)}${icon('chevron')}</button>`;
@@ -906,7 +922,7 @@ async function projectAction(action,id,el) {
     return renderToolOrder();
   }
   if (action==='project-list') return showProfiles();
-  if (action==='project-open') return showProject(id);
+  if (action==='project-open') return showProject(id,el.dataset.scope);
   if (action==='side-edit') {
     // 「编辑」 opens one side's form and hides its summary; the form stays open until 「完成」.
     const block = $(`#dialog-body [data-side="${id}"]`);
@@ -1060,7 +1076,7 @@ async function projectAction(action,id,el) {
   }
   if (action==='story') return editStory(id);
   if (action==='remote-story') {
-    const source=projectTasks(projectById(openedProject)).find(t=>t.week && t.story===id);
+    const source=scopedRows(projectTasks(projectById(openedProject),true),openedScope).find(t=>t.key===id);
     if (source) return navigate('tasks',source.key);
     return;
   }

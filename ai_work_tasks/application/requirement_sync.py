@@ -1,5 +1,5 @@
 """Requirements on this device, a mounted team share and a replaceable ZenTao adapter."""
-from ai_work_tasks.application import requirements, requirement_merge as merge, requirement_team, requirement_zentao
+from ai_work_tasks.application import developer_scope, requirements, requirement_merge as merge, requirement_team, requirement_zentao
 from ai_work_tasks.core import workspace_connections
 from ai_work_tasks.integrations.zentao_tasks import ZenTaoError
 from ai_work_tasks.runtime import atomic, configuration, disk_lock, json_text, now, service_url
@@ -70,8 +70,11 @@ class Collaboration:
 
     def listing(self, name='requirements-list', body=None):
         data, state, _ = self.read()
-        self.check()
-        return merge.response(data, self.scope, state, name, body or {'archived': True}, now().date().isoformat())
+        local = self.check()
+        result = merge.response(data, self.scope, state, name, body or {'archived': True}, now().date().isoformat())
+        if self.role == 'dev':
+            return developer_scope.personal(result, self.actor, state, developer_scope.bug_links(local, self.cfg))
+        return result
 
     def configure(self, body):
         require_confirm(body)
@@ -209,10 +212,19 @@ class Collaboration:
             old = next((r for r in data['requirements'] if r['id'] == body.get('id')), None)
             if old and not merge.visible(old, self.scope, config):
                 raise FileNotFoundError('未找到该需求。')
+            if self.role == 'dev' and name in ('requirements-task', 'requirements-bug', 'requirements-transition'):
+                try:
+                    visible = self.listing('requirements-get', body)
+                except FileNotFoundError as exc:
+                    raise ValueError('该需求不在我的工作范围内。') from exc
+                for action, key, rows in (('requirements-task', 'task_id', 'tasks'),
+                                          ('requirements-bug', 'bug_id', 'bugs')):
+                    if name == action and not any(t['id'] == body.get(key) for t in visible[rows]):
+                        raise ValueError('该工作项不在我的工作范围内。')
             if not old or not (old.get('sync_scope') or old.get('team_id')):
                 result = requirements.mutate(data, name, body, local, self.actor, stamp())
                 self.commit(data)
-                return result
+                return self.listing('requirements-get', body) if self.role == 'dev' else result
 
         def edit(data, state, item):
             req = item['requirement']
@@ -236,7 +248,44 @@ class Collaboration:
         self.change(body, edit)
         return self.listing('requirements-get', body)
 
+    def work_link(self, name, body):
+        from ai_work_tasks.domain.work_index import positive_id
+        tid = positive_id(body.get('task_id'))
+        if self.role != 'dev' or not tid:
+            raise ValueError('请选择我的禅道任务。')
+        key = 'zt-' + tid
+        local = self.check(bindings=True)
+        record = self.ws.records(local, self.ws.store.read()).get(key)
+        removed = developer_scope.removed_ids(local, self.cfg)
+        if record and not developer_scope.mine(record[1], self.actor, record[0], removed):
+            raise FileNotFoundError('任务已改派，请刷新我的任务。')
+        if name == 'requirements-for-task':
+            if not record:
+                raise FileNotFoundError('任务已移除，请刷新。')
+            task = record[1]
+            ident = developer_scope.requirement_for(self.listing(), task)
+            if not ident and positive_id(task.get('story_id')):
+                ident = developer_scope.requirement_for(self.sync(), task)
+            if not ident:
+                raise ValueError('未找到关联需求，任务和会话仍可独立使用。')
+            return dict(id=ident)
+        detail = self.listing('requirements-get', body)
+        row = detail['requirement']
+        if tid not in developer_scope.task_ids(detail, row):
+            raise ValueError('当前需求未关联这项个人任务，请刷新。')
+        if not record:
+            developer_scope.import_task(self.root, local, self.cfg, tid, row)
+            self.check(bindings=True)
+        elif developer_scope.requirement_for(dict(detail, requirements=[row]), record[1]) != row['id']:
+            raise ValueError('任务与需求归属已变化，请重新同步。')
+        return dict(key=key)
+
     def run(self, name, body):
+        if name.startswith('requirements-quality'):
+            from ai_work_tasks.application import requirement_quality
+            return requirement_quality.action(self, name, body)
+        if name in ('requirements-for-task', 'requirements-open-task'):
+            return self.work_link(name, body)
         if name in ('requirements-list', 'requirements-get'):
             return self.listing(name, body)
         if name == 'requirements-team-set':

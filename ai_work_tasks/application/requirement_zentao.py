@@ -68,14 +68,19 @@ def _read_tasks(client, data, warnings, cursors, reuse):
     linked = {positive_id(t.get('remote_id')) for t in data.get('tasks', []) if t.get('req_id') in active}
     linked.discard('')
     tasks = {}
+    assigned = None
     try:
-        for row in client.assigned(reuse=reuse):
+        rows = list(client.assigned(reuse=reuse))
+        assigned = [positive_id(t.get('id')) for t in rows
+                    if isinstance(t, dict) and t.get('assignee_account') == client.account and positive_id(t.get('id'))]
+        for row in rows:
             if not isinstance(row, dict) or row.get('assignee_account') != client.account:
                 continue
             task = _task(row, client.base)
             if task['id'] in linked and not task['status']:
                 continue  # Recheck by ID below. A blank status must not erase a saved one.
-            if task['id'] and (task['story_id'] or task['id'] in linked):
+            # An explicitly detached task clears its old cached story association.
+            if task['id']:
                 tasks[task['id']] = task
     except READ_ERRORS:
         warnings.append('读取本人禅道任务失败，已保留原有任务关联。')
@@ -91,7 +96,7 @@ def _read_tasks(client, data, warnings, cursors, reuse):
             tasks[ident] = task
         except READ_ERRORS:
             warnings.append(f'禅道任务 #{ident} 的状态无法核对，已保留上次结果。')
-    return list(tasks.values())
+    return list(tasks.values()), assigned
 
 
 def _product_page(client, product, pages, warnings):
@@ -183,7 +188,7 @@ def pull(client, profiles, data, *, reuse=True):
     links = _node_index(bindings[1])
     cursors = dict(data.get('pull_cursors') or {})
     warnings, stories, projects, conflicts = [], {}, {}, set()
-    tasks = _read_tasks(client, data, warnings, cursors, reuse)
+    tasks, assigned = _read_tasks(client, data, warnings, cursors, reuse)
     for story in _catalog(client, bindings, links, cursors, warnings, reuse):
         _collect(stories, projects, conflicts, warnings, story)
 
@@ -228,7 +233,7 @@ def pull(client, profiles, data, *, reuse=True):
         story['project_id'] = next(iter(choices)) if len(choices) == 1 else ''
         if len(choices) > 1:
             story['project_ids'] = sorted(choices)
-    return dict(stories=list(stories.values()), tasks=tasks, warnings=warnings, pull_cursors=cursors)
+    return dict(stories=list(stories.values()), tasks=tasks, assigned_ids=assigned, warnings=warnings, pull_cursors=cursors)
 
 
 def _remote_binding(req, field, candidates):

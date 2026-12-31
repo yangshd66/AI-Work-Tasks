@@ -124,7 +124,7 @@ class RequirementActionTests(unittest.TestCase):
             self.assertEqual(snapshot, self.call('requirements-get', role=role, id=rid))
             return snapshot
 
-        tasks = [dict(id=kind, kind=kind, title=kind, owner='小张') for kind in ('ui', 'frontend', 'test')]
+        tasks = [dict(id=kind, kind=kind, title=kind, owner='alice' if kind == 'frontend' else '小张') for kind in ('ui', 'frontend', 'test')]
         write('product', 'split', tasks=tasks)
         for stage in ('review', 'handoff', 'ui'):
             write('product', 'transition', to=stage)
@@ -211,7 +211,7 @@ class RequirementActionTests(unittest.TestCase):
                             project_id='s', needs_ui=False)['requirement']
             ident = row['id']
             ids.append(ident)
-            self.call('requirements-split', id=ident, tasks=[dict(id='fe', title=title, kind='frontend', owner='张三')])
+            self.call('requirements-split', id=ident, tasks=[dict(id='fe', title=title, kind='frontend', owner='alice')])
             for to in ('review', 'handoff', 'dev'):
                 self.call('requirements-transition', id=ident, to=to)
         self.workstation('dev')

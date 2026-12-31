@@ -65,6 +65,8 @@ def merge_team(data, scope, config, incoming, before, warnings):
 
 def merge_remote(data, scope, config, state, remote, profiles, stamp):
     """Refresh untouched imports only. Changed drafts, team workflow and remote state stay separate."""
+    if isinstance(remote.get('assigned_ids'), list):
+        state['assigned_ids'] = remote['assigned_ids']
     if isinstance(remote.get('pull_cursors'), dict):
         state['pull_cursors'] = remote['pull_cursors']
     stories = {r['id']: r for r in state.get('stories', [])}

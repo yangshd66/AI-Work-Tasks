@@ -69,6 +69,7 @@ export interface BugsState {
 }
 
 export interface DashboardInput {
+  personalView?: boolean
   /** Task rows the status bar / task list count (``state.tasks``, same ``scopeOf`` rules). */
   tasks: ProjectTask[]
   pipeline: PipelineState | null
@@ -97,6 +98,7 @@ export interface Metric {
 export interface TodoItem { key: string; name: string; status: string; tone: string; estimate: number; consumed: number; remaining: number; kind: 'task' | 'bug' }
 
 export interface DashboardView {
+  weekRows: BoardRow[]
   greeting: string
   dateLabel: string
   roleName: string

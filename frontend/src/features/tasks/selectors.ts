@@ -3,6 +3,7 @@
  * rows. Deterministic; unit-tested. */
 
 import { inWeekView, scopeOf, type TaskScope } from '../projects/types'
+import { taskNumber } from '../projects/personal'
 import type { TaskFilters, TaskRow, TaskScopeFilter, TaskSort } from './types'
 
 export const pad2 = (n: number) => String(n).padStart(2, '0')
@@ -33,7 +34,7 @@ export const taskWeekOf = (t: TaskRow, fallback: string) => {
   return day ? mondayOf(day) : fallback
 }
 
-export const isFinished = (t: TaskRow) => scopeOf(t) !== 'open'
+export const isFinished = (t: TaskRow) => scopeOf(t) !== 'open' || t.personal_scope === 'history'
 
 /** Sidebar badge: open tasks visible in the current week (carried-over included). */
 export const openCount = (tasks: TaskRow[], week: string) => tasks.filter(t => inWeekView(t, week) && scopeOf(t) === 'open').length
@@ -58,6 +59,33 @@ export const defaultFilters = (week: string): TaskFilters => ({ query: '', proje
 export function projectOptions(tasks: TaskRow[], archived: boolean): [string, string][] {
   const names = [...new Set(tasks.filter(t => t.project && !!t.archived === archived).map(t => String(t.project)))]
   return [['', '全部项目'], ...names.map(n => [n, n] as [string, string])]
+}
+
+const projectKey = (t: TaskRow) => t.profile_id ? 'profile-' + t.profile_id
+  : t.project_id ? 'zt-' + t.project_id : 'unbound'
+
+export function personalProjects(tasks: TaskRow[]): [string, string][] {
+  const options = new Map<string, string>()
+  for (const t of tasks) {
+    if (!t.personal_scope || t.archived) continue
+    const key = projectKey(t)
+    const name = t.project || '未命名项目'
+    options.set(key, key === 'unbound' ? '未关联项目' : name + (t.project_id ? ' #' + t.project_id : ''))
+  }
+  return [['', '全部项目'], ...options.entries()]
+}
+
+/** By default all weeks are reachable. A specific week still carries unfinished work
+ * forward, while the history tab only includes work from the selected week. */
+export const inPersonalWeek = (t: TaskRow, week: string) =>
+  !week || (t.personal_scope === 'history' ? weekOf(t) === week : inView(t, week))
+
+export function filterPersonalTasks(tasks: TaskRow[], f: TaskFilters) {
+  const needle = f.query.trim().toLowerCase()
+  return tasks.filter(t => {
+    if (f.project && projectKey(t) !== f.project) return false
+    return !needle || [t.name, taskNumber(t), t.project, t.release, t.key, ...(t.labels || [])].join(' ').toLowerCase().includes(needle)
+  })
 }
 
 /** Tasks in view for a week: the week's tasks + carried-over unfinished ones + finished history up to
@@ -142,6 +170,8 @@ export function toListItem(t: TaskRow, today: string): TaskListItem {
 }
 
 export function statusLabel(t: TaskRow): string {
+  if (t.personal_scope === 'paused') return '已暂停'
+  if (t.personal_scope === 'history' && scopeOf(t) === 'open') return '已完成'
   return scopeOf(t) === 'cancelled' ? '已取消' : STATUS_NAMES[t.status || ''] || '未开始'
 }
 export const STATUS_NAMES: Record<string, string> = { wait: '未开始', doing: '进行中', pause: '已暂停', done: '已完成', closed: '已关闭', cancel: '已取消' }

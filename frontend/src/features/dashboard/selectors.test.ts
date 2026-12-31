@@ -70,6 +70,25 @@ describe('buildDashboard', () => {
     bugs: { bugs: [bug({}), bug({ id: '78', raw_status: 'closed' })], tasks: [] }, sync: { at: '2026-01-07T09:00:00', ok: true, steps: { tasks: { ok: true, message: '已更新 1 项' } } },
     role: 'qa', today: '2026-01-07', week: '2026-01-05', zentaoReady: true
   }
+  it('keeps only active personal tasks even when the cached board differs, without losing recorded hours', () => {
+    const active = { ...row({ key: 'zt-90' }), personal_scope: 'active' as const }
+    const input: DashboardInput = { ...base, role: 'dev', personalView: true, tasks: [
+      active, active, { ...active, key: 'local-3' },
+      { ...active, key: 'zt-91', personal_scope: 'paused' },
+      { ...active, key: 'zt-92', personal_scope: 'pending' },
+      { ...active, key: 'zt-93', personal_scope: 'history' },
+      { ...active, key: 'zt-94', archived: true }
+    ] }
+    const view = buildDashboard(input)
+    expect(view.metrics[0]).toMatchObject({ value: '2', link: { page: 'tasks', scope: 'active' } })
+    expect(view.weekRows.map(t => t.key)).toEqual(['zt-90', 'local-3'])
+    expect(view.todo.map(t => t.key)).toEqual(['77', 'zt-90', 'local-3'])
+    expect(view.todo[1]?.name).toContain('#90')
+    expect(view.week.value).toBe('8h')
+    expect(view.trend.total).toBe(8)
+    expect(buildDashboard({ ...input, tasks: [] }).weekRows).toEqual([])
+    expect(buildDashboard({ ...input, role: 'admin' }).weekRows.map(t => t.key)).toEqual(['a', 'b'])
+  })
   it('counts tasks, Bugs and hours with the same numbers as the lists and the status bar', () => {
     const v = buildDashboard(base, new Date('2026-01-07T10:00:00'))
     expect(v.roleName).toBe('测试')

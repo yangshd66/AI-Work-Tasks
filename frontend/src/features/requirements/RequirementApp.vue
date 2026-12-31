@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useRequirementStore } from './store'
 import EmptyState from '../../shared/components/EmptyState.vue'
 import SyncPanel from './components/SyncPanel.vue'
+import QualityPanel from './quality/QualityPanel.vue'
 import ProductHome from './components/ProductHome.vue'
 import ProductMine from './components/ProductMine.vue'
 import RequirementPool from './components/RequirementPool.vue'
@@ -14,6 +15,9 @@ import SplitTasks from './components/SplitTasks.vue'
 
 defineProps<{ icons: Record<string, string> }>()
 const store = useRequirementStore()
+const qualityVisible = computed(() => !store.loading && !store.failure && (
+  store.detail ? store.detail.kind === 'requirement' && !!store.requirement : store.role === 'qa' && store.page === 'tests'
+))
 const editable = computed(() => store.role === 'product' && store.requirement &&
   !store.requirement.archived && store.requirement.stage !== 'done')
 const defaultTab = computed(() => ({ dev: '研发任务', qa: '测试验收', ui: 'UI 设计', product: '需求详情' }[store.role]))
@@ -27,6 +31,8 @@ function showDetail(tab?: string) {
 <template>
   <div class="requirements-root" :class="'role-' + store.role">
     <SyncPanel v-if="!store.failure && (!store.detail || store.detail.kind === 'requirement')" :store="store" />
+    <QualityPanel v-if="qualityVisible && store.role !== 'ui'" :transport="store.qualityTransport"
+      :key="store.requirement?.updatedAt" :role="store.role" :requirement-id="store.requirement?.id" />
     <p v-if="store.notice" class="notice" :class="{ error: store.notice.error }" role="status">{{ store.notice.text }}
       <button type="button" class="link" @click="store.notice = null">关闭</button>
     </p>

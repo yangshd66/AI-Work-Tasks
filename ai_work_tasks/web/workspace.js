@@ -274,6 +274,20 @@ function showRequirements() {
     site: state.connections?.zentao_url || '', profiles: profileRows()
   }, {
     transport: featureTransport,
+    async openWork(requirementId, remoteId, chat) {
+      if (currentRole() !== 'dev' || !leave()) return;
+      const version = generation;
+      const result = await post('requirements-open-task', {id:requirementId, task_id:remoteId});
+      if (generation !== version || requirementKey !== requirementId) return;
+      const fresh = await load();
+      if (generation !== version || requirementKey !== requirementId) return;
+      if (!fresh.tasks.some(t => t.key === result.key && !t.archived)) {
+        throw new Error('该任务已归档或改派，请刷新我的任务。');
+      }
+      state = fresh;
+      if (chat) await openChatForTask(result.key);
+      else await navigate('tasks', result.key);
+    },
     async pickDirectory(start) {
       const picked = await request('/api/work-tasks/choose-directory', {start});
       return picked.path || '';
@@ -364,6 +378,7 @@ function featureTransport(action, body) {
 }
 function dashboardSeed() {
   return {
+    personalView: currentRole() === 'dev',
     tasks: state.tasks || [], usage: state.usage || null, chats: state.chats || null, sync: state.sync || null,
     role: currentRole(), today: state.today, week: state.week, zentaoReady: !!state.connections?.zentao_ready,
   };
@@ -372,8 +387,13 @@ function profileRows() {
   return Object.values(state.profiles || {}).map(p => ({id: p.id, name: p.name || p.project || '', parent_id: p.parent_id || '', product_id: p.product_id || '', zentao_id: p.zentao_id || ''}));
 }
 function tasksSeed() {
+  const personalView = currentRole() === 'dev';
+  const profiles = profileRows();
+  const relevant = new Set((state.tasks || []).filter(t => !t.archived).map(t => t.profile_id));
+  for (const p of profiles) if (p.parent_id && relevant.has(p.id)) relevant.add(p.parent_id);
   return {
-    tasks: state.tasks || [], profiles: profileRows(),
+    personalView,
+    tasks: state.tasks || [], profiles: personalView ? profiles.filter(p => relevant.has(p.id)) : profiles,
     role: currentRole(), today: state.today, week: state.week, zentaoReady: !!state.connections?.zentao_ready,
     sync: state.sync || null, tools: (state.defaults && state.defaults.tools) || {},
   };
@@ -788,7 +808,8 @@ function fillScoreSlot() {
 }
 const taskScope = t => TaskScope.scopeOf(t);
 const inWeekView = (t, week) => TaskScope.inWeekView(t, week);
-const openTaskCount = week => TaskScope.openCount(state.tasks, week || state.week);
+const openTaskCount = week => currentRole()==='dev' && state.tasks.some(t=>t.personal_scope)
+  ? state.tasks.filter(t=>!t.archived && t.personal_scope==='active').length : TaskScope.openCount(state.tasks, week || state.week);
 const taskWeekOf = t => TaskScope.weekOf(t, state.week);
 /* ---- 首次配置：禅道 + GitLab 两张卡片 ----
    角色选定后进入这里。两项都通过之前，工作台的其余功能不可用。保存出错时只标红出错的那一项，
@@ -1074,7 +1095,7 @@ async function shell() {
     const actions = $('#page-actions');
     if (actions) actions.innerHTML = headerActionsHTML();
     const caption = $('#week-caption');
-    if (caption) caption.textContent = page === 'tasks' ? (weekLabel(viewWeek || state.week) + ((viewWeek || state.week) === state.week ? ' · 本周' : '')) : '';
+    if (caption) caption.textContent = page === 'tasks' && currentRole() !== 'dev' ? (weekLabel(viewWeek || state.week) + ((viewWeek || state.week) === state.week ? ' · 本周' : '')) : '';
     syncShellProgress();
     return;
   }
@@ -1116,7 +1137,7 @@ async function shell() {
       </button>
     </div>
   </aside>
-  <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions}</div></header>
+  <main><header class="page-head"><div class="page-title"><h1>${pages[page]}</h1>${page === 'tasks' && currentRole() !== 'dev' ? `<p class="week-caption">${h(weekLabel(viewWeek || state.week))}${(viewWeek || state.week) === state.week ? ' · 本周' : ''}</p>` : ''}</div><div class="actions">${headerActions}</div></header>
   <div id="content" class="${list ? 'split' : page === 'sessions' ? 'chat-host' : 'scroll'}"></div></main>
   ${statusbar()}</div>`;
   // The shell replaced the whole DOM: re-mount the Vue status-bar strips on the fresh elements.
@@ -1759,8 +1780,11 @@ function filtered() {
   const needle = query.toLowerCase().trim();
   const want = scope;
   // 已删除 = 本机已归档的任务 (ZenTao-deleted tasks never reach the workbench; local hard delete is permanent).
-  return state.tasks.filter(t => (want ? taskScope(t) === want : !t.archived) &&
-    (want === 'removed' || inWeekView(t, viewWeek)) &&
+  const personal = currentRole() === 'dev' && state.tasks.some(t => t.personal_scope);
+  return state.tasks.filter(t => (personal && want !== 'removed'
+    ? !t.archived && (!want || t.personal_scope === (want === 'open' ? 'active' : want))
+    : (want ? taskScope(t) === want : !t.archived)) &&
+    (personal || want === 'removed' || inWeekView(t, viewWeek)) &&
     (!project || t.project === project) &&
     [t.name, t.project, t.release, t.week ? '#' + t.id : '本机'].join(' ').toLowerCase().includes(needle));
 }
@@ -1784,10 +1808,11 @@ function listControls() {
   const projects = [...new Set(state.tasks.filter(t=>t.project && !t.archived).map(t=>t.project))];
   if (!projects.includes(project)) project = '';
   // 全部 first, but 进行中 stays the default selection (scope='open').
-  const scopes = [['open','未完成'], ['done','已完成'], ['cancelled','已取消'], ['','全部'], ['removed','已归档']];
+  const personal = currentRole() === 'dev' && state.tasks.some(t => t.personal_scope);
+  const scopes = personal ? [['open','进行中'],['paused','暂停'],['history','历史'],['pending','待确认']] : [['open','未完成'], ['done','已完成'], ['cancelled','已取消'], ['','全部'], ['removed','已归档']];
   return `<div class="filters">${search('搜索任务、项目或编号')}
     <div class="inline">
-      <div class="week-nav">${button('week-prev','‹','','mini','prev')}${weekPicker()}${button('week-next','›','','mini','next')}</div>
+      <div class="week-nav" ${personal ? 'hidden' : ''}>${button('week-prev','‹','','mini','prev')}${weekPicker()}${button('week-next','›','','mini','next')}</div>
       <select aria-label="按项目筛选" id="project">${options({'':'全部项目', ...Object.fromEntries(projects.map(p=>[p,p]))}, project)}</select>
     </div>
     <div class="scopes">${scopes.map(([id,label]) =>
@@ -1887,6 +1912,8 @@ async function showList(key) {
     return;
   }
   // ---- legacy fallback (bundle missing) ----
+  const target = state.tasks.find(t => t.key === key);
+  if (target?.personal_scope) scope = target.personal_scope === 'active' ? 'open' : target.personal_scope;
   const any = state.tasks.some(t => !t.archived);
   if (!any) { content.innerHTML = welcome(); return; }
   content.innerHTML = `<section class="list">${listControls()}<div id="rows"></div></section><section id="detail"></section>`;
@@ -1955,16 +1982,26 @@ async function openTask(key,profile_id='',story_id='') {
   const vue = !!tasksMount;
   if (vue) {
     // Vue owns the detail pane (hero + empty state); the shell only fills the form / week / footer slots.
-    if (!key && tasksMount) { tasksMount.select(''); await tasksMount.rendered(); }
+    tasksMount.select(key || '');
+    await tasksMount.rendered();
+    if (version !== generation) return;
   } else {
     if (!$('#detail')) $('#content').innerHTML = '<section id="detail" class="full"></section>';
     $('#detail').innerHTML = loading('正在读取任务…');
   }
   let result;
   try {
-    result = key ? await post('detail',{key}) : {task:{
+    const lazy = key && state.tasks.some(t => t.key === key && t.personal_stub);
+    result = key ? await post('detail',lazy ? {key, load_assigned:true} : {key}) : {task:{
       key:'', name:'', stage:currentRole(), profile_id, story_id, inherit_skills:true, skills:state.defaults.skills || {}, resources:[], routes:[], attachments:[], cases:[], history:[],
     }};
+    if (lazy && generation === version) {
+      const fresh = await load();
+      if (generation !== version) return;
+      state = fresh;
+      tasksMount?.update(tasksSeed());
+      tasksMount?.select(key);
+    }
   } catch (error) {
     if (version === generation && tasksMount) tasksMount.showDetail(key, null, error.message);
     throw error;
@@ -2174,6 +2211,7 @@ function heroActions(t) {
   const actions = [];
   if (!isFinished(t)) actions.push(button('finish', '完成', 'check', 'primary finish-hero'));
   actions.push(button('develop','开发','code'));
+  if (t.personal_scope && (t.remote_story_id || t.has_requirement)) actions.push(button('task-requirement','查看需求','', '',data(t.key)));
   actions.push(button('task-chat','会话','terminal','', data(t.key)));
   actions.push(button('config','配置与资料','settings'));
   return actions.join('');
@@ -4369,7 +4407,11 @@ async function taskAction(action,id,b) {
     case 'dev-drawer-refresh': await devDrawerPost('dev-bind-state', {}); break;
     case 'dev-drawer-unbind': await devDrawerUnbind(); break;
     case 'goto-project':
-      if (leave()) { await navigate('profiles'); showProject(id); }
+      if (leave()) {
+        const selectedScope = b.dataset.scope || task?.personal_scope;
+        await navigate('profiles');
+        showProject(id, selectedScope);
+      }
       break;
     case 'reset-skills':
       task.inherit_skills=true;
@@ -4616,6 +4658,13 @@ async function dispatch(b) {
     case 'chat-open-task': if (leave()) await navigate('tasks', id); break;
     /* 工作台「今日研发记录」→ 打开任务详情并展开指定区块（record / delivery / summary）。 */
     case 'open-task-dev': if (leave()) { devPanelOpen = b.dataset.section || 'record'; await navigate('tasks', id); } break;
+    case 'task-requirement': {
+      if (!leave() || !/^zt-\d+$/.test(id)) break;
+      const version = generation;
+      const target = await post('requirements-for-task', {task_id:id.slice(3)});
+      if (generation === version && task?.key === id) await navigate('collaboration', target.id);
+      break;
+    }
     case 'task-chat': await openChatForTask(id || b.dataset.key || ''); break;
     case 'bugs-refresh':
       if (bugsMount) { await bugsMount.refresh(false); if (page === 'bugs') bugsMount.update(bugsSeed()); }

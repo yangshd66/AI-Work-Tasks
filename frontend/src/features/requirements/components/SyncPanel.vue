@@ -1,26 +1,19 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { TASK_KIND_LABEL } from '../domain'
-import { decodePreview, statusName } from '../sync'
+import { decodePreview, linkedTasks, statusName } from '../sync'
 import type { useRequirementStore } from '../store'
 
 const props = defineProps<{ store: ReturnType<typeof useRequirementStore> }>()
 const sync = computed(() => props.store.sync)
 const req = computed(() => props.store.requirement)
 const tasks = computed(() => req.value ? props.store.tasksOf(req.value.id) : [])
-const published = computed(() => tasks.value.filter(t => t.remoteId))
 const uncertain = computed(() => tasks.value.filter(t => t.publishId && !t.remoteId))
-const remoteTasks = computed(() => {
-  const seen = new Set(published.value.map(t => t.remoteId))
-  return (req.value?.remoteTasks || []).filter(t => {
-    if (!t.id || seen.has(t.id)) return false
-    seen.add(t.id)
-    return true
-  })
-})
+const linked = computed(() => linkedTasks(req.value?.remoteTasks, tasks.value))
+const remoteTasks = computed(() => linked.value.filter(t => !t.local))
 const taskSummary = computed(() => {
   const counts = new Map<string, number>()
-  for (const status of [...published.value.map(t => t.remoteStatus), ...remoteTasks.value.map(t => t.status)]) {
+  for (const { status } of linked.value) {
     const label = statusName(status)
     counts.set(label, (counts.get(label) || 0) + 1)
   }
@@ -33,7 +26,7 @@ const stories = computed(() => sync.value.stories.filter(s => s.product_id === p
 const shared = computed(() => !!req.value?.teamRevision)
 const writable = computed(() => !!req.value && props.store.role === 'product' && !req.value.archived &&
   req.value.stage !== 'done' && (!shared.value || (sync.value.enabled && sync.value.online)))
-const lockedStory = computed(() => published.value.length > 0 || uncertain.value.length > 0)
+const lockedStory = computed(() => linked.value.some(t => t.local) || uncertain.value.length > 0)
 const canPublish = computed(() => writable.value && !!req.value?.storyId && !!product.value?.product_id && !!projectId.value)
 const expanded = ref(false)
 const directory = ref('')
@@ -134,7 +127,7 @@ function clearPending(taskId: string) {
         <span>{{ sync.enabled ? sync.online ? '团队已连接' : '团队离线' : '未启用团队共享' }}</span>
         <span v-if="req && sync.enabled">{{ shared ? '已共享' : '本机需求' }}</span>
         <span v-if="req?.storyId">禅道需求 #{{ req.storyId }} · {{ statusName(req.storyStatus) }}</span>
-        <span v-if="taskSummary">禅道任务 {{ published.length + remoteTasks.length }} 项 · {{ taskSummary }}</span>
+        <span v-if="taskSummary">禅道任务 {{ linked.length }} 项 · {{ taskSummary }}</span>
         <strong v-if="uncertain.length">{{ uncertain.length }} 项待核验</strong>
         <span v-if="sync.synced_at">上次同步 {{ sync.synced_at.replace('T', ' ').slice(0, 16) }}</span>
       </div>

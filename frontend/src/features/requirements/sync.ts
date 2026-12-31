@@ -1,4 +1,25 @@
 import { STATUS_NAMES } from '../tasks/types'
+import type { Requirement, SplitTask } from './domain'
+
+type RemoteTask = NonNullable<Requirement['remoteTasks']>[number]
+
+/** A published split and the matching story task are one ZenTao task. Keep the local
+ * record alongside it so its delivery actions stay available in the same row. */
+export function linkedTasks(remote: RemoteTask[] = [], splits: SplitTask[]) {
+  const byId = new Map<string, RemoteTask & { local?: SplitTask }>()
+  for (const task of splits) {
+    const id = task.remoteId
+    if (!id || byId.has(id)) continue
+    byId.set(id, { id, title: task.title, owner: task.owner, status: task.remoteStatus || '', local: task })
+  }
+  for (const task of remote) {
+    if (!task.id) continue
+    const linked = byId.get(task.id)
+    if (!linked) byId.set(task.id, task)
+    else if (linked.local && !linked.status) linked.status = task.status
+  }
+  return [...byId.values()]
+}
 
 export interface SyncState {
   directory: string

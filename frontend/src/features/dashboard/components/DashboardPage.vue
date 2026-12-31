@@ -9,7 +9,6 @@ import TodoList from './TodoList.vue'
 import RecentChats from './RecentChats.vue'
 import DevTodayTile from '../../development/components/DevTodayTile.vue'
 import LoadingBlock from '../../../shared/components/LoadingBlock.vue'
-import { boardRows, rowWeek } from '../selectors'
 
 /* The legacy shell keeps navigation, the request transport and the dialogs; this module owns the
  * dashboard's data + rendering. Rows / metric cards carry ``data-action`` so the shell's dispatcher
@@ -21,15 +20,6 @@ const store = useDashboardStore()
 const view = computed(() => store.view)
 const syncing = computed(() => store.syncStore.syncing)
 const syncError = computed(() => store.syncStore.error || (store.syncStore.failed ? '同步部分失败，显示上次数据' : ''))
-/** Rows shown in the「本周任务」tile: this week's tasks + carried-over open ones (not old finished ones). */
-const weekRows = computed(() => {
-  const week = store.input.week
-  const rows = boardRows(store.pipeline?.rows || [], week)
-  return rows.filter(r => rowWeek(r, week) === week || !isDone(r))
-})
-function isDone(r: { status?: string; closed_reason?: string }) {
-  return ['done', 'closed', 'cancel', 'cancelled', 'canceled'].includes(r.status || '')
-}
 onMounted(() => { void store.start() })
 </script>
 <template>
@@ -42,7 +32,7 @@ onMounted(() => { void store.start() })
     </section>
     <div class="home-grid">
       <section class="tile"><HoursChart :trend="store.trend" :today="store.input.today" :week-offset="store.weekOffset" @page="store.weekOffset = $event" /></section>
-      <section class="tile"><TaskHoursList :rows="weekRows" :week="store.input.week" /></section>
+      <section class="tile"><TaskHoursList :rows="view.weekRows" :week="store.input.week" /></section>
     </div>
     <div class="home-grid two">
       <section class="tile">

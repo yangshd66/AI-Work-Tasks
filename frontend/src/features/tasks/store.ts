@@ -2,7 +2,10 @@ import { computed, nextTick, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import type { WorkspaceTransport } from '../../api/workspaceClient'
 import { tasksApi } from './api'
-import { defaultFilters, filterTasks, hoursOf, projectOptions, scopeCounts, sortTasks, statusLabel, toListItem, weekOptions, type TaskListItem } from './selectors'
+import { defaultFilters, filterPersonalTasks, filterTasks, hoursOf, inPersonalWeek, personalProjects, projectOptions,
+  scopeCounts, sortTasks, statusLabel, toListItem, weekOptions, type TaskListItem } from './selectors'
+import { isPersonal, personalGroups } from '../projects/personal'
+import { PERSONAL_SCOPES, type PersonalScope } from '../projects/types'
 import type { TaskDetail, TaskFilters, TaskRow, TasksSeed } from './types'
 import { useSyncStore } from '../work-index/sync'
 export type { TasksSeed } from './types'
@@ -11,6 +14,7 @@ export const useTasksStore = defineStore('tasks', () => {
   const transport = shallowRef<WorkspaceTransport | null>(null)
   const seed = shallowRef<TasksSeed>({ tasks: [], profiles: [], role: '', today: '', week: '', zentaoReady: false, sync: null, tools: {} })
   const filters = ref<TaskFilters>(defaultFilters(''))
+  const scope = ref<PersonalScope>('active')
   const rowLimit = ref(80)
   /** Selected task key; the shell opens the legacy detail form for it. */
   const selected = ref('')
@@ -30,20 +34,31 @@ export const useTasksStore = defineStore('tasks', () => {
     transport.value = t
     seed.value = s
     syncStore.seed(s.sync)
-    filters.value.week = s.week
+    if (personal.value) {
+      reset()
+      if (!dirty.value) open('')
+    } else filters.value.week = s.week
   }
   function replace(s: TasksSeed) {
+    const wasPersonal = personal.value
     seed.value = s
     syncStore.seed(s.sync)
+    if (wasPersonal !== personal.value) reset()
     // Keep the viewed week unless the shell moves to another page (the shell resets filters then).
-    if (!filters.value.week) filters.value.week = s.week
+    if (!personal.value && !filters.value.week) filters.value.week = s.week
+    if (personal.value && filters.value.project && !projects.value.some(([key]) => key === filters.value.project)) setFilter('project', '')
+    if (personal.value && selected.value && !selectedTask.value && !dirty.value) open('')
   }
 
   const tasks = computed<TaskRow[]>(() => seed.value.tasks || [])
-  const filtered = computed(() => sortTasks(filterTasks(tasks.value, filters.value), filters.value.sort))
+  const personal = computed(() => isPersonal(seed.value) && filters.value.scope !== 'removed')
+  const groups = computed(() => personalGroups(tasks.value.filter(t => inPersonalWeek(t, filters.value.week))))
+  const filtered = computed(() => sortTasks(personal.value
+    ? filterPersonalTasks(groups.value[scope.value], filters.value)
+    : filterTasks(tasks.value, filters.value), filters.value.sort))
   const shown = computed<TaskListItem[]>(() => filtered.value.slice(0, rowLimit.value).map(t => withDay(toListItem(t, seed.value.today))))
   const counts = computed(() => scopeCounts(tasks.value, filters.value.week))
-  const projects = computed(() => projectOptions(tasks.value, filters.value.scope === 'removed'))
+  const projects = computed(() => personal.value ? personalProjects(groups.value[scope.value]) : projectOptions(tasks.value, filters.value.scope === 'removed'))
   const weeks = computed(() => weekOptions(tasks.value, seed.value.week))
   const hasAny = computed(() => tasks.value.some(t => !!t.archived === (filters.value.scope === 'removed')))
   const selectedTask = computed<TaskRow | null>(() => tasks.value.find(t => t.key === selected.value) || null)
@@ -55,28 +70,47 @@ export const useTasksStore = defineStore('tasks', () => {
 
   function setFilter<K extends keyof TaskFilters>(key: K, value: TaskFilters[K]) {
     filters.value = { ...filters.value, [key]: value }
+    if (key === 'week' && personal.value && filters.value.project && !projects.value.some(([id]) => id === filters.value.project)) {
+      filters.value.project = ''
+    }
     rowLimit.value = 80
   }
-  function setWeek(week: string) { setFilter('week', week || seed.value.week) }
+  function setScope(next: PersonalScope) {
+    scope.value = next
+    setFilter('project', '')
+  }
+  function setWeek(week: string) { setFilter('week', personal.value ? week : week || seed.value.week) }
   function shiftWeek(offset: number) {
-    const d = new Date(filters.value.week + 'T00:00:00')
+    const d = new Date((filters.value.week || seed.value.week) + 'T00:00:00')
     if (Number.isNaN(d.getTime())) { setWeek(seed.value.week); return }
     d.setDate(d.getDate() + offset * 7)
     const next = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
     setWeek(next)
   }
-  function reset() { filters.value = defaultFilters(seed.value.week); rowLimit.value = 80 }
+  function reset() {
+    scope.value = 'active'
+    filters.value = defaultFilters(isPersonal(seed.value) ? '' : seed.value.week)
+    rowLimit.value = 80
+  }
   function more() { rowLimit.value += 80 }
   /** Back on the task page after the legacy "new task" form was open: select the first row again.
    * Returns the key the shell should open (or '' when nothing changed). */
   function resume(preferred = ''): string {
     if (creating.value) { creating.value = false; selected.value = ''; detail.value = null }
-    if (preferred && selected.value !== preferred) { open(preferred); return preferred }
+    const hidden = personal.value && !dirty.value && !shown.value.some(row => row.task.key === preferred)
+    if (preferred && (selected.value !== preferred || hidden)) { open(preferred); return preferred }
     if (!selected.value) { const first = shown.value[0]; if (first) { open(first.task.key); return first.task.key } }
     return ''
   }
   /** Apply a scope / week preselected elsewhere (dashboard metric card); empty values are ignored. */
   function applyFilters(patch: { scope?: string; week?: string }) {
+    if (isPersonal(seed.value) && patch.scope !== 'removed') {
+      reset()
+      if (patch.scope && Object.prototype.hasOwnProperty.call(PERSONAL_SCOPES, patch.scope)) scope.value = patch.scope as PersonalScope
+      else if (patch.scope === 'done' || patch.scope === 'cancelled') scope.value = 'history'
+      if (patch.week) setWeek(patch.week)
+      return
+    }
     const next = { ...filters.value }
     if (patch.scope === 'open' || patch.scope === 'done' || patch.scope === 'cancelled' || patch.scope === 'removed' || patch.scope === '') next.scope = patch.scope
     if (patch.week) next.week = patch.week
@@ -88,6 +122,16 @@ export const useTasksStore = defineStore('tasks', () => {
    * and hands it back through ``showDetail``; ``loading`` stays true until then. */
   function open(key: string) {
     openSeq++
+    // A project, chat or dashboard link may target a different tab or a filtered-out row.
+    if (key && personal.value) {
+      const target = tasks.value.find(t => t.key === key)
+      if (target?.personal_scope && !target.archived) {
+        scope.value = target.personal_scope
+        if (!inPersonalWeek(target, filters.value.week) || !filterPersonalTasks([target], filters.value).length) filters.value = defaultFilters('')
+        const index = filtered.value.findIndex(t => t.key === key)
+        rowLimit.value = Math.max(rowLimit.value, index + 1)
+      }
+    }
     selected.value = key
     creating.value = false
     detail.value = null
@@ -145,6 +189,7 @@ export const useTasksStore = defineStore('tasks', () => {
   return {
     transport, seed, filters, rowLimit, selected, creating, detail, detailLoading, detailError, dirty, syncStore,
     tasks, filtered, shown, counts, projects, weeks, hasAny, selectedTask, heroHours, selectedStatus,
+    personal, groups, scope, setScope,
     configure, replace, setFilter, setWeek, shiftWeek, reset, more, open, startCreating, showDetail, resume, applyFilters, refresh, loadDay,
     setDirty: (next: boolean) => { dirty.value = next }
   }

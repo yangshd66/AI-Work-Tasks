@@ -11,13 +11,14 @@ const store = useProjectsStore()
 const period = (s: SubProjectView) => [s.profile.start || '未定', s.profile.end || '未定'].join(' 至 ')
 </script>
 <template>
-  <div class="sub-project" :class="{ done: sub.done }" data-action="project-open" :data-id="sub.profile.id" role="button" tabindex="0">
+  <div class="sub-project" :class="{ done: sub.done }" data-action="project-open" :data-id="sub.profile.id" :data-scope="store.personal ? store.scope : undefined" role="button" tabindex="0">
     <span class="sub-body">
       <strong>{{ sub.profile.project }}</strong>
       <small>
         <template v-if="sub.profile.release">{{ sub.profile.release }} · </template>
         <template v-if="sub.profile.zentao_id">禅道项目 #{{ sub.profile.zentao_id }}{{ sub.profile.auto ? ' · 自动' : '' }} · </template>
-        <b>{{ sub.myOpen }}</b> 未完成<span v-if="sub.taskCount !== sub.myOpen"> / {{ sub.taskCount }}</span>
+        <template v-if="store.personal"><b>{{ sub.taskCount }}</b> 项{{ store.scopeName }}任务</template>
+        <template v-else><b>{{ sub.myOpen }}</b> 未完成<span v-if="sub.taskCount !== sub.myOpen"> / {{ sub.taskCount }}</span></template>
         <template v-if="sub.profile.start || sub.profile.end"> · {{ period(sub) }}</template>
       </small>
     </span>

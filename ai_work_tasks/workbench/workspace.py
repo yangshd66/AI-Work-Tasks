@@ -6,6 +6,7 @@ import shutil
 from urllib.parse import urlsplit
 
 from ai_work_tasks.integrations import workspace_agents as agents, workspace_ai as ai, workspace_skills as skills, workspace_accounts as accounts, workspace_chat as chat
+from ai_work_tasks.application import developer_scope
 from ai_work_tasks.core import workspace_connections as connections
 from ai_work_tasks.runtime import atomic, configuration, disk_lock, json_text, now
 from pathlib import Path
@@ -381,7 +382,8 @@ class Workspace:
             item.pop('inspection', None)
         files = self.store.attachments(data, task['id']) if week else item['attachments']
         item['attachments'] = [dict(file, path=str(self.store.materials.file(task['id'], file))) for file in files]
-        item['revision'] = ai.digest(item)
+        # Role-specific labels are not edits to the underlying task.
+        item['revision'] = ai.digest({k: v for k, v in item.items() if k not in ('personal_scope', 'remote_story_id')})
         item['inherit_skills'] = local['role'] not in work.get('skills', {})
         return item
 
@@ -411,6 +413,11 @@ class Workspace:
                     remaining=task.get('remaining') or 0,
                     release=config['release'], archived=work.get('archived', False),
                     updated=work.get('updated', ''))
+        if local.get('role') == 'dev':
+            if task.get('personal_stub'):
+                item['personal_stub'] = True
+            item['personal_scope'] = developer_scope.group(task, week, config['profile_id'])
+            item['remote_story_id'] = positive_id(task.get('story_id')) if week else ''
         item['missing'] = task_missing(item, task, work)
         return item
 
@@ -419,6 +426,14 @@ class Workspace:
         role = local['role']
         data = self.store.read() if role or not summary else {}
         records = self.records(local, data) if role or not summary else {}
+        if role == 'dev':
+            cfg = configuration(self.root)
+            actor = cfg.get('zentao_account')
+            removed = developer_scope.removed_ids(local, cfg)
+            if summary:
+                developer_scope.preview_records(local, cfg, records)
+            records = {k: (week, task) for k, (week, task) in records.items()
+                       if developer_scope.mine(task, actor, week, removed)}
         tasks = [self.summary(local, key, *record) if summary else self.view(local, data, key, *record)
                  for key, record in records.items()]
         # Keep a single editable task while making earlier weeks discoverable in its project.
@@ -1239,8 +1254,11 @@ class Workspace:
         Every row carries ``selectable``; done / paused / closed / cancelled tasks are shown but
         must never be picked."""
         found, seen = [], set()
+        removed = developer_scope.removed_ids(local, configuration(self.root))
         for ident, (week, task) in self.records(local, data).items():
             work = task.get('workspace') or {}
+            if local.get('role') == 'dev' and not developer_scope.mine(task, api.account, week, removed):
+                continue
             if work.get('archived') or 'bug' not in (work.get('labels') or []):
                 continue
             status = task.get('status', '') or ('done' if work.get('stage') == 'done' else '')
@@ -1284,6 +1302,8 @@ class Workspace:
                 local['profiles'], result['groups'], serial)
             nodes, _ = self.profile_index(local)
             assigned = {i['id']: i for i in result['items'] if i['kind'] == 'task'}
+            if role == 'dev':
+                developer_scope.remember(local, expected or configuration(self.root), result, assigned)
             blocked = set(skipped).intersection(i['key'] for i in result['items'] if i['relationship'] == 'confirmed')
             if blocked:
                 result.setdefault('warnings', []).append(
@@ -1874,7 +1894,28 @@ class Workspace:
             key = field(body, 'key', 60)
             if not local['role'] or body.get('role') != local['role']:
                 raise FileExistsError('当前角色发生变化，请刷新工作台。')
-            return {'task': self.view(local, data, key, *self.record(local, data, key))}
+            if local['role'] == 'dev':
+                cfg = configuration(self.root)
+                if key.startswith('zt-') and body.get('load_assigned') is True and key not in self.records(local, data):
+                    developer_scope.import_task(self.root, local, cfg, positive_id(key[3:]))
+                    local, data = self.read(), self.store.read()
+                    if local['role'] != 'dev' or configuration(self.root) != cfg:
+                        raise FileExistsError('角色或连接已变化，请刷新。')
+            week, task = self.record(local, data, key)
+            if local['role'] == 'dev' and week:
+                removed = developer_scope.removed_ids(local, cfg)
+                if not developer_scope.mine(task, cfg.get('zentao_account'), week, removed):
+                    raise ValueError('任务已改派，请刷新我的任务。')
+            detail = self.view(local, data, key, week, task)
+            if (detail.get('personal_scope') and detail['week'] and not detail.get('remote_story_id')
+                    and self.requirements_path.is_file()):
+                # Explicitly published splits can have a task ID even with no upstream story.
+                try:
+                    listing = self.requirement_action('requirements-list', dict(role='dev', archived=True))
+                    detail['has_requirement'] = bool(developer_scope.requirement_for(listing, task))
+                except (OSError, ValueError):
+                    pass  # A missing or conflicting requirement must not block standalone tasks.
+            return {'task': detail}
         if name in ('dev-record', 'dev-context', 'dev-link', 'dev-unlink', 'dev-pending', 'dev-suggest', 'dev-accept',
                     'dev-summarize', 'dev-summary-state', 'dev-report', 'dev-report-save', 'dev-report-list', 'dev-report-delete',
                     'dev-note', 'dev-bind-state', 'dev-bind', 'dev-unbind-chat', 'dev-launch', 'dev-new-chat'):

@@ -98,7 +98,11 @@ class PublishTests(TestCase):
         self.action('team-set', **setup)
         peer.action('requirements-team-set', dict(setup, role='dev'))
         self.client.account = 'engineer'
+        # A colleague's catalog alone should not seed my personal list.
+        self.assertEqual(peer.action('requirements-sync', dict(role='dev'))['requirements'], [])
+        self.client.assigned.return_value[0]['assignee_account'] = 'engineer'
         cached = peer.action('requirements-sync', dict(role='dev'))
+        self.client.assigned.return_value[0]['assignee_account'] = 'pm'
         self.assertTrue(cached['requirements'][0]['remote_seed'])
         self.client.account = 'pm'
         args = self.split()

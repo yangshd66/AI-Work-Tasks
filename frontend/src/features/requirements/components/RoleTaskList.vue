@@ -6,7 +6,10 @@ import { useRequirements } from '../context'
 
 const props = defineProps<{ icons: Record<string, string>; role: 'ui' | 'qa' | 'dev' }>()
 const store = useRequirements()
-const tab = computed(() => store.filters.tab === 'all' ? 'all' : 'mine')
+// Live development snapshots already contain only the current developer's requirements.
+// A synced task may still belong to a draft, before the local development stage.
+const personal = computed(() => store.live && props.role === 'dev')
+const tab = computed(() => store.filters.tab === 'all' || (personal.value && !store.filters.tab) ? 'all' : 'mine')
 const rows = computed(() => store.requirements.filter(r => {
   const f = store.filters
   if (r.archived) return false
@@ -33,7 +36,7 @@ function setFilters(filters: Record<string, string>) {
 <template>
   <div class="page">
     <header class="between sub-head"><div><h2>{{ title }}</h2><p class="muted">{{ hint }}</p></div>
-      <div class="row-actions"><button type="button" class="chip" :class="{ active: tab === 'mine' }" @click="setTab('mine')">当前阶段</button><button type="button" class="chip" :class="{ active: tab === 'all' }" @click="setTab('all')">全部需求</button></div></header>
+      <div class="row-actions"><button type="button" class="chip" :class="{ active: tab === 'mine' }" @click="setTab('mine')">当前阶段</button><button type="button" class="chip" :class="{ active: tab === 'all' }" @click="setTab('all')">{{ personal ? '与我相关' : '全部需求' }}</button></div></header>
     <RequirementFilters :filters="store.filters" mode="pool" readonly @change="setFilters" @reset="store.filters = {}" />
     <div class="role-list">
       <RequirementList :icons="icons" :rows="rows" mode="pool" readonly :product-name="store.productName" :project-name="store.projectName" :selected-id="store.detail?.id"

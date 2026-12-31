@@ -16,6 +16,7 @@ export interface RequirementSeed {
 export interface RequirementRuntime {
   transport: WorkspaceTransport
   pickDirectory?: (initial: string) => Promise<string>
+  openWork?: (requirementId: string, remoteId: string, chat: boolean) => Promise<void>
   select: (page: string, key: string) => void
   navigate: (page: string) => void
 }
@@ -52,7 +53,8 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   const isMine = (r: Requirement) => !r.remoteSeed || (!!actor.value &&
     (r.owner === actor.value || !!r.remoteTasks?.some(t => t.owner === actor.value)))
   const mine = computed(() => pool.value.filter(isMine))
-  const products = computed(() => profiles.value.filter(p => !p.parent_id).map(p => ({
+  const products = computed(() => profiles.value.filter(p => !p.parent_id &&
+    (role.value !== 'dev' || pool.value.some(r => r.productId === p.id))).map(p => ({
     id: p.id, name: p.name, product_id: p.product_id, executions: profiles.value.filter(e => e.parent_id === p.id)
   })))
   const productName = (id: string) => products.value.find(p => p.id === id)?.name || '—'
@@ -132,6 +134,18 @@ export const useRequirementStore = defineStore('local-requirements', () => {
   const pickDirectory = async () => {
     if (!runtime?.pickDirectory) throw Error('请手动填写已挂载目录的绝对路径。')
     return runtime.pickDirectory(sync.value.directory)
+  }
+
+  const qualityTransport: WorkspaceTransport = async (action, body) => {
+    if (!runtime || role.value === 'ui' || !action.startsWith('requirements-quality')) throw Error('无法读取禅道测试数据。')
+    return runtime.transport(action, body)
+  }
+
+  async function openWork(requirementId: string, remoteId: string, chat: boolean) {
+    if (!runtime?.openWork || role.value !== 'dev' || requirement.value?.id !== requirementId) {
+      throw Error('暂时无法打开关联任务，请刷新工作台后重试。')
+    }
+    await runtime.openWork(requirementId, remoteId, chat)
   }
 
   // Poll only a visible list. A late response must not swap out a form, a preview or a newer write.
@@ -257,6 +271,6 @@ export const useRequirementStore = defineStore('local-requirements', () => {
     today, requirements, requirement, mine, pool, isMine, buckets, recentLogs, products, productName, projectName,
     tasks: computed(() => snapshot.value.tasks), bugs: computed(() => snapshot.value.bugs),
     tasksOf, casesOf, bugsOf, optionsFor, updateProfiles, connect, disconnect, refresh, open, goBack, save, duplicate,
-    archive, act, applySplit, setTaskStatus, commitCase, addBug, resolveBug, regressBug
+    archive, act, applySplit, setTaskStatus, commitCase, addBug, resolveBug, regressBug, qualityTransport, openWork
   }
 })

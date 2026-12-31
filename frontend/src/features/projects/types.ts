@@ -32,8 +32,12 @@ export interface ProjectProfile {
   [key: string]: unknown
 }
 
+export const PERSONAL_SCOPES = { active: '进行中', paused: '已暂停', history: '历史', pending: '待确认' } as const
+export type PersonalScope = keyof typeof PERSONAL_SCOPES
+
 export interface ProjectTask {
   key: string
+  personal_scope?: PersonalScope
   profile_id?: string
   archived?: boolean
   status?: string
@@ -108,6 +112,7 @@ export interface ProjectCardView {
 
 export interface UnboundTaskView {
   key: string
+  title?: string
   project: string
   projectId: string
 }

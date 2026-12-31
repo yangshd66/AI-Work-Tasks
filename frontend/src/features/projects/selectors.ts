@@ -1,5 +1,6 @@
 import { inWeekView, scopeOf, type ProjectCardView, type ProjectDefaults, type ProjectListInput,
   type ProjectListView, type ProjectProfile, type ProjectTask, type SubProjectView } from './types'
+import { taskNumber } from './personal'
 
 /* Pure derivation of the project list from the workspace snapshot.
  *
@@ -90,6 +91,33 @@ export function projectCard(input: ProjectListInput, p: ProjectProfile, mineOnly
 
 const matches = (p: ProjectProfile, needle: string) =>
   [p.project, p.release, p.stack].join(' ').toLowerCase().includes(needle)
+
+/** Start from one de-duplicated personal group. Only a confirmed profile ID may reveal a
+ * product and its child. Never infer a binding from the title or copy a repository. */
+export function personalProjectList(input: ProjectListInput, query = ''): ProjectListView {
+  const needle = query.trim().toLowerCase()
+  const byId = new Map(input.profiles.map(p => [p.id, p]))
+  const visible = new Set<string>()
+  const tasks: ProjectTask[] = []
+  const unbound: ProjectListView['unbound'] = []
+  for (const t of input.tasks) {
+    const node = t.profile_id && t.personal_scope !== 'pending' ? byId.get(t.profile_id) : undefined
+    const root = node?.parent_id ? byId.get(node.parent_id) : node
+    if (!node || !root || root.parent_id || node.status === 'archived' || root.status === 'archived') {
+      const title = [taskNumber(t), t.name || '未命名任务', t.project].filter(Boolean).join(' · ')
+      if (title.toLowerCase().includes(needle)) unbound.push({ key: t.key, title, project: String(t.project || ''), projectId: String(t.project_id || '') })
+      continue
+    }
+    visible.add(node.id)
+    visible.add(root.id)
+    tasks.push(t)
+  }
+  const profiles = [...byId.values()].filter(p => visible.has(p.id))
+  const active = mainProjects(profiles)
+    .filter(p => !needle || matches(p, needle) || subProjects(profiles, p.id).some(s => matches(s, needle)))
+    .map(p => projectCard({ ...input, profiles, tasks }, p))
+  return { active, archived: [], unbound }
+}
 
 export function buildProjectList(input: ProjectListInput, query = '', mineOnly = false): ProjectListView {
   const needle = query.trim().toLowerCase()

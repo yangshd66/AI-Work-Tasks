@@ -303,7 +303,7 @@ def action(root, name, body):
                 selection=body.get('selection'))
 
 
-def sync(root, day, links=None, reuse=False, *, selection=None):
+def sync(root, day, links=None, reuse=False, *, selection=None, personal_link=None):
     store = TaskStore(root)
     # HTTP requests may take minutes on a VPN. Only lock while merging into
     # the latest local copy, and skip any upstream rows changed meanwhile.
@@ -340,6 +340,16 @@ def sync(root, day, links=None, reuse=False, *, selection=None):
         except ZenTaoError as error:
             warnings.append(f'#{key} {error}')
 
+    if personal_link and updates:
+        expected = personal_link['config']
+        story, product = personal_link['story'], personal_link['product']
+        detail = updates[keys[0]][0]
+        if (config != expected or client.account != expected.get('zentao_account')
+                or positive_id(detail.get('id')) != keys[0] or detail.get('assignee_account') != client.account
+                or any(want and got and want != got for want, got in (
+                    (story, positive_id(detail.get('story_id'))), (product, positive_id(detail.get('product_id')))))):
+            raise ValueError('任务已改派或归属已变化，请刷新后重试。')
+
     if selection and updates:
         # The wizard may have been open while the task was moved. Never trust a UI profile ID.
         product = positive_id(selection.get('product')) if isinstance(selection, dict) else ''
@@ -366,6 +376,8 @@ def sync(root, day, links=None, reuse=False, *, selection=None):
                 continue
             store.merge_remote(week, day, key, detail, entries, data=data)
             week['tasks'][key]['active'] = True
+            if personal_link:
+                _bind_personal(read_workspace(root), key, week['tasks'][key], personal_link['row'])
             synced.append('zt-' + key)
         if synced:
             store.write(data)
@@ -373,6 +385,32 @@ def sync(root, day, links=None, reuse=False, *, selection=None):
     if selection and synced:
         result['binding'] = bind_created_task(root, keys[0], selection, result, expected=config)
     return result
+
+
+def _bind_personal(local, key, task, row):
+    # A summary might have been resolved through the story of a multi-product project.
+    # A later detail response lacking a product must never turn ambiguity into a checkout.
+    current = local.get('personal_index', {}).get('rows', {}).get(key)
+    if local.get('role') != 'dev' or key in local.get('dismissed', []) or row and current != row:
+        raise FileExistsError('指派或项目已变化，请刷新。')
+    work = task.setdefault('workspace', {})
+    if work.get('profile_id'):
+        return
+    pid = positive_id(task.get('product_id'))
+    project = positive_id(task.get('execution_id'), task.get('business_project_id'), task.get('project_id'))
+    if row:
+        if (row['relationship'] != 'confirmed' or (pid and row['product_id'] != pid)
+                or (row['execution_id'] or row['project_id']) != project):
+            work['ownership_pending'] = True
+            return
+        pid = row['product_id']
+    _, nodes = profile_bindings(local['profiles'])
+    node = nodes.get((pid, project)) if pid and project else None
+    if node:
+        work.update(profile_id=node['id'], auto_profile_id=node['id'])
+        work.pop('ownership_pending', None)
+    else:
+        work['ownership_pending'] = True
 
 
 def bind_created_task(root, ident, body, result, *, expected=None):

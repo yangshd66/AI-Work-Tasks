@@ -396,6 +396,7 @@ nav .nav+small { margin-top:20px }
 .filters select { flex:1; min-width:0; font-size:var(--fs-caption); padding:5px 7px; height:32px }
 .scopes { display:flex; gap:4px; align-items:center; padding:3px; border-radius:var(--r-md); background:var(--chip) }
 .scopes button { font-size:var(--fs-caption); flex:1; padding:5px 8px; color:var(--muted); border:none; background:none; min-height:28px; border-radius:var(--r-sm) }
+.filters .personal-scopes button { min-width:0; padding-inline:2px; white-space:normal }
 .scopes button.current { color:var(--ink); background:var(--card); box-shadow:var(--shadow); font-weight:600 }
 #rows { overflow:auto; padding:14px; flex:1 }
 .row { border-radius:10px; padding:13px 14px; margin-bottom:6px; border:1px solid transparent; text-align:left; white-space:normal; display:grid; gap:7px; width:100%; justify-content:stretch; content-visibility:auto; contain-intrinsic-size:auto 110px }

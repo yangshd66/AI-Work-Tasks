@@ -4,6 +4,7 @@ import PriorityTag from '../../../shared/components/PriorityTag.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import DeliverableLink from './DeliverableLink.vue'
 import { useRequirements } from '../context'
+import { linkedTasks, statusName } from '../sync'
 import { DOC_SECTIONS, PRIORITY_LABEL, STAGE_LABEL, TASK_KIND_LABEL, TASK_STATUS_LABEL, tasksReady, type SplitTask, type TransitionOption, type TestCase } from '../domain'
 
 const props = defineProps<{ icons: Record<string, string>; reqId: string; initialTab?: string }>()
@@ -38,6 +39,28 @@ const options = computed(() => {
     store.role === 'product' || (o.kind === 'reject' && store.role !== 'qa'))
 })
 const devTasks = computed(() => tasks.value.filter(t => t.kind === 'frontend' || t.kind === 'backend'))
+const myWork = computed(() => store.live && store.role === 'dev' ? linkedTasks(req.value?.remoteTasks, tasks.value) : [])
+const devRows = computed(() => {
+  const localOnly = new Set(devTasks.value)
+  const linked = myWork.value.map(remote => ({
+    remote, local: remote.local && localOnly.delete(remote.local) ? remote.local : undefined
+  }))
+  return [...linked, ...Array.from(localOnly, local => ({ local, remote: undefined }))]
+})
+const openingWork = ref(false)
+const workError = ref('')
+async function openWork(id: string, chat: boolean) {
+  if (!store.live || store.role !== 'dev' || openingWork.value || store.busy) return
+  openingWork.value = true
+  workError.value = ''
+  try {
+    await store.openWork(props.reqId, id, chat)
+  } catch (error) {
+    workError.value = error instanceof Error && error.message || '无法打开关联任务，请刷新后重试。'
+  } finally {
+    openingWork.value = false
+  }
+}
 const cases = computed(() => store.casesOf(props.reqId))
 const bugs = computed(() => store.bugsOf(props.reqId))
 const activeBugs = computed(() => bugs.value.filter(b => b.status === 'active'))
@@ -217,28 +240,39 @@ async function saveCase() {
     </section>
 
     <section v-else-if="tab === '研发任务'" class="tab-body">
-      <p class="muted">共 {{ devTasks.length }} 个研发任务 · 设计稿 {{ designVersions.length ? designVersions.length + ' 个版本' : '无' }}<template v-if="lastDesign"> · <DeliverableLink v-bind="lastDesign" /></template></p>
+      <p class="muted"><template v-if="myWork.length">我的禅道任务 {{ myWork.length }} 项</template><template v-else>共 {{ devTasks.length }} 个研发任务</template> · 设计稿 {{ designVersions.length ? designVersions.length + ' 个版本' : '无' }}<template v-if="lastDesign"> · <DeliverableLink v-bind="lastDesign" /></template></p>
+      <p v-if="workError" class="notice error" role="alert">{{ workError }}</p>
       <ul class="task-cards">
-        <li v-for="t in devTasks" :key="t.id" class="task-card">
-          <div class="between"><strong>{{ t.title }}</strong><span class="tag" :class="t.status">{{ TASK_STATUS_LABEL[t.status] }}</span></div>
-          <p class="muted">{{ TASK_KIND_LABEL[t.kind] }} · {{ t.owner || '待定' }} · {{ t.estimate }}h · {{ t.start || '?' }} → {{ t.end || '?' }}<template v-if="t.dependsOn.length"> · 依赖 {{ t.dependsOn.length }} 项</template></p>
-          <p>{{ t.note }}</p>
-          <details v-if="t.deliverables.length" class="deliv"><summary>交付物 {{ t.deliverables.length }}</summary><DeliverableLink v-for="(d, i) in t.deliverables" :key="i" v-bind="d" /></details>
-          <div v-if="store.role === 'dev' && currentStage && t.status !== 'done'" class="row-actions">
-            <template v-if="store.live">
-              <input data-vue="1" v-model="delivery[t.id]" aria-label="交付链接或说明" placeholder="交付链接或说明（可选）" />
-              <button v-if="t.status === 'pending'" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'doing')">开始研发</button>
-            </template>
-            <button type="button" class="primary" :disabled="store.busy" @click="markDev(t)">标记完成</button>
-            <span v-if="t.status === 'reopened'" class="tag rejected">被退回，需修复后重新完成</span>
+        <li v-for="{ local: t, remote } in devRows" :key="remote ? 'remote:' + remote.id : 'local:' + t?.id" class="task-card">
+          <div class="between">
+            <strong>{{ remote ? '#' + remote.id + ' ' : '' }}{{ t?.title || remote?.title }}</strong>
+            <span v-if="t" class="tag" :class="t.status">{{ remote ? '本地 · ' : '' }}{{ TASK_STATUS_LABEL[t.status] }}</span>
           </div>
+          <div v-if="remote" class="req-sync-row">
+            <span class="grow muted">禅道 · {{ statusName(remote.status) }}</span>
+            <button type="button" class="quiet" :disabled="openingWork || store.busy" @click="openWork(remote.id, false)">查看任务</button>
+            <button type="button" class="quiet" :disabled="openingWork || store.busy" @click="openWork(remote.id, true)">打开会话</button>
+          </div>
+          <template v-if="t">
+            <p class="muted">{{ TASK_KIND_LABEL[t.kind] }} · {{ t.owner || '待定' }} · {{ t.estimate }}h · {{ t.start || '?' }} → {{ t.end || '?' }}<template v-if="t.dependsOn.length"> · 依赖 {{ t.dependsOn.length }} 项</template></p>
+            <p>{{ t.note }}</p>
+            <details v-if="t.deliverables.length" class="deliv"><summary>交付物 {{ t.deliverables.length }}</summary><DeliverableLink v-for="(d, i) in t.deliverables" :key="i" v-bind="d" /></details>
+            <div v-if="store.role === 'dev' && currentStage && t.status !== 'done'" class="row-actions">
+              <template v-if="store.live">
+                <input data-vue="1" v-model="delivery[t.id]" aria-label="交付链接或说明" placeholder="交付链接或说明（可选）" />
+                <button v-if="t.status === 'pending'" class="quiet" type="button" :disabled="store.busy" @click="store.setTaskStatus(t, 'doing')">开始研发</button>
+              </template>
+              <button type="button" class="primary" :disabled="store.busy" @click="markDev(t)">标记完成</button>
+              <span v-if="t.status === 'reopened'" class="tag rejected">被退回，需修复后重新完成</span>
+            </div>
+          </template>
         </li>
       </ul>
       <div v-if="store.role === 'dev' && currentStage" class="between dev-submit">
         <p class="muted">{{ !devReady.ok ? devReady.missing : activeBugs.length ? '请先在「测试验收」中处理未解决的 Bug。' : '可以提交测试。' }}</p>
         <button type="button" class="primary" :disabled="store.busy || !devReady.ok || !!activeBugs.length" @click="act({ action: '提交测试', to: 'qa', kind: 'forward' })">完成并提测</button>
       </div>
-      <p v-if="!devTasks.length" class="muted">尚未单独拆分研发任务。</p>
+      <p v-if="!devRows.length" class="muted">尚未单独拆分研发任务。</p>
     </section>
 
     <section v-else-if="tab === '测试验收'" class="tab-body">

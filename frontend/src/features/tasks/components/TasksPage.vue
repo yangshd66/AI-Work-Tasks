@@ -18,6 +18,9 @@ const props = defineProps<{ icons: Record<string, string> }>()
 const store = useTasksStore()
 const icons = useIcons()
 const selectedTask = computed(() => store.selectedTask)
+// Keep the shell-owned form mounted across tab changes, including edits not yet saved.
+const outsideScope = computed(() => store.personal && !store.dirty && !!selectedTask.value?.personal_scope
+  && selectedTask.value.personal_scope !== store.scope && !selectedTask.value.archived)
 
 onMounted(() => {
   // The shell opens the first row right after mounting (``resume``), because it — not this module —
@@ -47,11 +50,12 @@ const newTask = computed<TaskDetail>(() => ({ key: '', revision: '', id: '', nam
       <LoadingBlock v-if="store.detailLoading" text="正在读取任务…" />
       <p v-else-if="store.detailError" class="warning">{{ store.detailError }}</p>
       <template v-else-if="store.detail">
-        <TaskHero :task="store.detail" />
+        <p v-if="outsideScope" class="blank">{{ store.shown.length ? '请从左侧选择任务。' : '当前范围没有可显示的任务。' }}</p>
+        <TaskHero v-show="!outsideScope" :task="store.detail" />
         <!-- The shell renders the legacy edit form + weekly hours into this slot. Vue never patches
              its children (the slot is empty in the template), so unsaved input survives. -->
-        <div id="task-legacy-slot"></div>
-        <TaskFooter :task="store.detail" />
+        <div id="task-legacy-slot" v-show="!outsideScope"></div>
+        <TaskFooter v-show="!outsideScope" :task="store.detail" />
       </template>
       <EmptyState v-else-if="!store.selected && !creating" :title="emptyTitle" :text="emptyText">
         <button v-if="store.seed.zentaoReady" type="button" class="primary" data-action="sync"><BaseIcon :path="icons.sync || ''" />同步禅道</button>

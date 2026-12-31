@@ -9,6 +9,7 @@ import { useSyncStore } from '../work-index/sync'
 /** What the legacy shell hands over after each ``load()``: the parts of ``/api/workspace`` the
  * dashboard needs plus the transport for its own requests (pipeline, Bugs, sync). */
 export interface DashboardSeed {
+  personalView?: boolean
   tasks: DashboardInput['tasks']
   usage: DashboardInput['usage'] | null
   chats: DashboardInput['chats'] | null
@@ -74,6 +75,7 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   const input = computed<DashboardInput>(() => ({
+    personalView: seed.value?.personalView,
     tasks: seed.value?.tasks || [], pipeline: pipeline.value, usage: seed.value?.usage || null,
     chats: seed.value?.chats || null, bugs: bugs.value, sync: syncStore.meta,
     role: seed.value?.role || '', today: seed.value?.today || '', week: seed.value?.week || '',

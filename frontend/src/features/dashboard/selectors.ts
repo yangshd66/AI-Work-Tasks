@@ -4,6 +4,7 @@
  * rows. Deterministic; unit-tested. */
 
 import { inWeekView, scopeOf, type ProjectTask } from '../projects/types'
+import { isPersonal, personalGroups, taskNumber } from '../projects/personal'
 import type { BoardRow, BugRow, DashboardInput, DashboardView, Metric, SyncMeta, TodoItem } from './types'
 
 export const ROLE_NAMES: Record<string, string> = { product: '产品', ui: 'UI', dev: '研发', qa: '测试', admin: '管理员' }
@@ -93,9 +94,24 @@ function metric(id: string, label: string, value: string, note: string, tone: Me
   return { id, label, value, note, tone, icon, link }
 }
 
+/** A cached pipeline can still contain former assignments or lack a fresh local task.
+ * Its rows supply supplemental hours only. Membership comes from the workspace. */
+function personalBoard(input: DashboardInput): BoardRow[] {
+  const pipeline = new Map(input.pipeline?.rows.map(r => [r.key, r]))
+  return personalGroups(input.tasks).active.map(t => {
+    const row = pipeline.get(t.key)
+    return {
+      ...row, ...t, name: taskNumber(t) + ' · ' + String(t.name || row?.name || '未命名任务'),
+      stage: String(t.stage || row?.stage || ''), week: t.task_week || t.week || row?.week || '',
+      status: t.status || 'wait'
+    }
+  })
+}
+
 export function buildDashboard(input: DashboardInput, now = new Date()): DashboardView {
   const week = input.week || mondayOf(input.today)
-  const rows = boardRows(input.pipeline?.rows || [], week)
+  const personal = isPersonal(input)
+  const rows = personal ? personalBoard(input) : boardRows(input.pipeline?.rows || [], week)
   const mine = openRows(rows)
   const trend = hoursTrend(input.pipeline?.hours || {}, week)
   const usage = input.usage || { today: 0, week: 0, month: 0 }
@@ -112,7 +128,8 @@ export function buildDashboard(input: DashboardInput, now = new Date()): Dashboa
   // ~90s); the legacy「已完成」tile and the duplicated today / week / month hour tiles are gone —
   // hours stay on the「本周工时」card, the trend chart and the status bar.
   const metrics: Metric[] = [
-    metric('tasks', '进行中任务', String(mine.length), `${weekLabel(week).split(' – ')[0]} · 含上周遗留`, 'tasks', 'tasks', { page: 'tasks', scope: 'open', week }),
+    metric('tasks', '进行中任务', String(mine.length), personal ? '我的未完成任务 · 不含暂停' : `${weekLabel(week).split(' – ')[0]} · 含上周遗留`,
+      'tasks', 'tasks', personal ? { page: 'tasks', scope: 'active' } : { page: 'tasks', scope: 'open', week }),
     metric('hours', '本周工时', `${weekHours}h`, `今天 ${todayHours}h · ${trend.note}`, 'hours', 'clock', { page: 'tasks', scope: 'open', week }),
     metric('bugs', '指派给我的 Bug', String(activeBugs), bugs.length ? `共 ${bugs.length} 个，${bugs.length - activeBugs} 个已解决或关闭` : '禅道里没有指派给你的 Bug', 'bugs', 'bug', { page: 'bugs', scope: 'active' }),
     metric('score', '能力评分', '—', '正在读取…', 'score', 'chart', { page: 'score' })
@@ -126,12 +143,13 @@ export function buildDashboard(input: DashboardInput, now = new Date()): Dashboa
 
   const sync = syncView(input.sync)
   const missingSetup = [...(!input.zentaoReady ? ['禅道连接'] : [])]
-  const heroTitle = rows.length ? `${greeting(now.getHours())}，今天有 ${mine.length} 项任务等你推进` : `${greeting(now.getHours())}，本周还没有任务`
+  const heroTitle = rows.length ? `${greeting(now.getHours())}，今天有 ${mine.length} 项任务等你推进` : greeting(now.getHours()) + (personal ? '，暂无进行中的任务' : '，本周还没有任务')
   const heroText = missingSetup.length
     ? `还有 ${missingSetup.length} 项核心配置未完成：${missingSetup.join('、')}。完成后可以同步禅道、归集 Git 工时。`
     : activeBugs ? `禅道里有 ${activeBugs} 个 Bug 指派给你，${sync.updatedAt ? '数据已是最新' : '登录后会在后台自动同步'}。` : '核心配置已齐全。可以同步禅道任务，或直接开始 AI 开发。'
 
   return {
+    weekRows: personal ? boardRows(rows, week) : rows.filter(r => rowWeek(r, week) === week || !isFinished(r)),
     greeting: greeting(now.getHours()),
     dateLabel: dateLabel(input.today),
     roleName,

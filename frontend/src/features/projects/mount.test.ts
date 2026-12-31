@@ -43,6 +43,53 @@ function mount(role: 'dev' | 'admin', query = '') {
 afterEach(() => { app?.unmount(); app = null; hosts.forEach(h => h.remove()); hosts.length = 0 })
 
 describe('project list mount', () => {
+  it('derives products from distinct personal tasks and keeps unresolved work accessible by task key', async () => {
+    const el = mount('dev')
+    const store = useProjectsStore()
+    const active = { key: 'zt-81', profile_id: 'n1', name: '联调', personal_scope: 'active' as const }
+    store.replace({ ...store.snapshot, personalView: true, tasks: [
+      active, active,
+      { ...active, key: 'zt-82', profile_id: 'n2', personal_scope: 'paused' },
+      { ...active, key: 'zt-83', profile_id: 'p2', personal_scope: 'history', status: 'done' },
+      { ...active, key: 'zt-84', profile_id: 'p2', personal_scope: 'pending' },
+      { ...active, key: 'zt-85', profile_id: 'p2', personal_scope: 'pending' },
+      { ...active, key: 'local-86', profile_id: '' },
+      { ...active, key: 'zt-87', profile_id: 'missing' },
+      { ...active, key: 'zt-88', profile_id: 'p2', archived: true },
+      { key: 'zt-89', profile_id: 'p2' }
+    ] })
+    await nextTick()
+    const tabs = el.querySelectorAll<HTMLButtonElement>('.scopes button')
+    expect([...tabs].map(b => b.textContent)).toEqual(['进行中 3', '已暂停 1', '历史 1', '待确认 2'])
+    expect(el.querySelectorAll('.project-group')).toHaveLength(1)
+    expect(el.querySelector('.project-count')?.textContent).toContain('1 项进行中任务')
+    expect(el.querySelector('.repo-chip')?.textContent).toBe('web')
+    expect(el.querySelectorAll('.sub-project')).toHaveLength(1)
+    expect(el.querySelector('.sub-project')?.textContent).toContain('节点 A')
+    expect(el.querySelector('.sub-project')?.textContent).toContain('1 项进行中任务')
+    expect(el.querySelector('[data-action="project-bind"]')).toBeNull()
+    expect(el.querySelectorAll('[data-action="project-detail"]')).toHaveLength(2)
+    store.setQuery('节点 B')
+    await nextTick()
+    expect(el.querySelector('.project-group')).toBeNull()
+    store.setQuery('')
+    tabs[1]!.click()
+    await nextTick()
+    expect(el.querySelector('.sub-project[data-scope="paused"]')?.textContent).toContain('节点 B')
+    tabs[2]!.click()
+    await nextTick()
+    expect(el.querySelector('[data-action="project-open"][data-scope="history"]')?.getAttribute('data-id')).toBe('p2')
+    tabs[3]!.click()
+    await nextTick()
+    expect(el.querySelector('.project-group')).toBeNull()
+    expect(el.textContent).toContain('#84')
+    expect(el.textContent).toContain('#85')
+    expect(el.querySelector('[data-action="project-detail"][data-id="zt-84"]')).not.toBeNull()
+    store.replace({ ...store.snapshot, role: 'admin' })
+    await nextTick()
+    expect(el.querySelector('.scopes')).toBeNull()
+    expect(el.querySelector('[data-action="profile"]')).not.toBeNull()
+  })
   it('dev: lists only products with my open tasks, nests the sub projects that have them, no maintenance', async () => {
     const el = mount('dev')
     await nextTick()

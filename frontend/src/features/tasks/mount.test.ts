@@ -43,6 +43,64 @@ afterEach(() => {
 })
 
 describe('tasks mount', () => {
+  it('groups personal tasks by key, including local and storyless tasks, and follows deep links', async () => {
+    const { el, m } = mount((async () => ({})) as WorkspaceTransport)
+    const active: TaskRow = { ...rows[0]!, personal_scope: 'active', week: '', project_id: '12' }
+    const history: TaskRow = { ...active, id: '30', key: 'zt-30', personal_scope: 'history', status: 'closed', week: '2026-10-12' }
+    const personal = { ...seed, personalView: true, tasks: [
+      active, active, history,
+      { ...rows[1]!, personal_scope: 'active' as const },
+      { ...active, id: '19', key: 'zt-19', profile_id: 'p2', project_id: '13' },
+      { ...active, id: '20', key: 'zt-20', personal_scope: 'paused' as const, status: 'pause' },
+      { ...active, id: '21', key: 'zt-21', personal_scope: 'pending' as const },
+      { ...active, id: '22', key: 'zt-22', archived: true },
+      { ...rows[0]!, key: 'zt-23' }
+    ] }
+    m.update(personal)
+    await m.rendered()
+    const store = useTasksStore()
+    const tabs = el.querySelectorAll<HTMLButtonElement>('.scopes button')
+    expect([...tabs].map(b => b.textContent)).toEqual(['进行中 3', '已暂停 1', '历史 1', '待确认 1'])
+    expect(el.querySelectorAll('button.row')).toHaveLength(3)
+    expect(el.querySelector('[data-id="zt-18"]')?.textContent).toContain('#18')
+    expect(el.querySelector('[data-id="zt-19"]')?.textContent).toContain('#19')
+    expect(el.querySelector('[data-id="local-7"]')?.textContent).toContain('本机')
+    expect(store.projects.map(([value]) => value)).toEqual(['', 'profile-p1', 'unbound', 'profile-p2'])
+    store.setFilter('project', 'profile-p2')
+    expect(store.filtered.map(t => t.key)).toEqual(['zt-19'])
+    store.setFilter('query', '#19')
+    store.setWeek(seed.week)
+    expect(store.groups.history).toHaveLength(0)
+    expect(m.resume(history.key)).toBe(history.key)
+    await m.showDetail(history.key, { ...detail, ...history })
+    expect(store.scope).toBe('history')
+    expect(store.filters.week).toBe('')
+    expect(el.querySelector('button.row.selected')?.textContent).toContain('已关闭')
+    expect(el.querySelector('[data-action="task-chat"]')?.getAttribute('data-id')).toBe('zt-30')
+    expect(el.querySelector('[data-action="goto-project"]')?.getAttribute('data-scope')).toBe('history')
+    expect(el.querySelector('[data-action="task-requirement"]')).toBeNull()
+    await m.showDetail(history.key, { ...detail, ...history, remote_story_id: '74' })
+    expect(el.querySelector('button[data-action="task-requirement"]')?.getAttribute('data-id')).toBe('zt-30')
+    expect(el.querySelector('button[data-action="task-requirement"]')?.textContent).toBe('查看需求')
+    tabs[1]!.click()
+    await m.rendered()
+    expect(store.filtered.map(t => t.key)).toEqual(['zt-20'])
+    expect(el.querySelector<HTMLElement>('.task-hero')?.style.display).toBe('none')
+    m.setDirty(true)
+    await m.rendered()
+    expect(el.querySelector<HTMLElement>('.task-hero')?.style.display).not.toBe('none')
+    m.setDirty(false)
+    tabs[3]!.click()
+    await m.rendered()
+    expect(store.filtered.map(t => t.key)).toEqual(['zt-21'])
+    m.applyFilters({ scope: 'active' })
+    expect(store.filtered).toHaveLength(3)
+    m.update({ ...personal, tasks: [] })
+    await m.rendered()
+    expect(el.querySelector('.row')).toBeNull()
+    expect(el.querySelector('.task-hero')).toBeNull()
+    expect(el.querySelector('.scopes')?.textContent).toContain('进行中 0')
+  })
   it('lists rows with data-action, selects the first row on resume and emits aiw:task-open', async () => {
     const calls: string[] = []
     const transport = (async (action: string) => { calls.push(action); return { date: today, draft: { rows: [] }, logs: [] } }) as WorkspaceTransport

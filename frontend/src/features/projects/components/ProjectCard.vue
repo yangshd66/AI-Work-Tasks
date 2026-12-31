@@ -39,7 +39,8 @@ const zentaoLabel = (c: ProjectCardView) => (c.profile.parent_id ? '禅道项目
         </span>
       </div>
       <div class="project-row-side">
-        <small class="project-count" :title="'共 ' + card.taskCount + ' 项任务 · 我的未完成 ' + card.myOpen + ' 项 · 本周进行中 ' + card.weekOpen + ' 项'">
+        <small v-if="store.personal" class="project-count"><b>{{ card.taskCount }}</b> 项{{ store.scopeName }}任务</small>
+        <small v-else class="project-count" :title="'共 ' + card.taskCount + ' 项任务 · 我的未完成 ' + card.myOpen + ' 项 · 本周进行中 ' + card.weekOpen + ' 项'">
           <b>{{ card.myOpen }}</b> 未完成<span v-if="card.taskCount !== card.myOpen"> / {{ card.taskCount }}</span>
         </small>
         <span class="actions">
@@ -54,7 +55,7 @@ const zentaoLabel = (c: ProjectCardView) => (c.profile.parent_id ? '禅道项目
             </template>
           </template>
           <button type="button" class="quiet" data-action="task-new-in" :data-id="card.profile.id"><BaseIcon :path="icons.plus || ''" />新增任务</button>
-          <button type="button" class="text" data-action="project-open" :data-id="card.profile.id">进入项目<BaseIcon :path="icons.chevron || ''" /></button>
+          <button type="button" class="text" data-action="project-open" :data-id="card.profile.id" :data-scope="store.personal ? store.scope : undefined">进入项目<BaseIcon :path="icons.chevron || ''" /></button>
           <button v-if="card.subProjects.length || (store.isAdmin && card.allSubCount)" type="button" class="mini project-toggle" :class="{ closed: !open }" @click="emit('toggle', card.profile.id)"
             :aria-label="open ? '收起子项目' : '展开子项目'" :aria-expanded="open"><BaseIcon :path="icons.chevron || ''" /></button>
         </span>

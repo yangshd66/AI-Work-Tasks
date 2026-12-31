@@ -5,6 +5,8 @@ import type { SyncMeta } from '../dashboard/types'
 export interface TaskRow extends ProjectTask {
   id: string
   name: string
+  remote_story_id?: string
+  has_requirement?: boolean
   stage: string
   labels?: string[]
   bug?: string
@@ -53,6 +55,7 @@ export interface TaskFilters {
 }
 
 export interface TasksSeed {
+  personalView?: boolean
   tasks: TaskRow[]
   profiles: { id: string; name: string; parent_id?: string; product_id?: string; zentao_id?: string }[]
   role: string
