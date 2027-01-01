@@ -4,6 +4,8 @@
 
 ## 下载 AI Work
 
+<!-- ai-work-downloads -->
+
 点击下表即可下载，无需登录 GitHub。Windows 推荐安装包 EXE，Mac 请先确认使用 Apple 芯片。
 
 | 系统与版本 | 员工端 · AI Work Tasks | 管理端 · AI Work Manage |
@@ -13,7 +15,9 @@
 
 [Windows 安装与更新](#windows-安装与更新) · [macOS 安装与更新](#macos-安装与一键更新) · [查看最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest)
 
-当前 Windows 安装包未签名，Mac 版未使用 Apple Developer ID 签名和公证。首次打开时系统可能提示风险。Windows 用户可核对 [SHA-256 清单](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/Windows-SHA256SUMS.txt)。
+Windows 安装包未签名。Mac 版尚未使用 Apple Developer ID 签名和公证。首次打开时系统可能提示风险。Windows 用户可核对 [SHA-256 清单](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/Windows-SHA256SUMS.txt)。
+
+<!-- /ai-work-downloads -->
 
 ## 选择产品
 
@@ -248,7 +252,7 @@ python -m pip install -r desktop/requirements.txt
 
 ### macOS 安装与一键更新
 
-首次安装请从[下载表](#下载-ai-work)选择对应的 DMG。把应用拖到可写的应用程序目录，保留原名，再从该目录打开。当前发布面向 Apple 芯片 Mac，未配置 Developer ID 签名和公证时，macOS 可能拦截首次启动。旧版不支持匿名更新时，先手动安装一次新版。
+首次安装请在「关于本机」中确认芯片类型，从[下载表](#下载-ai-work)选择对应的 DMG。把应用拖到可写的应用程序目录，保留原名，再从该目录打开。未配置 Developer ID 签名和公证时，macOS 可能拦截首次启动。旧版不支持匿名更新时，先手动安装一次新版。
 
 启动时默认在后台检查更新。点击底部「软件有新版」或进入「设置 → 关于」，可关闭自动检查、手动检查、查看更新说明和大小。检查只读取公开签名清单，无需 GitHub 账号、Git 或 gh。点击「一键更新」后下载 ZIP，验证后备份、替换、重启，保留数据目录及系统凭据。请先保存编辑并结束运行中的任务、会话、登录和其他同一应用实例。
 
@@ -258,13 +262,16 @@ python -m pip install -r desktop/requirements.txt
 
 发布时由 [下载表模板](desktop/downloads.py) 生成说明。Windows 工作流为正式版补齐附件后会添加 Windows 下载链接。独立的 Windows 预览页会同时列出最新正式版的 macOS 安装包。
 
-要让已发布的两个页面互相提供下载入口，请同时更新 [版本对应表](.github/downloads.json) 和本文顶部的下载表、校验清单链接。推送该 JSON 文件到 `1.0/dev` 会触发[说明同步](.github/workflows/downloads.yml)，检查附件后仅修改对应发布页的下载区，保留更新记录、标签和附件。
+正式版发布时，[首页工作流](.github/workflows/homepage.yml) 会核对员工端和管理端的 DMG，先更新 Mac 下载。Windows 构建结束后再次检查，两个 EXE、两个 ZIP 和校验清单齐全后才切换 Windows 版本。某个平台附件未齐时，首页保留该平台上一组可用下载。只发布单个 Mac 产品时，可在对应发布页获取该产品的新版 DMG。
+
+工作流在默认分支自动提交本文下载区和[版本对应表](.github/downloads.json)，不需要手改版本号。正文改动请放在下载区标记之外。若网络或分支写入权限导致同步失败，修复后可在 [Actions 的首页工作流](https://github.com/yangshd66/AI-Work-Tasks/actions/workflows/homepage.yml) 中点击 **Run workflow** 重新核对。不需要重新发版。推送配套的 Mac 正式版和 Windows 预览版对应表到 `1.0/dev` 仍可[同步这两个发布页的说明](.github/workflows/downloads.yml)。
 
 ### 发布新版本（维护者）
 
 1. 在发布 Mac 上准备桌面构建环境、已登录的 GitHub CLI 和与客户端内置公钥匹配的发布私钥 `~/.config/ai-work/release-signing.pem`（权限 600）。私钥应加密备份，不能提交仓库、打包或分享。丢失后无法为已安装客户端签发新更新。
 2. 检查并提交代码，推送到 GitHub，保持工作区干净。双击根目录的 [一键发布.command](一键发布.command)，输入高于上次的三段式版本号（回车默认递增末位）和公开更新说明。脚本不会替你提交或推送工作区文件。
-3. 脚本自动执行测试、打包、自测、签署更新清单，并将两个 DMG、两个 ZIP 和两份清单发布到指向当前提交的同一个正式 Release。成功后分享上方最新正式版链接。请保留历史标签及其附件，避免手动把缺少更新清单的 Release 设为 Latest。
+3. 脚本自动执行测试、打包、自测、签署更新清单，并将两个 DMG、两个 ZIP 和两份清单发布到指向当前提交的同一个正式 Release。Mac 上显示发布成功后即可关闭终端。GitHub Actions 会继续构建 Windows 版本并更新首页。请保留历史标签及其附件，避免手动把缺少更新清单的 Release 设为 Latest。
+4. 在 GitHub 查看 **Windows installers** 和 **Update homepage downloads** 的结果。两项完成后可直接分享[项目首页下载区](https://github.com/yangshd66/AI-Work-Tasks#下载-ai-work)。下次在 Mac 上开发前先同步远端提交，包含首页自动更新的提交。
 
 命令行发布可用 `.venv/bin/python desktop/build.py --publish-github --publish-only --notes "本次改动"`，可加 `--version 1.2.2` 指定版本。加 `--app tasks` 或 `--app manage` 单发时，另一产品沿用上一次的签名清单和原标签下的 ZIP。清单签名独立于 Apple 签名。正式分发可同时设置 `AI_WORK_DEVELOPER_ID`（Developer ID Application 身份）和 `AI_WORK_NOTARY_PROFILE`（notarytool 钥匙串配置名称），构建时签名并公证应用和 DMG。
 

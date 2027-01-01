@@ -1,0 +1,82 @@
+name: Update homepage downloads
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ['Windows installers']
+    types: [completed]
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/homepage.yml
+      - .github/downloads.json
+      - desktop/homepage.py
+      - desktop/downloads.py
+      - tests/test_release*.py
+      - README.md
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check download templates and simulate release transitions
+        run: python3 -m unittest discover -s tests -p 'test_release*.py'
+      - name: Probe public downloads without writing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m desktop.homepage --check
+
+  update:
+    if: >-
+      github.repository == 'yangshd66/AI-Work-Tasks' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release' &&
+        github.event.workflow_run.head_repository.full_name == github.repository) ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: homepage-downloads
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # Never check out a release tag or consume the upstream workflow's artifacts here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Refresh only the homepage and its version data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            python3 -m desktop.homepage
+            python3 -m unittest discover -s tests -p 'test_release*.py'
+            git add -- README.md .github/downloads.json
+            if git diff --cached --quiet; then
+              echo 'Download links already up to date.'
+              exit 0
+            fi
+            git diff --cached --check
+            git commit -m 'task 自动更新首页 Windows 和 macOS 下载入口' -- README.md .github/downloads.json
+            if git push origin "HEAD:refs/heads/$BRANCH"; then
+              exit 0
+            fi
+            # A concurrent edit must be preserved. Recompute from the new default branch.
+            git fetch --no-tags origin "refs/heads/$BRANCH"
+            git switch --detach FETCH_HEAD
+          done
+          exit 1

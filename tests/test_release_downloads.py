@@ -60,7 +60,8 @@ class DownloadTests(unittest.TestCase):
     def test_readme_matches_selected_releases(self):
         config = json.loads((ROOT / '.github/downloads.json').read_text(encoding='utf-8'))
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-        table = downloads.download_table(config['macOS'], config['windows'], 'Apple 芯片')
+        chip, _ = downloads.mac_details(readme)
+        table = downloads.download_table(config['macOS'], config['windows'], chip)
         self.assertIn(table, readme)
         self.assertIn(f"{downloads.RELEASES}/download/{config['windows']}/Windows-SHA256SUMS.txt", readme)
 

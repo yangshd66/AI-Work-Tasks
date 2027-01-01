@@ -10,6 +10,9 @@ from desktop.local_update import GITHUB_REPO, RELEASES
 STABLE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+')
 PREVIEW = re.compile(r'windows-(v[0-9]+\.[0-9]+\.[0-9]+)-preview\.([0-9]+)')
 PRODUCTS = ('Tasks', 'Manage')
+MAC_FILES = {p: f'AI-Work-{p}-macOS.dmg' for p in PRODUCTS}
+WINDOWS_FILES = {f'AI-Work-{p}-Windows{suffix}' for p in PRODUCTS for suffix in ('-x64-Setup.exe', '.zip')}
+WINDOWS_FILES.add('Windows-SHA256SUMS.txt')
 START = '<!-- ai-work-downloads -->'
 END = '<!-- /ai-work-downloads -->'
 
@@ -34,7 +37,7 @@ def download_table(mac, windows, chip, products=PRODUCTS):
             raise ValueError('macOS 标签或架构无效')
         cells = [f'**macOS** · {chip}<br>[{mac} 正式版]({RELEASES}/tag/{mac})']
         for product in PRODUCTS:
-            url = f'{RELEASES}/download/{mac}/AI-Work-{product}-macOS.dmg'
+            url = f'{RELEASES}/download/{mac}/{MAC_FILES[product]}'
             cells.append(f'[安装包 DMG]({url})' if product in products else '本版未提供')
         rows.append('| ' + ' | '.join(cells) + ' |')
     return '\n'.join(rows)
@@ -106,21 +109,25 @@ def assets(release, tag, preview):
             if asset['state'] == 'uploaded' and asset['size'] > 0}
 
 
+def mac_details(body):
+    intro = body.split(END)[0]
+    arch = re.search(r'(?:^macOS（|\*\*macOS\*\* · )(Apple 芯片|Intel)', intro)
+    if not arch:
+        raise ValueError('无法识别 macOS 架构')
+    return arch[1], '尚未使用 Apple Developer ID' in intro
+
+
 def sync(mac, windows, *, preview_notes=False):
     """Validate both channels before updating either release's body."""
     if not STABLE.fullmatch(mac) or not (mac == windows or PREVIEW.fullmatch(windows)):
         raise ValueError('无效的发布组合')
     stable = github('tags/' + mac)
     files = assets(stable, mac, False)
-    products = [p for p in PRODUCTS if f'AI-Work-{p}-macOS.dmg' in files]
+    products = [p for p, name in MAC_FILES.items() if name in files]
     if not products:
         raise ValueError('未找到 macOS 安装包')
-    intro = stable['body'].split(END)[0]
-    arch = re.search(r'(?:^macOS（|\*\*macOS\*\* · )(Apple 芯片|Intel)', intro)
-    if not arch:
-        raise ValueError('无法识别 macOS 架构')
-    section = download_section(mac, windows, arch[1], products,
-                               unsigned='尚未使用 Apple Developer ID' in intro)
+    chip, unsigned = mac_details(stable['body'])
+    section = download_section(mac, windows, chip, products, unsigned=unsigned)
     if preview_notes:
         print(section)
         return
@@ -128,8 +135,7 @@ def sync(mac, windows, *, preview_notes=False):
     if windows != mac:
         releases.append(github('tags/' + windows))
     available = assets(releases[-1], windows, windows != mac)
-    required = {f'AI-Work-{p}-Windows{suffix}' for p in PRODUCTS for suffix in ('-x64-Setup.exe', '.zip')}
-    if not (required | {'Windows-SHA256SUMS.txt'}) <= available:
+    if not WINDOWS_FILES <= available:
         raise ValueError('Windows 附件不完整，保留原说明')
     changes = [(r, replace_section(r['body'], section)) for r in releases]
     for release, body in changes:
@@ -161,4 +167,8 @@ if __name__ == '__main__':
         sync(args.stable, args.stable)
     else:
         pair = json.loads(args.pair.read_text(encoding='utf-8'))
-        sync(pair['macOS'], pair['windows'])
+        preview = PREVIEW.fullmatch(pair['windows'])
+        if preview and preview[1] == pair['macOS']:
+            sync(pair['macOS'], pair['windows'])
+        else:
+            print('当前首页没有配套的独立预览版，保留各版发布说明。')
