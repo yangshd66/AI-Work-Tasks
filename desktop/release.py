@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from desktop.local_update import (GITHUB_REPO, PRODUCTS, atomic_json, check_info, feed_dir,
                                   read_json, sha256, signed_bytes, verify_manifest)
 from desktop.downloads import download_section
+from desktop.release_merge import git
 
 KEY = Path.home() / '.config/ai-work/release-signing.pem'
 VERSION = re.compile(r'(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})')
@@ -33,26 +35,23 @@ def sign_manifest(manifest):
     return document
 
 
-def git(*args):
-    return subprocess.check_output(['git', *args], text=True).strip()
-
-
 def gh(*args):
     return subprocess.check_output(['gh', 'release', *args, '--repo', GITHUB_REPO], text=True).strip()
 
 
-def preflight():
-    if not shutil.which('gh'):
-        raise SystemExit('发布机需要 GitHub CLI，请安装 gh 并执行 gh auth login。')
-    if git('status', '--porcelain', '--untracked-files=normal'):
-        raise SystemExit('工作区存在未提交文件。请先检查、提交并推送本次发布的代码。')
-    revision = git('rev-parse', 'HEAD')
-    subprocess.run(['gh', 'api', f'repos/{GITHUB_REPO}/commits/{revision}', '--silent'], check=True)
-    sign_manifest({'revision': revision})
+def latest_release():
     releases = json.loads(gh('list', '--exclude-drafts', '--exclude-pre-releases', '--limit', '1',
                              '--json', 'tagName'))
-    previous = json.loads(gh('view', '--json', 'tagName,assets')) if releases else None
-    return revision, previous
+    return json.loads(gh('view', '--json', 'tagName,assets')) if releases else None
+
+
+def preflight(plan):
+    if not shutil.which('gh'):
+        raise SystemExit('发布机需要 GitHub CLI，请安装 gh 并执行 gh auth login。')
+    # A local merge commit is deliberately unpublished until the build passes.
+    subprocess.run(['gh', 'api', f'repos/{GITHUB_REPO}/commits/{plan.source}', '--silent'], check=True)
+    sign_manifest({'revision': plan.revision})
+    return latest_release()
 
 
 def choose_version(previous, version, interactive):
@@ -69,9 +68,22 @@ def choose_version(previous, version, interactive):
     return version
 
 
-def publish_github(output, products, version, notes, revision, previous):
-    if git('rev-parse', 'HEAD') != revision or git('status', '--porcelain'):
-        raise SystemExit('构建期间代码发生变化，已取消发布。')
+def build_release(plan, output, app, version, publish_only):
+    """Use the merged code for tests and packaging. The child never publishes."""
+    command = [sys.executable, 'desktop/build.py', '--app', app, '--version', version,
+               '--output', str(output), '--smoke']
+    if publish_only:
+        command.append('--publish-only')
+    try:
+        subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'],
+                       cwd=plan.root, check=True)
+        subprocess.run(command, cwd=plan.root, check=True)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit('测试或打包失败，未推送 master，也未创建发布版本。') from exc
+
+
+def publish_github(output, products, version, notes, plan, previous):
+    revision = plan.revision
     tag = 'v' + version
     assets = []
     with tempfile.TemporaryDirectory() as folder:
@@ -102,5 +114,14 @@ def publish_github(output, products, version, notes, revision, previous):
         intro = download_section(tag, None, arch, [p.title() for p in products],
                                  unsigned=not os.environ.get('AI_WORK_DEVELOPER_ID'))
         body = f'{intro}\n\n## 本版更新\n\n{notes}'
-        return gh('create', tag, '--target', revision, '--latest', '--title', title, '--notes', body,
-                  *map(str, assets))
+        if (latest_release() or {}).get('tagName') != (previous or {}).get('tagName'):
+            raise SystemExit('构建期间已有其他正式版发布，请重新核对版本。')
+        if git(plan.original, 'ls-remote', '--refs', 'origin', f'refs/tags/{tag}'):
+            raise SystemExit(f'远端已有 {tag} 标签，请先核对已有发布和草稿。')
+        plan.push()
+        try:
+            return gh('create', tag, '--target', revision, '--latest', '--title', title, '--notes', body,
+                      *map(str, assets))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f'master 已同步至 {revision[:12]}，但未确认 {tag} 上传成功。'
+                             '请先核对 GitHub 上的同名标签、草稿和附件，勿重复发布。') from exc

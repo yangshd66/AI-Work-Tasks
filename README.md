@@ -269,9 +269,11 @@ python -m pip install -r desktop/requirements.txt
 ### 发布新版本（维护者）
 
 1. 在发布 Mac 上准备桌面构建环境、已登录的 GitHub CLI 和与客户端内置公钥匹配的发布私钥 `~/.config/ai-work/release-signing.pem`（权限 600）。私钥应加密备份，不能提交仓库、打包或分享。丢失后无法为已安装客户端签发新更新。
-2. 检查并提交代码，推送到 GitHub，保持工作区干净。双击根目录的 [一键发布.command](一键发布.command)，输入高于上次的三段式版本号（回车默认递增末位）和公开更新说明。脚本不会替你提交或推送工作区文件。
-3. 脚本自动执行测试、打包、自测、签署更新清单，并将两个 DMG、两个 ZIP 和两份清单发布到指向当前提交的同一个正式 Release。Mac 上显示发布成功后即可关闭终端。GitHub Actions 会继续构建 Windows 版本并更新首页。请保留历史标签及其附件，避免手动把缺少更新清单的 Release 设为 Latest。
-4. 在 GitHub 查看 **Windows installers** 和 **Update homepage downloads** 的结果。两项完成后可直接分享[项目首页下载区](https://github.com/yangshd66/AI-Work-Tasks#下载-ai-work)。下次在 Mac 上开发前先同步远端提交，包含首页自动更新的提交。
+2. 在 `1.0/dev` 或 `1.1/dev` 提交开发代码并推送到同名远端，保持工作区干净。直接双击 [一键发布.command](一键发布.command)，输入递增的三段式版本号和公开更新说明。也可以让 AI 在当前分支执行正式发布。
+3. 脚本在临时工作树中把开发分支合入最新 `origin/master`，保留远端首页更新。测试、打包、自测和清单签名通过后，脚本同步本地和远端 `master`，用实际打包的提交创建正式版。原目录始终留在开发分支，成功或失败后都可继续开发。直接在已同步的 `master` 上发布时跳过合并。
+4. Mac 上显示发布成功后即可关闭终端。GitHub Actions 会继续构建 Windows 版本并更新首页。在 GitHub 查看 **Windows installers** 和 **Update homepage downloads** 的结果，两项完成后即可分享[项目首页下载区](https://github.com/yangshd66/AI-Work-Tasks#下载-ai-work)。保留历史标签及附件，避免手动把缺少更新清单的 Release 设为 Latest。
+
+合并冲突时会列出冲突文件，停止推送和发布。请在开发分支中合入最新 `origin/master`，处理冲突、提交并推送后再试。构建期间远端发生变化也会停止。若已同步 master 但未确认上传成功，请先核对 GitHub 标签、草稿和附件，避免重复发版。
 
 命令行发布可用 `.venv/bin/python desktop/build.py --publish-github --publish-only --notes "本次改动"`，可加 `--version 1.2.2` 指定版本。加 `--app tasks` 或 `--app manage` 单发时，另一产品沿用上一次的签名清单和原标签下的 ZIP。清单签名独立于 Apple 签名。正式分发可同时设置 `AI_WORK_DEVELOPER_ID`（Developer ID Application 身份）和 `AI_WORK_NOTARY_PROFILE`（notarytool 钥匙串配置名称），构建时签名并公证应用和 DMG。
 

@@ -19,7 +19,8 @@ import plistlib
 # Support both `python desktop/build.py` and `python -m desktop.build`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from desktop.local_update import create_build_info, atomic_json, checked_bundle, publish_bundle
-from desktop.release import choose_version, preflight, publish_github, version_tuple
+from desktop.release import build_release, choose_version, preflight, publish_github, version_tuple
+from desktop.release_merge import prepare
 
 PRODUCTS = {
     'tasks': dict(app='AI Work Tasks', slug='AI-Work-Tasks', bundle='com.aiwork.tasks',
@@ -224,7 +225,7 @@ if __name__ == '__main__':
                         help='打包哪个产品，默认两个都打')
     parser.add_argument('--publish-only', action='store_true', help='macOS 仅生成更新包和 DMG，不建立额外 .app')
     parser.add_argument('--publish-github', action='store_true',
-                        help='macOS 打包后把更新包和清单发布到 GitHub Release（需要已登录 gh）')
+                        help='macOS 正式发布。开发分支会先合并到 master，通过验证后推送并创建 GitHub Release')
     parser.add_argument('--notes', default='', help='GitHub Release 的说明文字')
     parser.add_argument('--version', help='本次构建版本，如 1.2.1')
     parser.add_argument('--iscc', type=Path, help='Windows 另生成安装包，传入 Inno Setup 的 ISCC.exe 路径')
@@ -239,23 +240,24 @@ if __name__ == '__main__':
         if sys.platform != 'darwin':
             parser.error('仅 macOS 支持发布更新。')
         os.chdir(ROOT)
-        revision, previous = preflight()
-        args.version = choose_version(previous, args.version, args.interactive)
-        if args.interactive:
-            args.notes = input('公开更新说明（多条可用顿号分隔）　').strip()
-            if not args.notes:
-                parser.error('请填写本次更新说明。')
-        args.notes = args.notes or f'AI Work {args.version}'
-        if len(args.notes) > 4000:
-            parser.error('更新说明最多 4000 字。')
-        subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], check=True)
+        with prepare(ROOT) as plan:
+            previous = preflight(plan)
+            args.version = choose_version(previous, args.version, args.interactive)
+            if args.interactive:
+                args.notes = input('公开更新说明（多条可用顿号分隔）　').strip()
+                if not args.notes:
+                    parser.error('请填写本次更新说明。')
+            args.notes = args.notes or f'AI Work {args.version}'
+            if len(args.notes) > 4000:
+                parser.error('更新说明最多 4000 字。')
+            build_release(plan, output, args.app, args.version, args.publish_only)
+            url = publish_github(output, products, args.version, args.notes, plan, previous)
+        print(f'Mac 发布成功！{url}\n当前分支为 {plan.branch}。Windows 构建和首页更新由 GitHub Actions 继续执行。', flush=True)
+        sys.exit(0)
     if args.version:
         version_tuple(args.version)
     build_frontend()
     for product in products:
         print(f'打包 {PRODUCTS[product]["app"]}…', flush=True)
-        build(output, product, args.publish_only, args.version, smoke=args.publish_github or args.smoke,
+        build(output, product, args.publish_only, args.version, smoke=args.smoke,
               iscc=args.iscc)
-    if args.publish_github:
-        url = publish_github(output, products, args.version, args.notes, revision, previous)
-        print(f'发布成功！{url}', flush=True)

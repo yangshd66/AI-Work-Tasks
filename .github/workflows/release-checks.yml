@@ -1,0 +1,34 @@
+name: Check Mac release preparation
+on:
+  push:
+    branches: ['1.0/dev', '1.1/dev']
+    paths:
+      - .github/workflows/release-checks.yml
+      - 一键发布.command
+      - desktop/build.py
+      - desktop/release*.py
+      - tests/test_release*.py
+
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Check the Mac launcher without publishing
+        run: |
+          test -x ./一键发布.command
+          zsh -n ./一键发布.command
+          python3 desktop/build.py --help > /dev/null
+      - name: Exercise merges in temporary repositories and simulate uploads
+        run: python3 -m unittest discover -s tests -p 'test_release*.py'
+      - name: Check macOS update behavior
+        run: python3 -m unittest discover -s tests -p test_local_update.py
