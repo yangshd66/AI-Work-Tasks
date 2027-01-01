@@ -11,6 +11,7 @@ import tempfile
 
 from desktop.local_update import (GITHUB_REPO, PRODUCTS, atomic_json, check_info, feed_dir,
                                   read_json, sha256, signed_bytes, verify_manifest)
+from desktop.downloads import download_section
 
 KEY = Path.home() / '.config/ai-work/release-signing.pem'
 VERSION = re.compile(r'(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})')
@@ -98,10 +99,8 @@ def publish_github(output, products, version, notes, revision, previous):
             assets.extend([dmg, archive, pointer])
         title = 'AI Work ' + tag
         arch = 'Apple 芯片' if platform.machine() == 'arm64' else 'Intel'
-        intro = (f'macOS（{arch}）首次安装请下载下方 DMG，拖入应用程序文件夹。'
-                 '员工端选 AI Work Tasks，管理端选 AI Work Manage。安装后可在「设置 → 关于」中检查更新，无需登录 GitHub。')
-        if not os.environ.get('AI_WORK_DEVELOPER_ID'):
-            intro += ' 本版尚未使用 Apple Developer ID 签名和公证，macOS 可能拦截首次打开。'
-        body = f'{intro}\n\n{notes}'
+        intro = download_section(tag, None, arch, [p.title() for p in products],
+                                 unsigned=not os.environ.get('AI_WORK_DEVELOPER_ID'))
+        body = f'{intro}\n\n## 本版更新\n\n{notes}'
         return gh('create', tag, '--target', revision, '--latest', '--title', title, '--notes', body,
                   *map(str, assets))

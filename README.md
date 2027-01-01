@@ -1,13 +1,26 @@
 # AI Work Tasks · AI Work Manage
 
-面向团队内部试用的 AI 工作台，同一份代码提供两个产品：
+面向团队内部试用的 AI 工作台。产品、UI、研发和测试人员选 **员工端**，团队管理员选 **管理端**。
+
+## 下载 AI Work
+
+点击下表即可下载，无需登录 GitHub。Windows 推荐安装包 EXE，Mac 请先确认使用 Apple 芯片。
+
+| 系统与版本 | 员工端 · AI Work Tasks | 管理端 · AI Work Manage |
+| :--- | :---: | :---: |
+| **Windows 10 / 11** · x64<br>[v1.0.7 预览版 1](https://github.com/yangshd66/AI-Work-Tasks/releases/tag/windows-v1.0.7-preview.1) | [安装包 EXE](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/AI-Work-Tasks-Windows-x64-Setup.exe) · [便携版 ZIP](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/AI-Work-Tasks-Windows.zip) | [安装包 EXE](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/AI-Work-Manage-Windows-x64-Setup.exe) · [便携版 ZIP](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/AI-Work-Manage-Windows.zip) |
+| **macOS** · Apple 芯片<br>[v1.0.7 正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/tag/v1.0.7) | [安装包 DMG](https://github.com/yangshd66/AI-Work-Tasks/releases/download/v1.0.7/AI-Work-Tasks-macOS.dmg) | [安装包 DMG](https://github.com/yangshd66/AI-Work-Tasks/releases/download/v1.0.7/AI-Work-Manage-macOS.dmg) |
+
+[Windows 安装与更新](#windows-安装与更新) · [macOS 安装与更新](#macos-安装与一键更新) · [查看最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest)
+
+当前 Windows 安装包未签名，Mac 版未使用 Apple Developer ID 签名和公证。首次打开时系统可能提示风险。Windows 用户可核对 [SHA-256 清单](https://github.com/yangshd66/AI-Work-Tasks/releases/download/windows-v1.0.7-preview.1/Windows-SHA256SUMS.txt)。
+
+## 选择产品
 
 - **AI Work Tasks**（普通员工）。首次启动选择产品、UI、研发或测试之一，之后锁定。任务、开发资料和审核记录保存在本机。工作台与「每日工时」共用同一数据目录里的禅道任务。
 - **AI Work Manage**（管理员）。只有「管理员」一个角色，提供工作流、能力视图、产品和公司设置。使用独立的数据目录，不会读到员工本机的任务。
 
 两个产品各自独立安装、独立数据目录。角色一经选定不再允许在界面里更改，只能换一个新的数据目录；命令行 `--reset-role` 可在还没有任务和项目时清空角色。
-
-**Windows 10/11 x64** 用户可直接使用[安装包或便携版](#windows-安装与更新)。已有源码可双击 [启动网页版.cmd](启动网页版.cmd)。Mac 用户请看 [macOS 安装与一键更新](#macos-安装与一键更新)。
 
 ## 首次配置
 
@@ -181,19 +194,14 @@ AI 辅助开发从 [AGENTS.md](AGENTS.md) 进入项目专属技能 [ai-work-dev]
 
 ### Windows 安装与更新
 
-从 [Windows 公开预览版](https://github.com/yangshd66/AI-Work-Tasks/releases/tag/windows-v1.0.7-preview.1) 选择对应产品即可免登录下载。后续正式版请看 [GitHub 最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 的 Assets。
-
-测试分支的构建也可登录 GitHub 后，在 [Windows 构建记录](https://github.com/yangshd66/AI-Work-Tasks/actions?query=branch%3A1.0%2Fwindows) 中打开最近一次成功的构建，下载并解压 **AI-Work-Windows-x64**。GitHub 会定期清理这些文件。
-
-| 使用人 | 安装包 | 便携版 |
-| --- | --- | --- |
-| 员工 | `AI-Work-Tasks-Windows-x64-Setup.exe` | `AI-Work-Tasks-Windows.zip` |
-| 管理员 | `AI-Work-Manage-Windows-x64-Setup.exe` | `AI-Work-Manage-Windows.zip` |
+在[下载表](#下载-ai-work)选择员工端或管理端。已有源码的 Windows 用户也可双击 [启动网页版.cmd](启动网页版.cmd)。
 
 1. **安装**。运行对应的 Setup，按向导安装到当前用户的开始菜单。便携版需要完整解压后打开里面的 EXE，请保留旁边的 `_internal` 文件夹。两种方式均已内置 Python 和前端资源，缺少 [Microsoft WebView2 Evergreen](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) 时按提示安装。仓库操作需要另装 Git。
 2. **核对来源**。当前 Windows 文件没有代码签名。请从本仓库获取，在 PowerShell 中运行 `Get-FileHash .\AI-Work-Tasks-Windows-x64-Setup.exe`，与同一构建内的 `Windows-SHA256SUMS.txt` 核对。其他文件替换为对应文件名。
 3. **更新**。桌面端启动时默认检查 GitHub 最新正式版，可在「设置 → 关于」关闭或手动检查。发现对应产品的新版安装包时，点击下载，保存工作并退出该产品的全部窗口，再运行安装包。便携版也可以在发布页下载新版 ZIP，解压到新文件夹。试用分支的后续构建从 Actions 手动获取。
 4. **保留数据**。两个产品分别使用 `%LOCALAPPDATA%\AI Work Tasks` 和 `%LOCALAPPDATA%\AI Work Manage`。同一产品的安装版与便携版共用数据。覆盖安装和卸载不会删除这些数据。源码网页版使用独立目录，详见 [Windows 源码启动说明](docs/windows-source.md)。
+
+测试分支的构建也可登录 GitHub 后，在 [Windows 构建记录](https://github.com/yangshd66/AI-Work-Tasks/actions?query=branch%3A1.0%2Fwindows) 中打开最近一次成功的构建，下载并解压 **AI-Work-Windows-x64**。GitHub 会定期清理这些文件。
 
 ### 源码运行与桌面构建
 
@@ -240,11 +248,17 @@ python -m pip install -r desktop/requirements.txt
 
 ### macOS 安装与一键更新
 
-首次安装请从 [最新正式版](https://github.com/yangshd66/AI-Work-Tasks/releases/latest) 下载对应的 DMG，员工端选 AI Work Tasks，管理端选 AI Work Manage。把应用拖到可写的应用程序目录，保留原名，再从该目录打开。当前发布面向 Apple 芯片 Mac，未配置 Developer ID 签名和公证时，macOS 可能拦截首次启动。旧版不支持匿名更新时，先手动安装一次新版。
+首次安装请从[下载表](#下载-ai-work)选择对应的 DMG。把应用拖到可写的应用程序目录，保留原名，再从该目录打开。当前发布面向 Apple 芯片 Mac，未配置 Developer ID 签名和公证时，macOS 可能拦截首次启动。旧版不支持匿名更新时，先手动安装一次新版。
 
 启动时默认在后台检查更新。点击底部「软件有新版」或进入「设置 → 关于」，可关闭自动检查、手动检查、查看更新说明和大小。检查只读取公开签名清单，无需 GitHub 账号、Git 或 gh。点击「一键更新」后下载 ZIP，验证后备份、替换、重启，保留数据目录及系统凭据。请先保存编辑并结束运行中的任务、会话、登录和其他同一应用实例。
 
 网络失败会明确提示，并尝试同级本机 `.updates/`，签名或包校验失败则停止。替换失败会尝试恢复旧版，启动确认超时会保留旧版 ZIP，可在数据目录 `.updates/backups/` 找到。Windows 和网页版暂不支持一键安装。
+
+### 维护下载入口
+
+发布时由 [下载表模板](desktop/downloads.py) 生成说明。Windows 工作流为正式版补齐附件后会添加 Windows 下载链接。独立的 Windows 预览页会同时列出最新正式版的 macOS 安装包。
+
+要让已发布的两个页面互相提供下载入口，请同时更新 [版本对应表](.github/downloads.json) 和本文顶部的下载表、校验清单链接。推送该 JSON 文件到 `1.0/dev` 会触发[说明同步](.github/workflows/downloads.yml)，检查附件后仅修改对应发布页的下载区，保留更新记录、标签和附件。
 
 ### 发布新版本（维护者）
 
